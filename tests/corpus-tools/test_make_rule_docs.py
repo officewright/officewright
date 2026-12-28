@@ -720,8 +720,13 @@ class Packages(unittest.TestCase):
             for name in ["word/document.xml", "word/styles.xml", "word/numbering.xml"] + stories:
                 if name not in names:
                     continue
-                for properties in part(parts, name).iter(f"{W}rPr"):
+                root = part(parts, name)
+                marks = {id(mark) for mark in root.iterfind(f".//{W}pPr/{W}rPr")}
+                for properties in root.iter(f"{W}rPr"):
                     tags = [child.tag.replace(W, "") for child in properties]
+                    if id(properties) in marks and tags[:1] == ["del"]:
+                        # A paragraph mark's tracked change precedes them (CT_ParaRPr).
+                        del tags[0]
                     for tag in tags:
                         self.assertIn(tag, order, f"{doc.name}: {name} {tags}")
                     places = [order.index(tag) for tag in tags]
@@ -4977,11 +4982,13 @@ class Packages(unittest.TestCase):
                         self.assertEqual(first.find(f"{W}t").text, mark, doc.name)
                     # One space follows the mark; no later line or paragraph of the note starts
                     # with one, since Word draws a space at the start of a line.
-                    words = [t.text for t in by_id[i].iter(f"{W}t")][1 if mark else 0:]
-                    self.assertRegex(words[0], r"^ \S", f"{doc.name}: {i}")
-                    for word in words[1:]:
-                        self.assertNotRegex(word, r"^\s", f"{doc.name}: {i}")
-        self.assertEqual(documents_with_notes, 60)
+                    first, *later = [line for p in by_id[i].iter(f"{W}p")
+                                     for line, _ in b14_lines(p)]
+                    self.assertRegex(first.removeprefix(mark or ""), r"^ \S",
+                                     f"{doc.name}: {i}")
+                    for line in later:
+                        self.assertNotRegex(line, r"^\s", f"{doc.name}: {i}")
+        self.assertEqual(documents_with_notes, 63)
 
     def test_settings_follow_the_schema_order(self):
         # CT_Settings 17.15.1.78 is a sequence (here the elements the script writes), and so
@@ -19493,6 +19500,400 @@ class TurnedFrameText(ColumnsAndFloats, unittest.TestCase):
         for page in (1, 2):
             self.assertLess(sum(max(h) for (at, _), h in heights.items() if at == page),
                             self.HEIGHT - self.PITCH)
+
+
+class LineSpaceFonts(unittest.TestCase):
+    """#1050: white space in a font with higher lines than its text; each label read against
+    every run, line break and paragraph mark of its case."""
+
+    NAME, TIMES = "E-line-space-fonts", "Times New Roman"
+    LABEL = re.compile(r"(Lucida Sans Unicode|Noto Sans|Times New Roman 24 pt), "
+                       r"(.+?)(, lines of 1\.5| of a footnote)?")
+    # The lines of a case by its label, what is in the other font between brackets, a line
+    # break at the end of a line but the last.
+    LINES = {
+        "the letter x in line 2": "Hxgy line 2 [x] goes on\n",
+        "one space inside line 2": "Hxgy line 2[ ]goes on\n",
+        "three spaces inside line 2": "Hxgy line 2[   ]goes on\n",
+        "one no-break space inside line 2": "Hxgy line 2[\u00a0]goes on\n",
+        "one tab inside line 2": "Hxgy line 2[\t]goes on\n",
+        "one en space inside line 2": "Hxgy line 2[\u2002]goes on\n",
+        "a space on either side of a word in line 2": "Hxgy line 2[ ]goes[ ]on\n",
+        "one space at the start of line 2": "[ ]Hxgy line 2\n",
+        "one space at the end of line 2, before a line break": "Hxgy line 2[ ]\n",
+        "line 2 of three spaces alone": "[   ]\n",
+        "one space where line 2 wraps": "Hxgy line 2[ ]" + "x" * 70,
+        "the line break after line 2": "Hxgy line 2[\n]",
+        "the paragraph mark after line 3": "Hxgy line 2\n",
+        "three spaces at the end of line 3, before the paragraph mark": "Hxgy line 2\n",
+    }
+    # Those of the other font's cases without a letter to compare them with, and the marks.
+    ALONE = {"a paragraph of three spaces alone": "[   ]", "the mark of an empty paragraph": ""}
+    MARKS = {"the paragraph mark after line 3", "the mark of an empty paragraph"}
+
+    def written(self, p, font, size, in_note=False):
+        """A paragraph's text with what is in the font at the size between brackets; the rest
+        is Times New Roman 12 pt, the default or, in a note, whose style is smaller, named."""
+        out = ""
+        for r in p.findall(f"{W}r"):
+            if r.find(f"{W}footnoteRef") is not None:
+                continue
+            piece = "".join({f"{W}t": e.text or "", f"{W}tab": "\t", f"{W}br": "\n"}[e.tag]
+                            for e in r if e.tag != f"{W}rPr")
+            if r.find(f"{W}rPr") is None:
+                self.assertFalse(in_note, piece)
+                out += piece
+            elif b19g_run_font(self, r) == (self.TIMES, 12):
+                out += piece
+            else:
+                self.assertEqual(b19g_run_font(self, r), (font, size))
+                out += f"[{piece}]"
+        return out
+
+    def test_cases(self):
+        doc = doc_named(self.NAME)
+        self.assertEqual(run_defaults(doc), ({self.TIMES}, 12))
+        notes = {n.get(f"{W}id"): n for n in doc_part(doc, "word/footnotes.xml")
+                 if n.get(f"{W}type") is None}
+        _, children = b19_paragraphs(doc)
+        self.assertEqual([b14_text(e) for e in children[-2:]], ["End of the document.", ""])
+        found = []
+        for n, (label, p, after) in enumerate(zip(*[iter(children[:-2])] * 3), 1):
+            number, said = b19_label(self, label)
+            self.assertEqual(number, n)
+            self.assertLess(carlito_width(b14_text(label), 12, LIBERATION_SERIF) + 12, TEXT_PT)
+            b19g_after(self, after, n)
+            # The case is whole on one page, with its label and the line after it.
+            kept = [[e.tag[len(W):] for e in q.find(f"{W}pPr")] for q in (label, p)]
+            self.assertEqual([kept[0], kept[1][:2]], [["keepNext"], ["keepNext", "keepLines"]])
+            if n == 1:
+                self.assertEqual(said, "Times New Roman alone")
+                self.assertEqual(self.written(p, None, None),
+                                 "Hxgy line 1\nHxgy line 2\nHxgy line 3")
+                continue
+            if n > 46:
+                self.check_known_note(p, notes, said)
+                continue
+            font, what, where = self.LABEL.fullmatch(said).groups()
+            font, size = (self.TIMES, 24) if font.endswith("24 pt") else (font, 12)
+            if where == " of a footnote":
+                (ref,) = p.iter(f"{W}footnoteReference")
+                self.assertEqual(b14_text(p), "The text that holds the reference")
+                (p,) = notes.pop(ref.get(f"{W}id"))
+            line = p.find(f"{W}pPr/{W}spacing")
+            self.assertEqual(None if line is None else line.attrib,
+                             {f"{W}line": "360", f"{W}lineRule": "auto"}
+                             if where == ", lines of 1.5" else None)
+            mark = p.find(f"{W}pPr")
+            self.assertEqual(None if mark.find(f"{W}rPr") is None else b19g_run_font(self, mark),
+                             (font, 12) if what in self.MARKS else None)
+            expected = self.ALONE.get(what)
+            if expected is None:
+                last = {"one space where line 2 wraps": "",
+                        "three spaces at the end of line 3, before the paragraph mark":
+                            "Hxgy line 3[   ]"}.get(what, "Hxgy line 3")
+                expected = "Hxgy line 1\n" + self.LINES[what] + last
+                if where == " of a footnote":
+                    # The space after the note's mark.
+                    expected = " " + expected
+            self.assertEqual(self.written(p, font, size, where == " of a footnote"), expected,
+                             said)
+            found.append((font, size, what, where))
+        self.assertEqual((notes, n), ({}, 48))
+        letter, space, *_ = self.LINES
+        sizes = [(self.TIMES, 24, what, None) for what in list(self.LINES)[:5]]
+        for font in ("Lucida Sans Unicode", "Noto Sans"):
+            own = [case for case in found if case[0] == font]
+            self.assertEqual(sorted(own, key=str), sorted(
+                [(font, 12, what, None) for what in [*self.LINES, *self.ALONE]]
+                + [(font, 12, what, where) for what in (letter, space)
+                   for where in (", lines of 1.5", " of a footnote")], key=str))
+        self.assertEqual([case for case in found if case[0] == self.TIMES], sizes)
+
+    def check_known_note(self, p, notes, said):
+        """A note with the markup of the one whose lines Word's reference shows: its text of
+        10 pt by its style alone, justified, in lines that wrap, the piece of 9.5 pt with its
+        font in w:ascii and w:hAnsi alone, in the middle of line 2 of at least three."""
+        what = re.fullmatch(r"Lucida Sans Unicode 9\.5 pt, (one space|the letter x) inside a "
+                            r"justified footnote of 10 pt", said)[1]
+        (ref,) = p.iter(f"{W}footnoteReference")
+        (note,) = notes.pop(ref.get(f"{W}id"))
+        self.assertEqual(note.find(f"{W}pPr/{W}jc").get(f"{W}val"), "both")
+        style = next(s for s in doc_part(doc_named(self.NAME), "word/styles.xml")
+                     if s.get(f"{W}styleId") == "FootnoteText")
+        self.assertEqual(style.find(f"{W}rPr/{W}sz").get(f"{W}val"), "20")
+        _, before, own, after = note.findall(f"{W}r")
+        self.assertEqual([r.find(f"{W}rPr") for r in (before, after)], [None, None])
+        self.assertEqual([(e.tag[len(W):], {k[len(W):]: v for k, v in e.items()})
+                          for e in own.find(f"{W}rPr")],
+                         [("rFonts", dict.fromkeys(("ascii", "hAnsi"), "Lucida Sans Unicode")),
+                          ("sz", {"val": "19"})])
+        self.assertEqual(b14_text(own), {"one space": " ", "the letter x": "x"}[what])
+        ahead, whole = (carlito_width(t, 10, LIBERATION_SERIF) / TEXT_PT
+                        for t in (b14_text(before), b14_text(note)))
+        self.assertTrue(1.3 < ahead < 1.7 and whole > 3.1, (ahead, whole))
+
+    def test_the_space_ends_the_line_that_wraps(self):
+        word = "x" * 70
+        self.assertLess(carlito_width(word, 12, LIBERATION_SERIF) + 12, TEXT_PT)
+        self.assertGreater(carlito_width("Hxgy line 2" + word, 12, LIBERATION_SERIF), TEXT_PT + 12)
+
+    def test_the_fonts_lines_are_higher(self):
+        # Times New Roman's line, that of its metric twin, against Noto Sans's typographic
+        # metrics and what Word gave Lucida Sans Unicode (#1050).
+        def height(font, table, at):
+            ascent, descent, gap = struct.unpack(">hhh", font_tables(font)[table][at:at + 6])
+            (units,) = struct.unpack(">H", font_tables(font)[b"head"][18:20])
+            return 12 * (ascent - descent + gap) / units
+        times = height(LIBERATION_SERIF, b"hhea", 4)
+        for other in (height(NOTO_TRUETYPE, b"OS/2", 68), 12 * 1.5369):
+            self.assertGreater(other, times + 2)
+
+    def test_twins(self):
+        b19_twins(self, [self.NAME, f"{self.NAME}-14", f"{self.NAME}-12"], [15, 14, 12])
+
+
+class TextBoxesOf1066(unittest.TestCase):
+    """The text boxes of #1066: without room for their text, with joined paragraphs, and that do
+    not wrap; every label read against its box."""
+
+    LINE = 13.43  # Calibri 11 pt.
+
+    def boxes(self, name):
+        """(what the label says, the label, the paragraph with the box, its wps:bodyPr or
+        v:textbox, its size in points) of each case."""
+        _, children = b19_paragraphs(doc_named(name))
+        self.assertEqual([b14_text(p) for p in children[-2:]], ["End of the document.", ""])
+        for n, (label, p) in enumerate(zip(*[iter(children[:-2])] * 2), 1):
+            number, said = b19_label(self, label)
+            self.assertEqual(number, n)
+            self.assertIsNotNone(label.find(f"{W}pPr/{W}keepNext"))
+            self.assertLess(carlito_width(b14_text(label), 11), TEXT_PT - 12)
+            (body,) = [e for e in p.iter() if e.tag in (f"{WPS}bodyPr", f"{VML}textbox")]
+            if body.tag == f"{WPS}bodyPr":
+                (extent,) = p.iter(f"{WP}extent")
+                (ext,) = p.iter(f"{DML}ext")
+                self.assertEqual(extent.attrib, ext.attrib)
+                size = tuple(int(extent.get(k)) / EMU_PT for k in ("cx", "cy"))
+            else:
+                css = b14_css(next(p.iter(f"{VML}shape")))
+                size = tuple(float(css[k].removesuffix("pt")) for k in ("width", "height"))
+            yield said, p, body, size
+
+    def lines(self, p):
+        return [b14_text(q) for q in p.find(f".//{W}txbxContent")]
+
+    def insets(self, body):
+        if body.tag == f"{VML}textbox":
+            return tuple(float(v.removesuffix("pt")) for v in body.get("inset").split(","))
+        return tuple(int(body.get(f"{side}Ins")) / EMU_PT for side in "ltrb")
+
+    def test_no_room(self):
+        found = []
+        for said, p, body, (width, height) in self.boxes("E-textbox-no-room"):
+            self.assertEqual(self.lines(p), [f"Box line {k}" for k in range(1, 5)])
+            left, top, right, bottom = self.insets(body)
+            room = height - top - bottom
+            if body.tag == f"{WPS}bodyPr":
+                self.assertEqual((body.get("wrap"), [e.tag for e in body]),
+                                 ("square", [f"{DML}noAutofit"]))
+            if m := re.search(r"insets of (\d+) pt above and (\d+) (?:below|pt)", said):
+                self.assertEqual((top, bottom), (float(m[1]), float(m[2])), said)
+            if m := re.search(r"leaves? (\d+) pt", said):
+                self.assertEqual(room, float(m[1]), said)
+            self.assertEqual(room == 0, "leave nothing" in said, said)
+            self.assertEqual(top + bottom > height, "taller than the box" in said
+                             or "as case 04" in said or "more than the box" in said
+                             or said.startswith("VML"), said)
+            self.assertEqual(room >= 2 * self.LINE, "two lines" in said, said)
+            self.assertEqual(0 < room < self.LINE, "less than a line" in said, said)
+            anchor = re.search(r"anchor (\w+)", said)
+            self.assertEqual(body.get("anchor", "t"), anchor[1] if anchor else "t")
+            clip = body.get("vertOverflow") == "clip"
+            self.assertEqual(clip, "vertOverflow clip" in said)
+            # Where the lines would stand if all were drawn: on no other case's paragraph.
+            text = 4 * self.LINE
+            start = {"t": top, "ctr": top + (room - text) / 2,
+                     "b": height - bottom - text}[body.get("anchor", "t")]
+            before, after = (int(p.find(f"{W}pPr/{W}spacing").get(f"{W}{k}")) / 20
+                             for k in ("before", "after"))
+            self.assertGreater(before + start, 0, said)
+            self.assertLess(start + text, height + after, said)
+            found.append((width, height, top, bottom, body.get("anchor", "t"), clip,
+                          body.tag == f"{VML}textbox"))
+        box = (216, 72)
+        self.assertEqual(found, [
+            (*box, 22, 22, "t", False, False), (*box, 30, 30, "t", False, False),
+            (*box, 36, 36, "t", False, False), (*box, 40, 60, "t", False, False),
+            (*box, 40, 60, "t", True, False), (*box, 40, 60, "ctr", False, False),
+            (*box, 40, 60, "b", False, False), (*box, 84, 0, "t", False, False),
+            (284, 198, 85, 113, "ctr", False, False), (*box, 40, 60, "t", False, True)])
+
+    def test_joined(self):
+        found, changes = [], []
+        for said, p, body, size in self.boxes("E-textbox-joined"):
+            self.assertEqual(self.lines(p), [f"Box line {k}" for k in range(1, 5)])
+            marks = []
+            for q in p.find(f".//{W}txbxContent"):
+                props = q.find(f"{W}pPr/{W}rPr")
+                marks.append("" if props is None else "".join(e.tag[len(W):] for e in props))
+                changes += [e.get(f"{W}id") for e in q.iter(f"{W}del")]
+            kind = {"deleted": "del", "hidden": "vanish"}.get(
+                next(iter(re.findall(r"deleted|hidden", said)), ""), "")
+            joined = 2 if "lines 1 and 2" in said else 1 if "line 1" in said else 0
+            self.assertEqual(marks, [kind] * joined + [""] * (4 - joined), said)
+            fitted = [e.tag for e in body] == [f"{DML}spAutoFit"]
+            self.assertEqual(fitted, "fitted (spAutoFit)" in said)
+            self.assertEqual(size, (216, 90 if fitted else 48))
+            self.assertIn(f"written {size[1]:g} pt tall", said)
+            self.assertIsNone(body.get("tIns"))
+            found.append((fitted, kind, joined))
+        self.assertEqual(found, [(fitted, *case) for fitted in (False, True) for case in (
+            ("", 0), ("del", 1), ("vanish", 1), ("del", 2), ("vanish", 2))])
+        self.assertEqual(len(set(changes)), len(changes))
+        # Three lines fit into the written box and four do not; fitted, the box is as tall as
+        # neither height written, whatever the number of its lines.
+        self.assertTrue(3.6 + 3 * self.LINE < 48 < 3.6 + 4 * self.LINE)
+        for count in (2, 3, 4):
+            self.assertGreater(abs(7.2 + count * self.LINE - 90), 20)
+
+    def test_unwrapped(self):
+        text_, found = rules.UNWRAPPED_TEXT, []
+        width = carlito_width(text_, 11)
+        self.assertAlmostEqual(width, 187, delta=1)
+        for said, p, body, size in self.boxes("E-textbox-unwrapped"):
+            vml = body.tag == f"{VML}textbox"
+            if vml:
+                css = b14_css(next(p.iter(f"{VML}shape")))
+                self.assertEqual(css["mso-wrap-style"], "none")
+                fit = body.get("style") == "mso-fit-shape-to-text:t"
+                self.assertEqual((fit, body.get("style") is None), ("not fitted" not in said,) +
+                                 ("not fitted" in said,))
+                wrap = "none"
+            else:
+                wrap, (kind,) = body.get("wrap"), [e.tag[len(DML):] for e in body]
+                fit = kind == "spAutoFit"
+                self.assertIn(f"wrap {wrap}, {kind}", said)
+            aligned = [q.find(f"{W}pPr/{W}jc") for q in p.find(f".//{W}txbxContent")]
+            aligned = [None if jc is None else jc.get(f"{W}val") for jc in aligned]
+            m = re.search(r"the text aligned (\w+)", said)
+            if "sensitivity" not in said:
+                self.assertEqual(self.lines(p)[0], text_)
+                self.assertEqual(aligned[0], m[1] if m else "left")
+            self.assertEqual(aligned[1:], ["right"] if "a second line" in said else [])
+            place = None
+            if (anchor := next(p.iter(f"{WP}anchor"), None)) is not None:
+                place = [(anchor.find(f"{WP}position{axis}").get("relativeFrom"),
+                          anchor.find(f"{WP}position{axis}")[0].text) for axis in "HV"]
+            else:
+                # Neither side of an unwrapped text leaves the page: it starts 180 pt in.
+                self.assertEqual(int(p.find(f"{W}pPr/{W}ind").get(f"{W}left")) / 20, 180)
+                self.assertGreater(180 + 72 - 7.2 - width, 0)
+                self.assertLess(180 + max(size[0], width + 14.4), TEXT_PT)
+                # Nor does the text reach the next label, should Word break it into five lines.
+                after = int(p.find(f"{W}pPr/{W}spacing").get(f"{W}after")) / 20
+                self.assertLess(3.6 + 5 * self.LINE, size[1] + after)
+            if "sensitivity" in said:
+                self.assertEqual(self.insets(body), (0, 25, 30, 0))
+            found.append(("VML" if vml else wrap, fit, size[0], aligned[0], place))
+        inches = str(24 * 12700)
+        self.assertEqual(found, [
+            ("square", True, 72, "left", None),
+            *(("none", fit, 72, jc, None) for fit in (True, False)
+              for jc in ("left", "center", "right")),
+            ("none", True, 240, "left", None), ("none", True, 72, "left", None),
+            ("VML", True, 72, "left", None), ("VML", False, 72, "left", None),
+            *(("none", True, 72, "left", [("margin", align), ("paragraph", inches)])
+              for align in ("right", "center")),
+            ("none", True, 35, None, [("page", "right"), ("page", "top")])])
+        self.assertTrue(72 - 14.4 < width < 240 - 14.4)
+
+
+class DoubleBordersAndTurnedVml(ColumnsAndFloats, unittest.TestCase):
+    """The later cases of #1009: E-para-border-double and E-vml-picture-turned."""
+
+    def test_double(self):
+        name, page = "E-para-border-double", 841.9 - 144
+        self.check_defaults(name)
+        for n, (label, p, blocks) in enumerate(self.cases(name), 1):
+            self.assertEqual(p.find(f"{W}pPr/{W}pageBreakBefore") is not None, n > 2)
+            boxed = [b for b in blocks if b.find(f"{W}pPr/{W}pBdr") is not None]
+            style = re.search(r"double|single", label)[0]
+            sides = [e.tag[len(W):] for e in boxed[0].find(f"{W}pPr/{W}pBdr")]
+            self.assertEqual(sides, ["top", "left", "bottom", "right"]
+                             + ["between"] * bool(re.search("with (red )?w:between", label)), label)
+            for b in boxed:
+                for e in b.find(f"{W}pPr/{W}pBdr"):
+                    side = e.tag[len(W):]
+                    red = side == "between" and "red w:between" in label
+                    self.assertEqual({k[len(W):]: v for k, v in e.items()}, {
+                        "val": style, "sz": "12", "color": "FF0000" if red else "000000",
+                        "space": "4" if side in ("left", "right") else "1"})
+            lines_ = 32 if "the page ends" in label else 0
+            words = (["the paragraph with borders", "the paragraph after it"] if n == 1 else
+                     ["the first paragraph", "the second paragraph", "the paragraph after them"])
+            self.assertEqual([b14_text(b) for b in blocks],
+                             [f"C{n:02d} line {k:02d}" for k in range(1, lines_ + 1)]
+                             + [f"C{n:02d} {word}" for word in words])
+            self.assertEqual(boxed, blocks[lines_:-1])
+            if lines_:
+                # The first fits with the widest lines above and below it, the second does not
+                # with none between them.
+                line = 4.5 if style == "double" else 1.5
+                used = 20 * (1 + lines_)
+                self.assertLess(used + 20 + 2 * (line + 1) + 1, page)
+                self.assertGreater(used + 40 + line + 1, page)
+        self.assertEqual(n, 6)
+        self.assertEqual([re.sub(r"^two paragraphs, ", "", label)
+                          for label, *_ in self.cases(name)], [
+            "double on all four sides, 1.5 pt", "double with w:between, 1.5 pt",
+            "the page ends between them, double with w:between, 1.5 pt",
+            "the page ends between them, single with red w:between",
+            "the page ends between them, double without w:between, 1.5 pt",
+            "the page ends between them, double with red w:between"])
+
+    def test_turned(self):
+        name = "E-vml-picture-turned"
+        for mode, suffix in ((15, ""), (12, "-12")):
+            doc = doc_named(name + suffix)
+            self.assertEqual(doc.mode, mode)
+            self.assertEqual(run_defaults(doc), ({"Liberation Sans"}, 11))
+            self.assertTrue(doc.purpose.endswith(f"compatibility mode {mode}"))
+        parts, twin = self.parts(name), self.parts(f"{name}-12")
+        self.assertEqual({p for p in parts if parts[p] != twin[p]},
+                         {"word/settings.xml", "docProps/core.xml"})
+        self.assertEqual(self.parts("E-picture-turned")["word/media/image1.png"],
+                         parts["word/media/image1.png"])
+        found = []
+        for n, (label, p, (first, below)) in enumerate(self.cases(name), 1):
+            self.assertEqual(p.find(f"{W}pPr/{W}pageBreakBefore") is not None, n in (3, 5))
+            self.assertEqual(b14_text(below), f"C{n:02d} the paragraph below")
+            (shape,) = first.iter(f"{VML}shape")
+            css = b14_css(shape)
+            self.assertEqual((css.pop("width"), css.pop("height")), ("144pt", "72pt"))
+            turn = css.pop("rotation", None)
+            self.assertIn(f"rotation:{turn}" if turn else "not turned", label)
+            wrap = [e.get("type") for e in shape.iter() if e.tag.endswith("}wrap")]
+            if "floating" in label:
+                self.assertEqual(wrap, ["square"])
+                css.pop("z-index")
+                self.assertEqual(css, {
+                    "position": "absolute", "margin-left": "72pt", "margin-top": "40pt",
+                    "mso-position-horizontal-relative": "margin",
+                    "mso-position-vertical-relative": "text"})
+                self.assertEqual(b14_text(first), rules.wrap_text(n, 28))
+            else:
+                self.assertEqual((wrap, css), ([], {}))
+                # Turned about the middle of its upright frame, it stays below the label: half
+                # of 144 - 72 pt above that frame at the most.
+                room = p.find(f"{W}pPr/{W}spacing").get(f"{W}after")
+                self.assertGreaterEqual(int(room) / 20, (144 - 72) / 2)
+                self.assertEqual(self.texts(first), [
+                    f"C{n:02d} the line above", "Before the picture  after it.",
+                    f"C{n:02d} the line below it"])
+            found.append((bool(wrap), turn))
+        self.assertEqual(found, [(floats, turn) for floats in (True, False)
+                                 for turn in (None, "90", "30")])
 
 
 if __name__ == "__main__":

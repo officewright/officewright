@@ -9,7 +9,7 @@ use officewright_core::Pt;
 use crate::fonts::Fonts;
 use crate::ir::{
     Block, Border, BorderStyle, CompatFlag, CompatMode, Document, Inline, ObjectContent, Paragraph,
-    ParagraphProps, Size, TextBox,
+    ParagraphProps, Size, TextBox, TextBoxFit,
 };
 use crate::itemize::{FieldValues, Item, Itemized, itemize_with, shape_runs};
 use crate::lines::{Breaker, Input, Line, inline_at};
@@ -45,11 +45,28 @@ impl ParagraphLayout {
 
     /// The text box that item `item` shows, laid out.
     pub(crate) fn text_box(&self, item: usize) -> Option<&BoxLayout> {
-        let index = self
-            .boxes
-            .binary_search_by_key(&item, |laid| laid.item)
-            .ok()?;
-        self.boxes.get(index)
+        box_of(&self.boxes, item)
+    }
+
+    /// The size of the frame of the object that is item `item`, `written` in the document.
+    pub(crate) fn frame_size(&self, item: usize, written: Size) -> Size {
+        frame_size(&self.boxes, item, written)
+    }
+}
+
+/// The text box that item `item` shows, of those of its paragraph.
+fn box_of(boxes: &[BoxLayout], item: usize) -> Option<&BoxLayout> {
+    let index = boxes.binary_search_by_key(&item, |laid| laid.item).ok()?;
+    boxes.get(index)
+}
+
+/// The size of the frame of the object that is item `item` of a paragraph with these text
+/// boxes, `written` in the document: as tall as its text needs for a box fitted to it
+/// ([`BoxLayout::fitted`]), else as written.
+pub(crate) fn frame_size(boxes: &[BoxLayout], item: usize, written: Size) -> Size {
+    match box_of(boxes, item).and_then(|laid| laid.fitted) {
+        Some(height) => Size::new(written.width(), height),
+        None => written,
     }
 }
 
@@ -64,6 +81,9 @@ pub(crate) struct BoxLayout {
     /// The height of the text, from the space before its first paragraph to the space
     /// after its last.
     pub(crate) height: f64,
+    /// The height of the frame, for a box fitted to its text (`TextBoxFit::ToText`): that
+    /// of the text with the insets above and below it. None for a box as tall as written.
+    pub(crate) fitted: Option<Pt>,
 }
 
 /// Lays out `paragraph` of `document` in a column `width` wide, without a list label;
@@ -170,6 +190,18 @@ fn lay_out_paragraph(
         fields,
     );
     let shaped = shape_runs(document, &itemized, fonts, shaper, location);
+    // Before the lines, which are as tall as the frames of the boxes in them.
+    let laid = if boxes {
+        lay_out_boxes(
+            document,
+            paragraph,
+            &itemized,
+            (fonts, shaper),
+            (location, fields),
+        )
+    } else {
+        Vec::new()
+    };
     let input = Input {
         document,
         paragraph,
@@ -177,6 +209,7 @@ fn lay_out_paragraph(
         location,
         cell,
         around,
+        boxes: &laid,
         // Only a text box's paragraphs are laid out without their boxes.
         in_box: !boxes,
     };
@@ -196,22 +229,11 @@ fn lay_out_paragraph(
                 .to_owned(),
         );
     }
-    let boxes = if boxes {
-        lay_out_boxes(
-            document,
-            paragraph,
-            &itemized,
-            (fonts, shaper),
-            (location, fields),
-        )
-    } else {
-        Vec::new()
-    };
     ParagraphLayout {
         width,
         itemized,
         lines,
-        boxes,
+        boxes: laid,
     }
 }
 
@@ -272,11 +294,11 @@ fn lay_out_box(
     let mut paragraphs = Vec::new();
     let mut height = 0.0;
     let mut above: Option<&Paragraph> = None;
-    if text_box
+    let holds_table = text_box
         .blocks()
         .iter()
-        .any(|block| matches!(block, Block::Table(_)))
-    {
+        .any(|block| matches!(block, Block::Table(_)));
+    if holds_table {
         fonts.report_once(
             ReportKind::FeatureUnsupported,
             location,
@@ -330,10 +352,14 @@ fn lay_out_box(
         height += space_after(document, last.props()).0;
     }
     report_list_formats(&counters, fonts);
+    // The height of a table is not known, since boxes draw none.
+    let fits = text_box.fit() == TextBoxFit::ToText && !holds_table && !paragraphs.is_empty();
+    let fitted = fits.then(|| Pt((insets.top().0 + height + insets.bottom().0).max(0.0)));
     BoxLayout {
         item,
         paragraphs,
         height,
+        fitted,
     }
 }
 
@@ -379,6 +405,7 @@ pub(crate) fn content_widths(
         // Widths only: no line's height is read.
         cell: true,
         around: None,
+        boxes: &[],
         in_box: false,
     };
     let mut breaker = Breaker::new(input, &itemized, &shaped, fonts, shaper);

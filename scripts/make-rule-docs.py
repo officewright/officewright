@@ -4516,12 +4516,14 @@ def wps_shape(
     fit: str = "<a:noAutofit/>",
     style: str = "",
     overflow: str | None = None,
+    wrap: str = "square",
 ) -> str:
     """The graphic of a rectangle of width x height pt: a text box holding content (its
     paragraphs), or with content None a shape without text; insets (left, top, right,
     bottom) in points, or None to write none (ECMA-376 Part 1, §21.1.2.1.1 gives their
     defaults); anchor and fit are bodyPr's vertical anchor and autofit, overflow its
-    vertOverflow, None to write none; style a wps:style."""
+    vertOverflow, None to write none, wrap its wrap, "none" for lines that are not broken at
+    the box's width; style a wps:style."""
     kind = '<wps:cNvSpPr txBox="1"/>' if content is not None else "<wps:cNvSpPr/>"
     size = f'<a:ext cx="{emu(width)}" cy="{emu(height)}"/>'
     sp_pr = (f'<wps:spPr><a:xfrm><a:off x="0" y="0"/>{size}</a:xfrm>'
@@ -4534,7 +4536,7 @@ def wps_shape(
                           for side, value in zip(("l", "t", "r", "b"), insets))
     if overflow is not None:
         margins = f' vertOverflow="{overflow}"' + margins
-    body = (f'<wps:bodyPr rot="0" vert="horz" wrap="square"{margins} anchor="{anchor}" '
+    body = (f'<wps:bodyPr rot="0" vert="horz" wrap="{wrap}"{margins} anchor="{anchor}" '
             f'anchorCtr="0">{fit}</wps:bodyPr>')
     return graphic(WPS_NS, f"<wps:wsp>{kind}{sp_pr}{style}{box}{body}</wps:wsp>")
 
@@ -9074,8 +9076,8 @@ def vml_frame(name: str, shape_id: str, style: str, *, wrap: str | None = None,
 
 def vml_floating(name: str, shape_id: str, size: tuple[float, float], z: int,
                  across: tuple[str, float | str], down: tuple[str, float | str],
-                 extra: str = "", **options) -> str:
-    """A run holding a floating VML picture, not wrapped (w10:wrap none): size in points;
+                 extra: str = "", wrap: str = "none", **options) -> str:
+    """A run holding a floating VML picture of this w10:wrap (none: not wrapped); size in points;
     across and down as (mso-position-*-relative, margin-left or margin-top in points, or an
     mso-position-* value); extra CSS after the rest; options of vml_frame()."""
     style = f"position:absolute;width:{size[0]:g}pt;height:{size[1]:g}pt;z-index:{z}"
@@ -9086,7 +9088,7 @@ def vml_floating(name: str, shape_id: str, size: tuple[float, float], z: int,
         else:
             style += f";margin-{side}:{value:g}pt"
         style += f";mso-position-{axis}-relative:{relative}"
-    return vml_frame(name, shape_id, style + extra, wrap="none", **options)
+    return vml_frame(name, shape_id, style + extra, wrap=wrap, **options)
 
 
 def vml_anchor_relative() -> Doc:
@@ -14785,6 +14787,127 @@ def line_east_asian_fonts(mode: int = 15) -> Doc:
     )
 
 
+# The height of a line that holds white space in a font with higher lines than its text (#1050).
+# The text is Times New Roman 12 pt, whose lines are 13.8 pt high; a line of Noto Sans is 16.3
+# pt high and one of Lucida Sans Unicode 18.4 pt (1.5369 em, measured in Word). Every case is a
+# paragraph of three lines between its label and the line after it, or one of a single line: how
+# far apart the text around the white space is tells its height.
+SPACE_FONTS = ("Lucida Sans Unicode", "Noto Sans")
+NO_BREAK_SPACE, EN_SPACE = "\u00a0", "\u2002"
+# What stands in the font, by the words of the label: the line it is in, and that line's pieces,
+# in turn in the text's font and in the other. None is a tab character.
+SPACES_IN_LINE: dict[str, tuple] = {
+    "the letter x in line 2": (2, "Hxgy line 2 ", "x", " goes on"),
+    "one space inside line 2": (2, "Hxgy line 2", " ", "goes on"),
+    "three spaces inside line 2": (2, "Hxgy line 2", "   ", "goes on"),
+    "one no-break space inside line 2": (2, "Hxgy line 2", NO_BREAK_SPACE, "goes on"),
+    "one tab inside line 2": (2, "Hxgy line 2", None, "goes on"),
+    "one en space inside line 2": (2, "Hxgy line 2", EN_SPACE, "goes on"),
+    "a space on either side of a word in line 2": (2, "Hxgy line 2", " ", "goes", " ", "on"),
+    "one space at the start of line 2": (2, "", " ", "Hxgy line 2"),
+    "one space at the end of line 2, before a line break": (2, "Hxgy line 2", " "),
+    "line 2 of three spaces alone": (2, "", "   "),
+    "three spaces at the end of line 3, before the paragraph mark": (3, "Hxgy line 3", "   "),
+}
+ONE_LETTER, ONE_SPACE = list(SPACES_IN_LINE)[:2]
+# A word that does not fit beside "Hxgy line 2", so that the line ends at the space before it.
+WRAPPED_WORD = "x" * 70
+# The words of a note of 10 pt over three lines and part of a fourth, and after which of them
+# the space of 9.5 pt stands, in the middle of line 2: as in footnote 2 of tests/corpus/business/
+# form-ec-state-aid-notification-bg.docx, where Word's reference shows lines of 11.5 pt.
+NOTE_WORDS, WORDS_BEFORE_SPACE = [f"word{k:02d}" for k in range(1, 46)], 20
+
+
+def space_font_lines(held: tuple | None, font: str = "", size: float = 12, *,
+                     break_font: str | None = None, in_note: bool = False) -> str:
+    """The runs of three lines, held in one of them (SPACES_IN_LINE); break_font is that of the
+    line break after line 2. In a note, whose style has another size, each run names the text's
+    font and size, and a space follows the note's mark."""
+    times = ("Times New Roman", 12) if in_note else (None, None)
+    out = []
+    for k in (1, 2, 3):
+        first = " " if in_note and k == 1 else ""
+        pieces = held[1:] if held and held[0] == k else (f"{first}Hxgy line {k}",)
+        for at, piece in enumerate(pieces):
+            other = (font, size) if at % 2 else times
+            if piece != "":
+                out.append(tab(*other) if piece is None else run(piece, *other))
+        if k < 3:
+            other = (break_font, 12) if break_font and k == 2 else times
+            out.append(f"<w:r>{rpr(*other)}<w:br/></w:r>")
+    return "".join(out)
+
+
+def space_font_cases() -> tuple[list[tuple[str, str]], list[str]]:
+    """(label, the case's paragraph) of E-line-space-fonts, and the document's footnotes."""
+    kept = {"keep_next": True, "keep_lines": True}
+    cases, notes = [("Times New Roman alone", para(space_font_lines(None), **kept))], []
+    for font in SPACE_FONTS:
+        mark = rpr(font, 12).removeprefix("<w:rPr>").removesuffix("</w:rPr>")
+        cases += [(f"{font}, {what}", para(space_font_lines(held, font), **kept))
+                  for what, held in SPACES_IN_LINE.items()]
+        cases += [
+            (f"{font}, one space where line 2 wraps",
+             para(run("Hxgy line 1") + line_break_run() + run("Hxgy line 2") + run(" ", font, 12)
+                  + run(WRAPPED_WORD), **kept)),
+            (f"{font}, the line break after line 2",
+             para(space_font_lines(None, break_font=font), **kept)),
+            (f"{font}, the paragraph mark after line 3",
+             para(space_font_lines(None), mark=mark, **kept)),
+            (f"{font}, a paragraph of three spaces alone", para(run("   ", font, 12), **kept)),
+            (f"{font}, the mark of an empty paragraph", para(mark=mark, **kept)),
+        ]
+        cases += [(f"{font}, {what}, lines of 1.5",
+                   para(space_font_lines(SPACES_IN_LINE[what], font),
+                        space=spacing(line=("auto", 360)), **kept))
+                  for what in (ONE_LETTER, ONE_SPACE)]
+        for what in (ONE_LETTER, ONE_SPACE):
+            notes.append(note(space_font_lines(SPACES_IN_LINE[what], font, in_note=True)))
+            cases.append((f"{font}, {what} of a footnote",
+                          para(run("The text that holds the reference")
+                               + note_reference(len(notes)), **kept)))
+    # The same font in another size: whether the size of white space counts where its font does
+    # not.
+    cases += [(f"Times New Roman 24 pt, {what}",
+               para(space_font_lines(SPACES_IN_LINE[what], "Times New Roman", 24), **kept))
+              for what in list(SPACES_IN_LINE)[:5]]
+    lucida = attr(SPACE_FONTS[0])
+    before, after = NOTE_WORDS[:WORDS_BEFORE_SPACE], NOTE_WORDS[WORDS_BEFORE_SPACE:]
+    for what, piece in (("one space", " "), ("the letter x", "x")):
+        notes.append(note(
+            run(" " + " ".join(before))
+            + f'<w:r><w:rPr><w:rFonts w:ascii="{lucida}" w:hAnsi="{lucida}"/><w:sz w:val="19"/>'
+            f"</w:rPr>{text(piece)}</w:r>" + run(" ".join(after)), jc="both"))
+        cases.append((f"{SPACE_FONTS[0]} 9.5 pt, {what} inside a justified footnote of 10 pt",
+                      para(run("The text that holds the reference")
+                           + note_reference(len(notes)), **kept)))
+    return cases, notes
+
+
+def line_space_fonts(mode: int = 15) -> Doc:
+    suffix = "" if mode == 15 else f"-{mode}"
+    times = dict.fromkeys(("ascii", "hAnsi", "eastAsia", "cs"), "Times New Roman")
+    cases, notes = space_font_cases()
+    return Doc(
+        f"E-line-space-fonts{suffix}",
+        "Whether white space in a font with higher lines raises its line of Times New Roman 12 "
+        "pt: one and three spaces, a no-break space, an en space and a tab inside a line, a "
+        "space at its start, at its end and where it wraps, a line and a paragraph of spaces "
+        "alone, spaces before the paragraph mark, the line break, the paragraph mark and an "
+        "empty paragraph's, in Lucida Sans Unicode and Noto Sans, each beside a letter in the "
+        "font, in lines of 1.5 and in a footnote too; white space of 24 pt in the text's own "
+        "font; and a space of 9.5 pt in a justified footnote of 10 pt; in compatibility mode "
+        f"{mode}",
+        "".join(labelled_case(n, label) + content + para(run(f"After case {n:02d}."))
+                for n, (label, content) in enumerate(cases, 1))
+        + para(run("End of the document.")),
+        mode=mode,
+        footnotes=tuple(notes),
+        run_default_fonts=" ".join(f'w:{slot}="{font}"' for slot, font in times.items()),
+        run_default_size=12,
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -15211,6 +15334,15 @@ def documents() -> list[Doc]:
         picture_turned(12),
         picture_turned_aligned(),
         picture_turned_tight(),
+        line_space_fonts(),
+        line_space_fonts(14),
+        line_space_fonts(12),
+        textbox_no_room(),
+        textbox_joined(),
+        textbox_unwrapped(),
+        para_border_double(),
+        vml_picture_turned(),
+        vml_picture_turned(12),
     ]
 
 
@@ -16636,6 +16768,152 @@ def textbox_autofit_floating() -> Doc:
     )
 
 
+# Text boxes without room for their text, with joined paragraphs, and that do not wrap (#1066).
+# In Calibri 11 pt a line is 13.43 pt tall, four take 53.7 pt.
+NO_ROOM_SIZE = (216, 72)
+
+
+def textbox_no_room() -> Doc:
+    ids = itertools.count(1)
+    four = box_lines("Box line", 4)
+
+    def box(top: float, bottom: float, **options) -> str:
+        return inline_box(next(ids), *NO_ROOM_SIZE, four, insets=(7.2, top, 7.2, bottom),
+                          **options)
+
+    cases = [
+        ("insets of 22 pt above and 22 below leave 28 pt, two lines (to compare)", box(22, 22)),
+        ("insets of 30 pt above and 30 below leave 12 pt, less than a line", box(30, 30)),
+        ("insets of 36 pt above and 36 below leave nothing", box(36, 36)),
+        ("insets of 40 pt above and 60 below, taller than the box", box(40, 60)),
+        ("as case 04, vertOverflow clip", box(40, 60, overflow="clip")),
+        ("as case 04, anchor ctr", box(40, 60, anchor="ctr")),
+        ("as case 04, anchor b", box(40, 60, anchor="b")),
+        ("an inset of 84 pt above, more than the box's height, and 0 below", box(84, 0)),
+        # As the LibreOffice document tdf137025.docx, which Word 16 saved, has it.
+        ("a box of 284 x 198 pt, insets of 85 and 113 pt leave nothing, anchor ctr", inline_box(
+            next(ids), 284, 198, four, insets=(28, 85, 57, 113), anchor="ctr",
+            overflow="overflow")),
+        ("VML, an inset of 7.2pt,40pt,7.2pt,60pt", vml_box(
+            "t1", "width:216pt;height:72pt", four, "7.2pt,40pt,7.2pt,60pt", first=True)),
+    ]
+    return Doc(
+        "E-textbox-no-room",
+        "Whether Word shows the text of a text box whose top and bottom insets leave it less "
+        "than a line, nothing or less than nothing, and where: four lines in inline boxes of "
+        "216 x 72 pt with a 0.5 pt outline, anchored at the top, in the middle and at the "
+        "bottom, with vertOverflow clip, with a top inset taller than the box, one box as a "
+        "document from outside has it, and a VML text box",
+        box_cases(cases, before=54, after=78) + para(run("End of the document.")),
+    )
+
+
+def textbox_joined() -> Doc:
+    ids, changes = itertools.count(1), itertools.count(1)
+    kinds = {
+        "": lambda: None,
+        "deleted": lambda: f'<w:del w:id="{next(changes)}" {REVISION}/>',
+        "hidden": lambda: VANISH,
+    }
+
+    def four(kind: str, joined: int) -> str:
+        """Four paragraphs of a line, the marks of the first joined of this kind."""
+        return "".join(para(run(f"Box line {k}"), mark=kinds[kind if k <= joined else ""]())
+                       for k in range(1, 5))
+
+    cases = []
+    for said, height, fit in (("written 48 pt tall", 48, "<a:noAutofit/>"),
+                              ("fitted (spAutoFit), written 90 pt tall", 90, "<a:spAutoFit/>")):
+        cases += [
+            (f"{what}, the box {said}", inline_box(next(ids), 216, height, four(kind, joined),
+                                                   fit=fit))
+            for what, kind, joined in (
+                ("four paragraphs (to compare)", "", 0),
+                ("the mark of line 1 deleted", "deleted", 1),
+                ("the mark of line 1 hidden", "hidden", 1),
+                ("the marks of lines 1 and 2 deleted", "deleted", 2),
+                ("the marks of lines 1 and 2 hidden", "hidden", 2))]
+    return Doc(
+        "E-textbox-joined",
+        "Whether Word joins the paragraphs of a text box whose marks are deleted as a tracked "
+        "change (w:del in the mark's w:rPr) or hidden (w:vanish), and so shows one or two lines "
+        "less of the four: in a box written 48 pt tall, which holds three, and in one fitted to "
+        "its text (a:spAutoFit), whose height tells their number; inline boxes 216 pt wide with "
+        "a 0.5 pt outline",
+        box_cases(cases, after=30) + para(run("End of the document.")),
+    )
+
+
+# 187 pt wide in Calibri 11 pt, in boxes 72 pt wide that start 180 pt from the margin: it stays
+# on the page whichever side it leaves its box on, and in a box that grows to its width.
+UNWRAPPED_TEXT = "A line of text that does not wrap in its box"
+UNWRAPPED_INDENT = {"left": 3600}
+
+
+def textbox_unwrapped() -> Doc:
+    ids = itertools.count(1)
+    fitted, written = "<a:spAutoFit/>", "<a:noAutofit/>"
+
+    def content(jc: str = "left") -> str:
+        return para(run(UNWRAPPED_TEXT), jc=jc)
+
+    def box(content_: str, fit: str, width: float = 72, wrap: str = "none") -> str:
+        return inline_box(next(ids), width, 36, content_, fit=fit, wrap=wrap)
+
+    def floating(align: str, width: float = 72) -> str:
+        return shape_run(anchored_drawing(
+            next(ids), width, 36, wps_shape(width, 36, content(), fit=fitted, wrap="none"),
+            across=("margin", align), down=("paragraph", 24)))
+
+    def vml(shape_id: str, textbox_style: str, first: bool = False) -> str:
+        return vml_text_shape("shape", shape_id, "width:72pt;height:36pt;mso-wrap-style:none",
+                              content(), textbox_style=textbox_style, first=first)
+
+    inline = [("wrap square, spAutoFit (to compare)", box(content(), fitted, wrap="square"))]
+    for fit, said in ((fitted, "spAutoFit"), (written, "noAutofit")):
+        inline += [(f"wrap none, {said}, the text aligned {jc}", box(content(jc), fit))
+                   for jc in ("left", "center", "right")]
+    inline += [
+        ("wrap none, spAutoFit, the box written 240 pt wide", box(content(), fitted, 240)),
+        ("wrap none, spAutoFit, a second line aligned right",
+         box(content() + para(run("Short"), jc="right"), fitted)),
+        ("VML, mso-wrap-style:none and mso-fit-shape-to-text:t",
+         vml("u1", "mso-fit-shape-to-text:t", True)),
+        ("VML, mso-wrap-style:none, not fitted", vml("u2", "")),
+    ]
+    body = "".join(
+        labelled_case(n, label, space=spacing(before=12))
+        + para(shape, space=spacing(before=6, after=36), ind=UNWRAPPED_INDENT)
+        for n, (label, shape) in enumerate(inline, 1))
+    n = len(inline)
+    for align in ("right", "center"):
+        n += 1
+        body += (labelled_case(n, f"floating, wrap none, spAutoFit, aligned {align} on the "
+                                  "margins", space=spacing(before=12))
+                 + para(floating(align) + run(f"The anchor of case {n:02d}."),
+                        space=spacing(after=72)))
+    n += 1
+    # The label of a document's sensitivity as Office puts it into headers, here with an outline
+    # and other words; its insets leave 5 pt across.
+    sensitivity = shape_run(anchored_drawing(
+        next(ids), 35, 48,
+        wps_shape(35, 48, para(run("Internal / Interne", size=10)), fit=fitted,
+                  wrap="none", insets=(0, 25, 30, 0), overflow="overflow"),
+        across=("page", "right"), down=("page", "top"), dist=(0, 0, 0, 0)))
+    body += (labelled_case(n, "as a sensitivity label, wrap none, spAutoFit, at the page's top "
+                              "right", page_break_before=True)
+             + para(sensitivity + run(f"The anchor of case {n:02d}.")))
+    return Doc(
+        "E-textbox-unwrapped",
+        "Where Word starts the text of a text box that does not wrap (wps:bodyPr wrap none) and "
+        "is wider than its box, for each alignment, whether it cuts the text off at the sides, "
+        "and how wide and tall it draws a box fitted to such text (a:spAutoFit): inline boxes "
+        "72 pt wide and one of 240 pt, VML text boxes with mso-wrap-style:none, floating boxes "
+        "aligned right and center, and a box like Office's sensitivity labels",
+        body + para(run("End of the document.")),
+    )
+
+
 # The PAGE field where a paragraph, a table row or a note goes on to another page. Every case is
 # a section numbered from 99, so that its pages are 99, 100 and 101, "ninety-nine", "one hundred"
 # and "one hundred one": in Liberation Serif 11 pt 50.1, 54.7 and 73.3 pt wide. Lines of exactly
@@ -17062,12 +17340,13 @@ PARAGRAPH_STROKES = (
 
 
 def stroked_box(name: str, eighths: int, color: str = "000000",
-                sides: tuple[str, ...] = BOX_SIDES) -> str:
+                sides: tuple[str, ...] = BOX_SIDES, between: str = "") -> str:
     """A w:pBdr of lines of this style on these sides, 1 pt from the text above and below it, or
-    between two paragraphs, and 4 pt beside it."""
+    between two paragraphs, and 4 pt beside it; w:between in a colour of its own if one is given."""
     return "<w:pBdr>" + "".join(
         f'<w:{side} w:val="{name}" w:sz="{eighths}" '
-        f'w:space="{4 if side in ("left", "right") else 1}" w:color="{color}"/>'
+        f'w:space="{4 if side in ("left", "right") else 1}" '
+        f'w:color="{between if between and side == "between" else color}"/>'
         for side in sides) + "</w:pBdr>"
 
 
@@ -17111,6 +17390,45 @@ def para_border_strokes() -> Doc:
         run_default_fonts=LIBERATION_FONTS,
         footnotes=tuple(notes["footnote"]),
         endnotes=tuple(notes["endnote"]),
+    )
+
+
+def para_border_double() -> Doc:
+    # A page holds 34 lines. A label and 32 lines leave 37.9 pt, room for a paragraph with the
+    # lines above and below it, 32 pt, and not for a second one.
+    def pair(n: int, borders: str) -> tuple[str, str]:
+        return (para(run(f"C{n:02d} the first paragraph"), borders=borders),
+                para(run(f"C{n:02d} the second paragraph"), borders=borders))
+
+    def told_apart(style: str) -> str:
+        """The box with w:between in red, so that the page tells its line from the others."""
+        return stroked_box(style, 12, sides=joined, between="FF0000")
+
+    joined = (*BOX_SIDES, "between")
+    body = (labelled_case(1, "double on all four sides, 1.5 pt")
+            + para(run("C01 the paragraph with borders"), borders=stroked_box("double", 12))
+            + para(run("C01 the paragraph after it"))
+            + labelled_case(2, "two paragraphs, double with w:between, 1.5 pt")
+            + "".join(pair(2, stroked_box("double", 12, sides=joined)))
+            + para(run("C02 the paragraph after them")))
+    for n, (said, borders) in enumerate((
+            ("double with w:between, 1.5 pt", stroked_box("double", 12, sides=joined)),
+            ("single with red w:between", told_apart("single")),
+            ("double without w:between, 1.5 pt", stroked_box("double", 12)),
+            ("double with red w:between", told_apart("double"))), 3):
+        body += (labelled_case(n, f"two paragraphs, the page ends between them, {said}",
+                               page_break_before=True)
+                 + plain_lines(n, 1, 32)
+                 + "".join(pair(n, borders))
+                 + para(run(f"C{n:02d} the paragraph after them")))
+    return exact_20_doc(
+        "E-para-border-double",
+        "Paragraph borders in double, 1.5 pt, w:space 1 above and below and 4 beside: on all "
+        "four sides of a paragraph; around two paragraphs with w:between, whether its lines "
+        "nest as two frames at the corners; and where a page ends between the two, which lines "
+        "Word draws below the first and above the second, with w:between in the colour of the "
+        "others and in red, beside single and double without w:between",
+        body + para(run("End of the document.")),
     )
 
 
@@ -17881,6 +18199,44 @@ def picture_turned_tight() -> Doc:
         body + para(run("End of the document.")),
         run_default_fonts=LIBERATION_FONTS,
         media=(TURNED_L_PICTURE,),
+        last_section=section(size=LETTER),
+    )
+
+
+def vml_picture_turned(mode: int = 15) -> Doc:
+    # As E-picture-turned's cases of DrawingML: a floating frame of 144 x 72 pt, 72 pt from the
+    # margin and 40 pt below its paragraph's top, with text around it, and one in a line.
+    turns = (("not turned (to compare)", ""), ("rotation:90", ";rotation:90"),
+             ("rotation:30", ";rotation:30"))
+    width, height = PATTERN_SIZE
+    body = ""
+    for n, (said, turn) in enumerate(turns, 1):
+        picture = vml_floating("image1.png", f"r{n}", PATTERN_SIZE, n, ("margin", TURNED_ACROSS),
+                               ("text", TURNED_DOWN), turn, wrap="square", first=n == 1)
+        body += (labelled_case(n, f"VML, floating, w10:wrap square, {said}",
+                               page_break_before=n == 3)
+                 + para(picture + run(wrap_text(n, 28)))
+                 + para(run(f"C{n:02d} the paragraph below"), space=spacing(after=24)))
+    for n, (said, turn) in enumerate(turns, len(turns) + 1):
+        picture = vml_frame("image1.png", f"r{n}", f"width:{width}pt;height:{height}pt{turn}")
+        # Turned in the room of its upright frame, it reaches 36 pt above that.
+        body += (labelled_case(n, f"VML, in line, {said}", space=spacing(after=36),
+                               page_break_before=n == 5)
+                 + para(run(f"C{n:02d} the line above") + line_break_run()
+                        + run("Before the picture ") + picture + run(" after it.")
+                        + line_break_run() + run(f"C{n:02d} the line below it"))
+                 + para(run(f"C{n:02d} the paragraph below"), space=spacing(after=36)))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-vml-picture-turned{suffix}",
+        "What room Word gives a turned VML picture of 144 x 72 pt (rotation:90 and rotation:30 "
+        "in the style of a v:shape), that of its turned or of its upright frame: floating with "
+        "text around it (w10:wrap square), 72 pt from the margin and 40 pt below its paragraph, "
+        f"and in a line of text, each beside one not turned; compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        run_default_fonts=LIBERATION_FONTS,
+        media=(PATTERN_PICTURE,),
         last_section=section(size=LETTER),
     )
 

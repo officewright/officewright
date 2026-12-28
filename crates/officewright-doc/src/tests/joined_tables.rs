@@ -30,7 +30,7 @@ fn table(properties: &str, grid: &[u32], rows: usize, name: &str) -> String {
 
 /// `w:tblBorders` of single lines of these sizes in eighths of a point: top, left,
 /// bottom, right, insideH, insideV; 0 for a side not written.
-fn borders(sizes: [u32; 6]) -> String {
+pub(super) fn borders(sizes: [u32; 6]) -> String {
     let sides = ["top", "left", "bottom", "right", "insideH", "insideV"];
     let sides: String = sides
         .iter()
@@ -42,7 +42,7 @@ fn borders(sizes: [u32; 6]) -> String {
 }
 
 /// A cell's side: its width for a line, else what it is.
-fn side(side: ir::BorderSide) -> String {
+pub(super) fn side(side: ir::BorderSide) -> String {
     match side {
         ir::BorderSide::Line(border) => format!("{}", border.width().0),
         ir::BorderSide::Inherit => "inherit".into(),
@@ -53,7 +53,7 @@ fn side(side: ir::BorderSide) -> String {
 }
 
 /// A cell's sides: top, start, bottom, end.
-fn sides(cell: &ir::Cell) -> [String; 4] {
+pub(super) fn sides(cell: &ir::Cell) -> [String; 4] {
     let borders = cell.borders();
     [
         side(borders.top()),
@@ -69,7 +69,7 @@ fn blocks(translation: &Translation) -> &[ir::Block] {
 }
 
 /// The only table of the first section's blocks, which are that table and a paragraph.
-fn joined(translation: &Translation) -> &ir::Table {
+pub(super) fn joined(translation: &Translation) -> &ir::Table {
     match blocks(translation) {
         [ir::Block::Table(table), ir::Block::Paragraph(_)] => table,
         other => panic!("not one table and a paragraph: {other:?}"),
@@ -270,7 +270,8 @@ fn gives_the_frames_of_a_joined_table_whose_cells_stand_apart_its_inside_borders
     // Where cells stand apart, each has a frame of the table's borders between cells, at the
     // table's edges too, and the table's shading fills the gaps alone: so the later table's
     // cells take neither its outer borders nor its shading, as those of the first do not. The
-    // outline and the shading of the gaps are the joined table's.
+    // outline and the shading of the gaps are the joined table's, and borders between cells
+    // that are its too are left to the layout.
     let spacing = r#"<w:tblCellSpacing w:w="100" w:type="dxa"/>"#;
     let yellow = r#"<w:shd w:val="clear" w:fill="FFFF99"/>"#;
     let red = r#"<w:tc><w:tcPr><w:tcBorders><w:left w:val="single" w:sz="24"/></w:tcBorders><w:shd w:val="clear" w:fill="FF0000"/></w:tcPr><w:p>"#;
@@ -282,26 +283,32 @@ fn gives_the_frames_of_a_joined_table_whose_cells_stand_apart_its_inside_borders
     };
     let props = |sizes: [u32; 6], shading: &str| format!("{spacing}{}{shading}", borders(sizes));
     let same = props(outer, yellow);
-    let translation = entries(&same, &same);
-    let rows = joined(&translation).rows();
-    for (row, cells) in [(1, ["3", "1.5"]), (2, ["1.5", "1.5"])] {
-        for (cell, start) in rows[row].cells().iter().zip(cells) {
-            assert_eq!(sides(cell), ["0.5", start, "0.5", "1.5"], "row {row}");
+    let other = props([8, 16, 24, 32, 6, 20], yellow);
+    for (second, across, down) in [(&same, "inherit", "inherit"), (&other, "0.75", "2.5")] {
+        let translation = entries(&same, second);
+        let rows = joined(&translation).rows();
+        for (row, cells) in [(1, ["3", down]), (2, [down, down])] {
+            for (cell, start) in rows[row].cells().iter().zip(cells) {
+                assert_eq!(sides(cell), [across, start, across, down], "row {row}");
+            }
         }
+        let filled: Vec<bool> = rows
+            .iter()
+            .flat_map(ir::Row::cells)
+            .map(|cell| cell.shading().is_some())
+            .collect();
+        assert_eq!(filled, [false, false, true, false, false, false]);
+        assert!(translation.left_out().is_empty());
     }
-    let filled: Vec<bool> = rows
-        .iter()
-        .flat_map(ir::Row::cells)
-        .map(|cell| cell.shading().is_some())
-        .collect();
-    assert_eq!(filled, [false, false, true, false, false, false]);
-    assert!(translation.left_out().is_empty());
     // The spacing of the first table decides, since the later one's rows take it.
-    let plain = format!("{}{yellow}", borders(outer));
-    for (first, second, frames) in [(&same, &plain, true), (&plain, &same, false)] {
+    let green = r#"<w:shd w:val="clear" w:fill="99FF99"/>"#;
+    let sizes = [8, 8, 16, 16, 6, 20];
+    let plain = format!("{}{green}", borders(sizes));
+    let (spaced, first) = (props(sizes, green), format!("{}{yellow}", borders(outer)));
+    for (first, second, frames) in [(&same, &plain, true), (&first, &spaced, false)] {
         let translation = entries(first, second);
         let last = &joined(&translation).rows()[2].cells()[1];
-        let expected = if frames { ["0.5", "1.5"] } else { ["3", "4"] };
+        let expected = if frames { ["0.75", "2.5"] } else { ["2", "2"] };
         assert_eq!(sides(last)[2..], expected, "{frames}");
         assert_eq!(last.shading().is_none(), frames);
     }
@@ -310,10 +317,7 @@ fn gives_the_frames_of_a_joined_table_whose_cells_stand_apart_its_inside_borders
     // rows has, are not.
     let lists = |second: &str| !entries(&same, second).left_out().is_empty();
     assert!(lists(&props(outer, "")));
-    assert!(lists(&props(
-        outer,
-        r#"<w:shd w:val="clear" w:fill="99FF99"/>"#
-    )));
+    assert!(lists(&props(outer, green)));
     assert!(lists(&props([8, 8, 24, 32, 4, 12], yellow)));
     assert!(lists(&props([8, 16, 8, 32, 4, 12], yellow)));
     assert!(lists(&props([8, 16, 24, 8, 4, 12], yellow)));

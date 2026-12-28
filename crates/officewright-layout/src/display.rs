@@ -12,18 +12,19 @@ use std::sync::Arc;
 use officewright_core::{Color, Pt};
 use officewright_font::{FaceId, FontFace, GlyphId};
 
-use crate::edges::{off_page, past_lines};
+use crate::edges::{off_page, past_lines, rotation};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Block, Border, BorderStyle,
-    ColorValue, CompatFlag, Crop, Document, HorizontalAnchor, HorizontalPlacement,
-    HorizontalReference, Inline, Insets, LineDash, LineSpacing, LinkTarget, ObjectContent,
-    Paragraph, ParagraphProps, RunStyle, Shading, ShadingPattern, Shape, ShapeGeometry, Size,
-    TabKind, TabLeader, TablePosition, TextBox, TextBoxAnchor, UnderlineKind, VerticalAnchor,
-    VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
+    ColorValue, CompatFlag, CompatMode, Crop, Document, HorizontalAnchor, HorizontalPlacement,
+    HorizontalReference, ImageFormat, ImageId, Inline, Insets, LineDash, LineSpacing, LinkTarget,
+    ObjectContent, Paragraph, ParagraphProps, RunStyle, Shading, ShadingPattern, Shape,
+    ShapeGeometry, Size, TabKind, TabLeader, TablePosition, TextBox, TextBoxAnchor, TextBoxFit,
+    UnderlineKind, VerticalAnchor, VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
 };
 use crate::itemize::{Item, Itemized, TextRun, drawn_size, script_offset};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
+use crate::links::MIN_LINK;
 use crate::metrics::{TypoRule, line_metrics};
 use crate::paragraph::{
     ParagraphLayout, border_lines, border_measure, border_room, own_space_after, own_space_before,
@@ -47,20 +48,128 @@ const BAR_TAB_WIDTH: Pt = Pt(0.14);
 pub(crate) const NOT_AROUND_FRAME_FLOATS: &str = "text does not wrap around the floating \
     objects of headers, footers and notes yet: it runs over or under them";
 
-/// What is reported of a picture turned by a quarter, in a line of text or with text around
-/// it, which Word gives the room of its turned frame.
+/// What is reported of a picture turned by about a quarter that gets the room of its upright
+/// frame, where its turned one reaches past that.
 const ROOM_OF_UPRIGHT_FRAME: &str = "text leaves pictures turned by about 90 or 270 degrees the \
-    room of their upright frame, not of the turned one: they may cover text";
+    room of their upright frame in the compatibility modes of Word 2007 and older: they may cover \
+    text";
 
-/// Whether `content` is a picture that Word gives the room of its turned frame, another one
-/// than that of its frame of `size`: the frame of a picture turned by 90, 270 and -90 degrees,
-/// but not by 30 (`E-picture-turned` cases 01 to 12). That the frame turns from 45 degrees on
-/// is a hypothesis, which no Word render shows yet.
-fn takes_turned_room(content: &ObjectContent, size: Size) -> bool {
-    let ObjectContent::Picture(picture) = content else {
-        return false;
-    };
-    size.width() != size.height() && (45.0..135.0).contains(&picture.rotation().rem_euclid(180.0))
+/// How far the turned frame of a picture may reach past the room it gets before that is
+/// reported: the effects Word writes for a turned picture, which make that room as high as
+/// what it draws, end up to 1.2 pt before it, 15.4 pt past the frame of 210 by 177 pt that
+/// LibreOffice's `tdf103001.docx` turns by 90 degrees, which needs 16.6.
+const SHORT_EFFECTS: f64 = 1.5;
+
+/// Whether a picture of image `image` of `document` is drawn upright and not mirrored however
+/// the document turns and mirrors it: an EMF or WMF picture, as the vector graphics it holds or
+/// as the grey box of one that cannot be drawn. The painter and all that measures pictures ask
+/// here, so that a picture has the room of what is drawn.
+pub(crate) fn drawn_upright(document: &Document, image: ImageId) -> bool {
+    document
+        .image(image)
+        .is_some_and(|data| matches!(data.format(), ImageFormat::Emf | ImageFormat::Wmf))
+}
+
+/// How many degrees a picture of image `image`, which `document` turns by `rotation`, is drawn
+/// turned clockwise about the middle of its frame ([`drawn_upright`]).
+pub(crate) fn drawn_rotation(document: &Document, image: ImageId, rotation: f64) -> f64 {
+    if drawn_upright(document, image) {
+        0.0
+    } else {
+        rotation
+    }
+}
+
+/// Whether what is turned by `rotation` degrees is turned by about a quarter, one way or the
+/// other: from 45 degrees on, up to 135, and from 225 up to 315.
+fn by_a_quarter(rotation: f64) -> bool {
+    (45.0..135.0).contains(&rotation.rem_euclid(180.0))
+}
+
+/// Whether `content` is a picture of `document` that has the room of its turned frame, as Word
+/// gives it: one drawn turned ([`drawn_rotation`]) by 90, 270 and -90 degrees, but not by 30, in
+/// the modes of Word 2013 and 2010 (`E-picture-turned` and `E-picture-turned-14`, cases 01 to
+/// 12).
+///
+/// Hypotheses, which no Word render shows yet (#1009):
+///
+/// - The frame turns from 45 degrees on ([`by_a_quarter`]). The effects Word writes for a
+///   floating DrawingML object (`wp:effectExtent`), what the turned object needs past its
+///   frame, are in Word 2010's mode past the turned frame at 45.2 and 110 degrees
+///   (LibreOffice's `wrap-tight-through.docx` and `position-and-rotation.docx`) and past the
+///   upright one at 31.3 (`fdo75722-dml.docx`).
+/// - It does not turn in Word 2007's mode and older ones. For a floating DrawingML picture
+///   those effects are there past the upright frame at 75 degrees
+///   (`tdf143475_rotatedWord2007image.docx`), and its text would run over the picture if it had
+///   the room of its turned frame.
+/// - That holds for pictures in line in those modes too, for which the effects tell nothing:
+///   Word writes them past the upright frame in Word 2010's mode (`tdf103001.docx`, 90 and 270
+///   degrees) as in Word 2007's (`tdf143475_rotatedWord2007imageInline.docx`, 75 degrees), and
+///   yet gives such a picture in Word 2010's mode the turned frame with these effects around it
+///   (`E-picture-turned-14` case 08).
+/// - Pictures written as VML, which has no such effects, follow the same rule as those of
+///   DrawingML, floating and in line, in every mode.
+fn takes_turned_room(document: &Document, content: &ObjectContent) -> bool {
+    document.settings().compat_mode() >= CompatMode::Word2010
+        && by_a_quarter(rotation(document, content))
+}
+
+/// How far a frame of `size` turned by a quarter about its middle reaches past the upright one
+/// at each side, less than nothing where it ends inside that: its width and height exchanged.
+fn turned_past_frame(size: Size) -> Insets {
+    let across = (size.height().0 - size.width().0) / 2.0;
+    Insets::default()
+        .with_left(Pt(across))
+        .with_top(Pt(-across))
+        .with_right(Pt(across))
+        .with_bottom(Pt(-across))
+}
+
+/// How far the room of an object of `document` that shows `content` in a frame of `size`
+/// reaches past that frame at each side, less than nothing where it ends inside the frame: the
+/// room the object takes in its line and keeps text out of, and that an alignment positions. It
+/// is what the object's `effects` take, and for a picture that has the room of its turned frame
+/// ([`takes_turned_room`]) how far that frame reaches past the upright one: it has the same
+/// middle, the width and the height exchanged, and the effects lie around it. A picture of 144
+/// by 72 pt turned by 90 degrees takes 72 pt of its line and makes it 144 pt high, 216 with
+/// effects of 36 pt above and below (`E-picture-turned` cases 09 and 08); floating, its upright
+/// frame from 40 to 112 pt below its paragraph, it keeps lines out from 4 to 148 pt (cases 01,
+/// 03a, 03b, 05 and 07), and text wrapped square starts its distance past the side of the turned
+/// frame (cases 11 and 16). That an alignment positions the turned frame is a hypothesis, as no
+/// render shows it.
+pub(crate) fn room_past_frame(
+    document: &Document,
+    (content, size): (&ObjectContent, Size),
+    effects: Insets,
+) -> Insets {
+    if !takes_turned_room(document, content) {
+        return effects;
+    }
+    let turned = turned_past_frame(size);
+    Insets::default()
+        .with_left(Pt(effects.left().0 + turned.left().0))
+        .with_top(Pt(effects.top().0 + turned.top().0))
+        .with_right(Pt(effects.right().0 + turned.right().0))
+        .with_bottom(Pt(effects.bottom().0 + turned.bottom().0))
+}
+
+/// Whether `content`, shown by an object of `document` in a frame of `size`, is a picture turned
+/// by about a quarter that has the room of its upright frame ([`takes_turned_room`]), while its
+/// turned one reaches past `room`, what text leaves free past the upright one at each side, by
+/// more than [`SHORT_EFFECTS`].
+fn turned_past_room(
+    document: &Document,
+    (content, size): (&ObjectContent, Size),
+    room: Insets,
+) -> bool {
+    let turned = turned_past_frame(size);
+    let past = |turned: Pt, room: Pt| turned.0 > room.0 + SHORT_EFFECTS;
+    by_a_quarter(rotation(document, content))
+        && !takes_turned_room(document, content)
+        && (past(turned.left(), room.left())
+            || past(turned.top(), room.top())
+            || past(turned.right(), room.right())
+            || past(turned.bottom(), room.bottom()))
 }
 
 /// The most glyphs a tab leader is drawn with. A longer one, which only a tiny font in a
@@ -109,6 +218,14 @@ const DARK_BACKGROUND: u32 = 63_750;
 /// each side: Word's reference of `E-para-shading.docx` (#309) shades 1.42 to 1.56 pt
 /// further, within the rounding of its coordinates.
 const SHADING_OUTSET: f64 = 1.5;
+
+/// How far text reaches past the bottom inset of its text box before it is cut off there:
+/// less than this shows nowhere.
+const CUTS: f64 = 0.05;
+
+/// How far past its frame a text box cut off at its bottom shows its text at the other
+/// sides: farther than any page of Word's, whose sides are 22 in at most.
+const UNCUT: f64 = 1584.0;
 
 /// A point on a page: from its left edge and from its top edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -378,7 +495,8 @@ pub(crate) struct PageBox {
 }
 
 /// A floating object drawn on a page: in front of the text or behind it, its place in the
-/// stack of floating objects, the top and bottom of its frame, and what it draws.
+/// stack of floating objects, the top and bottom of its frame, turned where the object takes
+/// the room of its turned frame ([`room_past_frame`]), and what it draws.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Float {
     pub(crate) behind: bool,
@@ -445,14 +563,19 @@ pub(crate) fn stack(items: Vec<DisplayItem>, mut floats: Vec<Float>) -> Vec<Disp
 /// of a paragraph split over pages, that part's top; the gutter counts into the left
 /// margin, and mirrored margins (`w:mirrorMargins`, not laid out yet) do not swap the
 /// left and right ones.
+///
+/// `size` is that of its frame, which for a text box fitted to its text is not the size the
+/// document gives it (`ParagraphLayout::frame_size`).
 pub(crate) fn float_position(
-    object: &AnchoredObject,
+    document: &Document,
+    (object, size): (&AnchoredObject, Size),
     page: &PageBox,
     anchor: (f64, (f64, f64), f64),
 ) -> (f64, f64) {
+    let room = room_past_frame(document, (object.content(), size), object.effect_extent());
     position(
         (object.horizontal(), object.vertical()),
-        (object.size(), object.effect_extent()),
+        (size, room),
         page,
         anchor,
     )
@@ -1866,12 +1989,13 @@ impl Painting<'_, '_, '_> {
         let Some(Inline::Anchored(object)) = inline_at(self.paragraph.inlines(), path) else {
             return;
         };
-        let (x, y) = float_position(object, &page, anchor);
+        let size = self.layout.frame_size(item, object.size());
+        let (x, y) = float_position(self.document, (object, size), &page, anchor);
         // The text of a text box is measured line by line (`text_box`). A picture that
         // reaches past an edge shows as much of itself as the document wants, as one along
         // the edges of a cover does.
         if !matches!(object.content(), ObjectContent::TextBox(_))
-            && off_page(object, (x, y), (page.width, page.height))
+            && off_page(self.document, object, (x, y), (page.width, page.height))
         {
             self.fonts.report_once(
                 ReportKind::Overflow,
@@ -1881,16 +2005,22 @@ impl Painting<'_, '_, '_> {
                     .to_owned(),
             );
         }
-        if object.wrap() != Wrap::None && takes_turned_room(object.content(), object.size()) {
-            self.report_room_of_upright_frame();
-        }
         let points = self.exclusions.as_ref().map_or(0, |(_, points)| *points);
         match (
             &mut self.exclusions,
-            Exclusion::within(object, (x, y), points),
+            Exclusion::within(self.document, object, (size, (x, y)), points),
         ) {
             (_, None) => {}
             (Some((exclusions, points)), Some(exclusion)) => {
+                let shown = (object.content(), size);
+                let kept = exclusion.past_frame((x, y), size);
+                if kept.is_some_and(|room| turned_past_room(self.document, shown, room)) {
+                    self.fonts.report_once(
+                        ReportKind::FeatureUnsupported,
+                        self.location,
+                        ROOM_OF_UPRIGHT_FRAME.to_owned(),
+                    );
+                }
                 // Without a wrap polygon of three points at least and
                 // `MAX_OUTLINE_POINTS` at most, or past the points the page has left of
                 // `MAX_PAGE_OUTLINE_POINTS`, text wrapped tight or through goes around the
@@ -1916,30 +2046,36 @@ impl Painting<'_, '_, '_> {
             ),
         }
         let mut items = Vec::new();
-        let at = Point { x: Pt(x), y: Pt(y) };
-        // An object in a link takes the link over its frame, before the links of a text
-        // box's own text, which viewers then find over it.
+        let turned = room_past_frame(self.document, (object.content(), size), Insets::default());
+        let (top, bottom) = (y - turned.top().0, y + size.height().0 + turned.bottom().0);
+        // An object in a link takes the link over its frame, the turned one where it takes
+        // the room of that, before the links of a text box's own text, which viewers then
+        // find over it.
         if let Some(target) = crate::links::target_of(&self.layout.itemized, item) {
             items.push(DisplayItem::Link {
-                at,
-                width: object.size().width(),
-                height: object.size().height(),
+                at: Point {
+                    x: Pt(x - turned.left().0),
+                    y: Pt(top),
+                },
+                width: Pt(size.width().0 + turned.left().0 + turned.right().0),
+                height: Pt(bottom - top),
                 target,
             });
         }
-        self.content(item, object.content(), (at, object.size()), &mut items);
+        let at = Point { x: Pt(x), y: Pt(y) };
+        self.content(item, object.content(), (at, size), &mut items);
         self.floats.push(Float {
             behind: object.behind_text(),
             z_order: object.z_order(),
-            top: at.y,
-            bottom: Pt(at.y.0 + object.size().height().0),
+            top: Pt(top),
+            bottom: Pt(bottom),
             items,
         });
     }
 
     /// Adds to `out` what the inline object of item `item` shows, its box's top left
-    /// corner at `x`, `top`: inside the room its effects take, and `raise` higher where
-    /// that is the space laid out above its line and the object is raised by it
+    /// corner at `x`, `top`: inside the room it takes ([`room_past_frame`]), and `raise` higher
+    /// where that is the space laid out above its line and the object is raised by it
     /// ([`raised_by_space_before`](crate::ir::InlineObject::raised_by_space_before)).
     fn object(&mut self, item: usize, x: f64, top: f64, raise: f64, out: &mut Vec<DisplayItem>) {
         let Some(Item::Object(path)) = self.layout.itemized.items.get(item) else {
@@ -1948,10 +2084,16 @@ impl Painting<'_, '_, '_> {
         let Some(Inline::Object(object)) = inline_at(self.paragraph.inlines(), path) else {
             return;
         };
-        if takes_turned_room(object.content(), object.size()) {
-            self.report_room_of_upright_frame();
+        let size = self.layout.frame_size(item, object.size());
+        let shown = (object.content(), size);
+        if turned_past_room(self.document, shown, object.effect_extent()) {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                self.location,
+                ROOM_OF_UPRIGHT_FRAME.to_owned(),
+            );
         }
-        let extent = object.effect_extent();
+        let extent = room_past_frame(self.document, shown, object.effect_extent());
         let raise = if object.raised_by_space_before() {
             raise
         } else {
@@ -1961,15 +2103,7 @@ impl Painting<'_, '_, '_> {
             x: Pt(x + extent.left().0),
             y: Pt(top + extent.top().0 - raise),
         };
-        self.content(item, object.content(), (at, object.size()), out);
-    }
-
-    fn report_room_of_upright_frame(&mut self) {
-        self.fonts.report_once(
-            ReportKind::FeatureUnsupported,
-            self.location,
-            ROOM_OF_UPRIGHT_FRAME.to_owned(),
-        );
+        self.content(item, object.content(), (at, size), out);
     }
 
     /// Adds to `out` what `content`, shown by the object of item `item`, draws in its
@@ -1999,10 +2133,18 @@ impl Painting<'_, '_, '_> {
 
     /// Adds to `out` what `text_box`, shown by the object of item `item`, draws in its
     /// frame, whose top left corner is at `at`: its fill, its paragraphs inside its insets
-    /// and where its anchor puts them down the box, and its outline along the frame. Text
-    /// taller than the room inside the insets starts at its top and runs on past the
-    /// frame, as `vertOverflow="overflow"`, the default, has it (ECMA-376 Part 1,
-    /// §21.1.2.1.1; a hypothesis until Word renders `E-textbox-anchor.docx`).
+    /// and where its anchor puts them down the box, and its outline along the frame.
+    ///
+    /// Text taller than the room inside the insets starts at its top, whatever its anchor,
+    /// and is cut off at the bottom inset ([`TextBoxFit::Cut`]), though the default of
+    /// `vertOverflow` is `overflow` (ECMA-376 Part 1, §21.1.2.1.1): Word's render of
+    /// `word-rules/E-textbox-anchor.docx` shows three of the six lines of a box 48 pt tall,
+    /// and its PDF holds the text of all six (cases 04 to 06). The fourth line starts at the
+    /// inset there, so that a cut below the last whole line would look the same; one at the
+    /// frame would show the tops of its letters. Hypotheses until a Word render: the inset is
+    /// where the text is cut, a line across it is cut through, a box whose insets leave no room
+    /// cuts nothing off, `overflow` written out changes nothing, a VML box is cut alike, and
+    /// pictures, shading and borders are cut as the text is.
     fn text_box(
         &mut self,
         item: usize,
@@ -2025,9 +2167,13 @@ impl Painting<'_, '_, '_> {
             let insets = text_box.insets();
             // Centred text, as DrawingML describes it: Word's references of
             // `letter-cfpb-validation-notice` and its `-es` twin draw the text of a centred
-            // box where this puts it, to a few tenths of a point (#465, #541). Bottom text is
-            // a hypothesis.
-            let free = (height - insets.top().0 - insets.bottom().0 - laid.height).max(0.0);
+            // box where this puts it, to a few tenths of a point (#465, #541), and so does
+            // `word-rules/E-textbox-anchor.docx`, case 03, with bottom text.
+            let room = height - insets.top().0 - insets.bottom().0;
+            // Insets that leave no room would cut all of the text off.
+            let cuts = text_box.fit() == TextBoxFit::Cut && room > 0.0;
+            let cut = (cuts && laid.height > room + CUTS).then(|| top + insets.top().0 + room);
+            let free = (room - laid.height).max(0.0);
             let start = top
                 + insets.top().0
                 + match text_box.anchor() {
@@ -2035,6 +2181,19 @@ impl Painting<'_, '_, '_> {
                     TextBoxAnchor::Bottom => free,
                     _ => 0.0,
                 };
+            let first = out.len();
+            if let Some(bottom) = cut {
+                // Cut at its bottom only: at the other sides nothing says that Word does.
+                out.push(DisplayItem::PushClip {
+                    at: Point {
+                        x: Pt(left - UNCUT),
+                        y: Pt(top - UNCUT),
+                    },
+                    width: Pt(width + 2.0 * UNCUT),
+                    height: Pt(bottom - top + UNCUT),
+                });
+            }
+            let mut cuts_text = false;
             for (block, inner, offset) in &laid.paragraphs {
                 let Some(Block::Paragraph(paragraph)) = text_box.blocks().get(*block) else {
                     continue;
@@ -2092,11 +2251,55 @@ impl Painting<'_, '_, '_> {
                     out,
                 );
                 painting.paint(lines, origin, out);
+                // The lines that start above the cut, which the page may show.
+                let mut shown = inner.lines.len();
+                if let Some(bottom) = cut {
+                    let mut line_top = origin.y.0;
+                    shown = 0;
+                    for line in &inner.lines {
+                        let line_bottom = line_top + line.advance();
+                        shown += usize::from(line_top < bottom);
+                        cuts_text |= !line.pieces.is_empty() && line_bottom > bottom + CUTS;
+                        line_top = line_bottom;
+                    }
+                }
                 if let Some(page) = self.page {
                     let of = (self.document, paragraph);
-                    let lines = (inner, 0..inner.lines.len());
-                    past_lines(of, lines, origin, (page.width, page.height), self.fonts)
-                        .report(self.fonts, self.location);
+                    past_lines(
+                        of,
+                        (inner, 0..shown),
+                        origin,
+                        (page.width, page.height),
+                        self.fonts,
+                    )
+                    .report(self.fonts, self.location);
+                }
+            }
+            if let Some(bottom) = cut {
+                // The painter leaves out a link of which the cut leaves less than a link may
+                // be; one smaller than that in itself is left out wherever it is.
+                let cuts_links = out.iter().skip(first).any(|item| match item {
+                    DisplayItem::Link {
+                        at, width, height, ..
+                    } => width.0.min(height.0) >= MIN_LINK && bottom - at.y.0 < MIN_LINK,
+                    _ => false,
+                });
+                out.push(DisplayItem::PopClip);
+                if cuts_text {
+                    self.fonts.report_once_at(
+                        ReportKind::Overflow,
+                        self.location,
+                        "text taller than its text box is cut off at the box's bottom inset"
+                            .to_owned(),
+                    );
+                }
+                if cuts_links {
+                    self.fonts.report_once_at(
+                        ReportKind::Overflow,
+                        self.location,
+                        "links that a text box cuts off at its bottom inset are left out"
+                            .to_owned(),
+                    );
                 }
             }
         }
@@ -2768,7 +2971,12 @@ mod tests {
                     .with_relative_to(down.0)
                     .with_placement(down.1),
             );
-            float_position(&object, &page(odd), (150.0, (300.0, 320.0), 280.0))
+            float_position(
+                &document,
+                (&object, object.size()),
+                &page(odd),
+                (150.0, (300.0, 320.0), 280.0),
+            )
         };
         let offset = |d: f64| HorizontalPlacement::Offset(Pt(d));
         let down = |d: f64| VerticalPlacement::Offset(Pt(d));
@@ -2956,7 +3164,12 @@ mod tests {
                     .with_right(Pt(right))
                     .with_bottom(Pt(bottom)),
             );
-            float_position(&object, &page, (150.0, (300.0, 320.0), 280.0))
+            float_position(
+                &document,
+                (&object, object.size()),
+                &page,
+                (150.0, (300.0, 320.0), 280.0),
+            )
         };
         let offset = |d: f64| HorizontalPlacement::Offset(Pt(d));
         let down = |d: f64| VerticalPlacement::Offset(Pt(d));
@@ -3021,6 +3234,248 @@ mod tests {
                 "{across:?} {vertical:?} {effects:?}"
             );
         }
+    }
+
+    /// An empty document in the compatibility mode `mode`.
+    fn in_mode(mode: CompatMode) -> Document {
+        Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode))
+    }
+
+    /// A document in the compatibility mode `mode` and what an object of it shows, a picture in
+    /// `format` turned by `rotation` degrees.
+    fn turned_picture(
+        mode: CompatMode,
+        format: ImageFormat,
+        rotation: f64,
+    ) -> (Document, ObjectContent) {
+        let mut document = in_mode(mode);
+        let image = document.add_image(ImageData::new(format, &b"not read here"[..]));
+        let picture = crate::ir::Picture::new(image).with_rotation(rotation);
+        (document, ObjectContent::Picture(picture))
+    }
+
+    /// `left`, `top`, `right` and `bottom` as insets.
+    fn insets([left, top, right, bottom]: [f64; 4]) -> Insets {
+        Insets::default()
+            .with_left(Pt(left))
+            .with_top(Pt(top))
+            .with_right(Pt(right))
+            .with_bottom(Pt(bottom))
+    }
+
+    #[test]
+    fn a_picture_turned_by_a_quarter_takes_the_room_of_its_turned_frame() {
+        // The frame of 60 by 30 turned about its middle is 30 by 60: it ends 15 inside the
+        // upright one at the left and right and reaches 15 past it above and below. The
+        // effects lie around it (`E-picture-turned` cases 08, 15 and 16).
+        const UPRIGHT: [f64; 4] = [1.0, 2.0, 3.0, 4.0];
+        const TURNED: [f64; 4] = [-14.0, 17.0, -12.0, 19.0];
+        let past = |(document, content): &(Document, ObjectContent), size: (f64, f64)| {
+            let shown = (content, Size::new(Pt(size.0), Pt(size.1)));
+            let room = room_past_frame(document, shown, insets(UPRIGHT));
+            [room.left(), room.top(), room.right(), room.bottom()].map(|side| side.0)
+        };
+        let png = |rotation| turned_picture(CompatMode::Word2013, ImageFormat::Png, rotation);
+        for rotation in [45.0, 90.0, 134.9, 225.0, 270.0, 314.9, 450.0, -90.0, -135.0] {
+            let picture = png(rotation);
+            assert_eq!(past(&picture, (60.0, 30.0)), TURNED, "{rotation}");
+            let high = past(&picture, (30.0, 60.0));
+            assert_eq!(high, [16.0, -13.0, 18.0, -11.0], "{rotation}");
+            assert_eq!(past(&picture, (30.0, 30.0)), UPRIGHT, "{rotation}");
+        }
+        for rotation in [0.0, 30.0, 44.9, 135.0, 180.0, 224.9, 315.0, 360.0, -44.9] {
+            let upright = past(&png(rotation), (60.0, 30.0));
+            assert_eq!(upright, UPRIGHT, "{rotation}");
+        }
+        let shape = ObjectContent::Shape(Shape::new(ShapeGeometry::Rectangle));
+        let shape = (in_mode(CompatMode::Word2013), shape);
+        assert_eq!(past(&shape, (60.0, 30.0)), UPRIGHT);
+        // The frame turns in Word 2010's mode too, not in older ones.
+        for (mode, expected) in [
+            (CompatMode::Word2010, TURNED),
+            (CompatMode::Word2007, UPRIGHT),
+            (CompatMode::Word2003, UPRIGHT),
+        ] {
+            let picture = turned_picture(mode, ImageFormat::Png, 90.0);
+            assert_eq!(past(&picture, (60.0, 30.0)), expected, "{mode:?}");
+        }
+        // A picture has the room of what is drawn: the grey box of a format no PDF takes is
+        // drawn turned, EMF and WMF pictures are not.
+        for (format, expected) in [
+            (ImageFormat::Jpeg, TURNED),
+            (ImageFormat::Other("gif".into()), TURNED),
+            (ImageFormat::Emf, UPRIGHT),
+            (ImageFormat::Wmf, UPRIGHT),
+        ] {
+            for rotation in [90.0, -90.0] {
+                let picture = turned_picture(CompatMode::Word2013, format.clone(), rotation);
+                let room = past(&picture, (60.0, 30.0));
+                assert_eq!(room, expected, "{format:?} {rotation}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_turned_frame_past_the_room_of_the_upright_one_is_noticed() {
+        // A frame of 60 by 30 turned by a quarter reaches 15 past the upright one above and
+        // below, one of 30 by 60 at the left and right, and effects up to 1.5 pt short of that
+        // hold it.
+        let (wide, high) = ((60.0, 30.0), (30.0, 60.0));
+        let png = ImageFormat::Png;
+        for (mode, format, rotation, size, room, expected) in [
+            (CompatMode::Word2007, &png, 90.0, wide, [0.0; 4], true),
+            (CompatMode::Word2003, &png, -90.0, wide, [0.0; 4], true),
+            (CompatMode::Word2007, &png, 60.0, high, [0.0; 4], true),
+            (CompatMode::Word2007, &png, 30.0, wide, [0.0; 4], false),
+            (
+                CompatMode::Word2007,
+                &png,
+                90.0,
+                (30.0, 30.0),
+                [0.0; 4],
+                false,
+            ),
+            // At one side, and just short of it.
+            (
+                CompatMode::Word2007,
+                &png,
+                90.0,
+                wide,
+                [0.0, 13.6, 0.0, 13.6],
+                false,
+            ),
+            (
+                CompatMode::Word2007,
+                &png,
+                90.0,
+                wide,
+                [0.0, 13.4, 0.0, 15.0],
+                true,
+            ),
+            (
+                CompatMode::Word2007,
+                &png,
+                90.0,
+                wide,
+                [0.0, 15.0, 0.0, 13.4],
+                true,
+            ),
+            (
+                CompatMode::Word2007,
+                &png,
+                90.0,
+                high,
+                [13.6, 0.0, 13.6, 0.0],
+                false,
+            ),
+            (
+                CompatMode::Word2007,
+                &png,
+                90.0,
+                high,
+                [13.4, 0.0, 15.0, 0.0],
+                true,
+            ),
+            (
+                CompatMode::Word2007,
+                &png,
+                90.0,
+                high,
+                [15.0, 0.0, 13.4, 0.0],
+                true,
+            ),
+            // One that has the room of its turned frame, whatever effects take of it.
+            (CompatMode::Word2010, &png, 90.0, wide, [-20.0; 4], false),
+            // One that is drawn upright.
+            (
+                CompatMode::Word2007,
+                &ImageFormat::Emf,
+                90.0,
+                wide,
+                [0.0; 4],
+                false,
+            ),
+        ] {
+            let (document, content) = turned_picture(mode, format.clone(), rotation);
+            let shown = (&content, Size::new(Pt(size.0), Pt(size.1)));
+            assert_eq!(
+                turned_past_room(&document, shown, insets(room)),
+                expected,
+                "{mode:?} {format:?} {rotation} {size:?} {room:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_alignment_places_the_turned_frame_of_a_picture_and_an_offset_the_upright_one() {
+        use crate::ir::{HorizontalAnchor, Picture, VerticalAnchor};
+
+        // A picture of 100 x 50 turned by a quarter, its turned frame 50 x 100, with a shadow
+        // of 4 pt at the left, 6 above, 20 at the right and 18 below, on the page of
+        // `floating_objects_go_where_their_references_and_placements_say`. The offset places
+        // the upright frame (`E-picture-turned` case 01).
+        let mut document = in_mode(CompatMode::Word2013);
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let page = PageBox {
+            width: 600.0,
+            height: 800.0,
+            margins: [72.0, 72.0, 528.0, 728.0],
+            column: [72.0, 528.0],
+            odd: true,
+        };
+        let at = |across: HorizontalPlacement, down: VerticalPlacement| {
+            let object = AnchoredObject::new(
+                ObjectContent::Picture(Picture::new(image).with_rotation(90.0)),
+                Size::new(Pt(100.0), Pt(50.0)),
+                HorizontalAnchor::default()
+                    .with_relative_to(HorizontalReference::Margin)
+                    .with_placement(across),
+                VerticalAnchor::default()
+                    .with_relative_to(VerticalReference::Margin)
+                    .with_placement(down),
+            )
+            .with_effect_extent(
+                Insets::default()
+                    .with_left(Pt(4.0))
+                    .with_top(Pt(6.0))
+                    .with_right(Pt(20.0))
+                    .with_bottom(Pt(18.0)),
+            );
+            let object = (&object, object.size());
+            float_position(&document, object, &page, (150.0, (300.0, 320.0), 280.0))
+        };
+        let offset = Pt(144.0);
+        assert_eq!(
+            at(
+                HorizontalPlacement::Offset(offset),
+                VerticalPlacement::Offset(offset)
+            ),
+            (216.0, 216.0)
+        );
+        // The turned frame from 76 across and 78 down, its middle at 101 and 128.
+        assert_eq!(
+            at(
+                HorizontalPlacement::Align(AnchorHorizontalAlign::Left),
+                VerticalPlacement::Align(AnchorVerticalAlign::Top)
+            ),
+            (51.0, 103.0)
+        );
+        // It ends at 508 across and 710 down, its middle at 483 and 660.
+        assert_eq!(
+            at(
+                HorizontalPlacement::Align(AnchorHorizontalAlign::Right),
+                VerticalPlacement::Align(AnchorVerticalAlign::Bottom)
+            ),
+            (433.0, 635.0)
+        );
+        // The box of the shadow, 74 x 124, from 263 and 338: the frame's middle at 292 and 394.
+        assert_eq!(
+            at(
+                HorizontalPlacement::Align(AnchorHorizontalAlign::Center),
+                VerticalPlacement::Align(AnchorVerticalAlign::Center)
+            ),
+            (242.0, 369.0)
+        );
     }
 
     #[test]
