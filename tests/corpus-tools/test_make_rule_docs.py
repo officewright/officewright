@@ -17635,5 +17635,205 @@ class RuleAttributes(unittest.TestCase):
         self.assertGreater(min(abs(a - b) for k, a in enumerate(widths) for b in widths[:k]), 5)
 
 
+class PictureCropMetafile(unittest.TestCase):
+    """#978: the shapes read back out of the EMF and the WMF picture, and where each crop of the
+    document's XML leaves them, against what the document's purpose says of them."""
+
+    NAME = "E-picture-crop-metafile"
+    LABELS = {"not cropped": {}, "the right half cropped off": {"r": 50},
+              "the left 30 % and the upper 25 % cropped off": {"l": 30, "t": 25}}
+
+    def setUp(self):
+        self.doc = doc_named(self.NAME)
+        self.media = dict(self.doc.media)
+
+    def emf(self):
+        """The shapes of the EMF picture as (kind, colour, line width, points) and its size; its
+        header is checked against the records ([MS-EMF] 2.3.4.2)."""
+        data = self.media["image1.emf"]
+        (kind, size, *bounds, _, _, wide, high, mark, version, length, count, handles, _, _, _,
+         _, px, py, mm_x, mm_y) = struct.unpack("<II8iIIIIHHIII4i", data[:88])
+        self.assertEqual((kind, size, mark, version, length),
+                         (1, 88, 0x464D4520, 0x10000, len(data)))
+        self.assertEqual(px / mm_x, py / mm_y)
+        per_inch = px / mm_x * 25.4
+        size = tuple(value * per_inch / 2540 for value in (wide, high))
+        self.assertEqual(bounds, [0, 0, size[0] - 1, size[1] - 1])
+        objects, pen, brush, shapes, at, seen = {}, None, None, [], 88, 1
+        while at < len(data):
+            kind, length = struct.unpack("<II", data[at:at + 8])
+            payload = data[at + 8:at + length]
+            at, seen = at + length, seen + 1
+            if kind == 38:
+                index, style, width, _, color = struct.unpack("<IIiiI", payload)
+                objects[index] = ("pen", style, width, color)
+            elif kind == 39:
+                index, style, color, _ = struct.unpack("<IIII", payload)
+                objects[index] = ("brush", style, color)
+            elif kind == 37:
+                (index,) = struct.unpack("<I", payload)
+                chosen = ("pen", 5) if index == 0x80000008 else objects[index]
+                pen, brush = (chosen, brush) if chosen[0] == "pen" else (pen, chosen)
+            elif kind in (86, 87):
+                *box, n = struct.unpack("<4iI", payload[:20])
+                points = tuple(struct.iter_unpack("<2h", payload[20:]))
+                self.assertEqual(n, len(points))
+                xs, ys = zip(*points)
+                self.assertEqual(box, [min(xs), min(ys), max(xs), max(ys)])
+                shapes.append(self.shape("polygon" if kind == 86 else "line", pen, brush, points))
+            else:
+                self.assertEqual((kind, at), (14, len(data)))
+        self.assertEqual((seen, set(objects)), (count, set(range(1, handles))))
+        return shapes, size, per_inch
+
+    def wmf(self):
+        """The same of the WMF picture ([MS-WMF] 2.3.2.2 and 2.3.2.3)."""
+        data = self.media["image2.wmf"]
+        key, handle, *box, inch, _, checksum = struct.unpack("<IH4hHIH", data[:22])
+        check = 0
+        for (word,) in struct.iter_unpack("<H", data[:20]):
+            check ^= word
+        self.assertEqual((key, handle, box[:2], checksum), (0x9AC6CDD7, 0, [0, 0], check))
+        self.assertEqual(struct.unpack("<HHH", data[22:28]), (1, 9, 0x0300))
+        length, count, largest = struct.unpack("<IHI", data[28:38])
+        self.assertEqual(length * 2, len(data) - 22)
+        objects, pen, brush, shapes, window, at, sizes = [], None, None, [], {}, 40, []
+        while at < len(data):
+            size, function = struct.unpack("<IH", data[at:at + 6])
+            payload = data[at + 6:at + 2 * size]
+            at += 2 * size
+            sizes.append(size)
+            if function in (0x020B, 0x020C):
+                window[function] = struct.unpack("<2h", payload)
+            elif function == 0x02FA:
+                style, width, _, color = struct.unpack("<HhhI", payload)
+                objects.append(("pen", 5) if style == 5 else ("pen", style, width, color))
+            elif function == 0x02FC:
+                style, color, _ = struct.unpack("<HIH", payload)
+                objects.append(("brush", style, color))
+            elif function == 0x012D:
+                chosen = objects[struct.unpack("<H", payload)[0]]
+                pen, brush = (chosen, brush) if chosen[0] == "pen" else (pen, chosen)
+            elif function in (0x0324, 0x0325):
+                points = tuple(struct.iter_unpack("<2h", payload[2:]))
+                self.assertEqual(struct.unpack("<h", payload[:2])[0], len(points))
+                shapes.append(self.shape("polygon" if function == 0x0324 else "line", pen, brush,
+                                         points))
+            else:
+                self.assertEqual((function, at), (0, len(data)))
+        self.assertEqual((len(objects), max(sizes)), (count, largest))
+        self.assertEqual(window, {0x020B: (0, 0), 0x020C: (box[3], box[2])})
+        return shapes, tuple(box[2:]), inch
+
+    def shape(self, kind, pen, brush, points):
+        """A line has a solid pen, a polygon a solid brush and no outline."""
+        if kind == "polygon":
+            self.assertEqual((pen, brush[1]), (("pen", 5), 0))
+            return kind, brush[2].to_bytes(3, "little").hex().upper(), 0, points
+        self.assertEqual(pen[1], 0)
+        return kind, pen[3].to_bytes(3, "little").hex().upper(), pen[2], points
+
+    def claimed(self):
+        """What the purpose says: {what a crop makes of them: [(kind, colour, points)]}."""
+        found = {}
+        for said in self.doc.purpose.split("without an outline: ")[1].split("; "):
+            what, shapes = re.fullmatch(r"(crossing|hidden|visible) [a-z ]+, (.+)", said).groups()
+            for kind, color, points in re.findall(r"(line|polygon) ([0-9A-F]{6})((?: \d+,\d+)+)",
+                                                  shapes):
+                found.setdefault(what, []).append((kind, color, tuple(
+                    tuple(map(int, point.split(","))) for point in points.split())))
+        return found
+
+    def cases(self):
+        """Each case's format, label, crop in percent and extent in points."""
+        _, children = b19_paragraphs(self.doc)
+        self.assertEqual(b14_text(children[-2]), "End of the document.")
+        rels = {rel.get("Id"): rel.get("Target")
+                for rel in doc_part(self.doc, "word/_rels/document.xml.rels")}
+        for n, (label, p) in enumerate(zip(children[:-2:2], children[1:-2:2]), 1):
+            number, said = b19_label(self, label)
+            self.assertEqual((number, b14_text(p)), (n, ""))
+            (inline,) = p.iter(f"{WP}inline")
+            (blip,), (fill,) = inline.iter(f"{DML}blip"), inline.iter(f"{PIC}blipFill")
+            crop = fill.find(f"{DML}srcRect")
+            sizes = [tuple(int(e.get(k)) / EMU_PT for k in ("cx", "cy"))
+                     for e in (inline.find(f"{WP}extent"),
+                               inline.find(f".//{PIC}spPr/{DML}xfrm/{DML}ext"))]
+            self.assertEqual(sizes[0], sizes[1])
+            yield (rels[blip.get(f"{REL_ID}embed")], said,
+                   {k: int(v) / 1000 for k, v in crop.attrib.items()} if crop is not None else {},
+                   sizes[0])
+
+    def test_both_pictures_hold_the_drawing_the_purpose_lists(self):
+        (shapes, *size), wmf = self.emf(), self.wmf()
+        self.assertEqual((shapes, *size), wmf)
+        self.assertEqual(size, [(3600, 1800), 1440])
+        self.assertEqual(sorted((kind, color, points) for kind, color, _, points in shapes),
+                         sorted(shape for those in self.claimed().values() for shape in those))
+        self.assertEqual({width for kind, _, width, _ in shapes if kind == "line"}, {40})
+        self.assertIn(" lines 40 units wide,", self.doc.purpose)
+        # Colours that a PDF's three decimals and a rasterised page tell apart, black among them.
+        colors = [(0, 0, 0), *(tuple(bytes.fromhex(color)) for _, color, *_ in shapes)]
+        for n, one in enumerate(colors):
+            for other in colors[:n]:
+                self.assertGreater(max(abs(a - b) for a, b in zip(one, other)), 60)
+        # 2 pt or more between any two points of a shape, across and down.
+        for _, color, _, points in shapes:
+            for axis in zip(*points):
+                ordered = sorted(axis)
+                self.assertGreaterEqual(min(b - a for a, b in zip(ordered, ordered[1:])), 40, color)
+        # The polygon the crops cut is no rectangle, the line as long as a chart's.
+        crossing = {kind: points for kind, _, points in self.claimed()["crossing"]}
+        self.assertEqual({kind: len(points) for kind, points in crossing.items()},
+                         {"polygon": 5, "line": 7})
+
+    def test_the_crops_cut_hide_and_keep_what_the_purpose_says(self):
+        (width, height) = self.emf()[1]
+        claimed = self.claimed()
+        self.assertEqual({what: sorted(kind for kind, *_ in shapes)
+                          for what, shapes in claimed.items()},
+                         dict.fromkeys(("crossing", "hidden", "visible"), ["line", "polygon"]))
+        cases = list(self.cases())
+        self.assertEqual([(name, said, crop) for name, said, crop, _ in cases], [
+            (f"media/{name}", f"{name[-3:].upper()}, {said}", crop)
+            for name in self.media for said, crop in self.LABELS.items()])
+        for name, said, crop, extent in cases:
+            left, top = (crop.get(side, 0) * size / 100
+                         for side, size in (("l", width), ("t", height)))
+            right = width * (1 - crop.get("r", 0) / 100)
+            # The frame keeps the scale: 20 units to the point.
+            self.assertEqual(extent, ((right - left) / 20, (height - top) / 20), said)
+            # How far a point is inside each edge that is cut; 60 is more than half a line and
+            # its corners.
+            cut = {"l": lambda x, y: x - left, "t": lambda x, y: y - top,
+                   "r": lambda x, y: right - x}
+            for what, shapes in claimed.items():
+                for kind, color, points in shapes:
+                    self.assertTrue(all(60 <= x <= width - 60 and 60 <= y <= height - 60
+                                        for x, y in points), color)
+                    inside = {side: [cut[side](*point) for point in points] for side in crop}
+                    self.assertGreaterEqual(min((abs(value) for values in inside.values()
+                                                 for value in values), default=60), 60)
+                    if what == "visible":
+                        self.assertTrue(all(min(v) > 0 for v in inside.values()), (said, color))
+                    elif what == "hidden" and crop:
+                        self.assertTrue(any(max(v) < 0 for v in inside.values()), (said, color))
+                    elif what == "crossing":
+                        self.assertTrue(all(min(v) < 0 < max(v) for v in inside.values()),
+                                        (said, color))
+                        kept = [min(point) > 0 for point in zip(*inside.values())]
+                        self.assertTrue(not crop or 2 <= sum(kept) < len(points), (said, color))
+
+    def test_one_page_in_liberation_sans(self):
+        self.assertEqual(run_defaults(self.doc), ({"Liberation Sans"}, 11))
+        self.assertEqual(compat(self.doc), ([], 15))
+        body, children = b19_paragraphs(self.doc)
+        self.assertEqual([e.tag for e in body.iter() if e.tag in (f"{W}br", f"{W}rFonts",
+                                                                 f"{W}pageBreakBefore")], [])
+        # A line of 12.65 pt for each label and 6 pt above it, and the descent under a picture.
+        self.assertEqual(len(children), 2 * 6 + 2)
+        self.assertLess(sum(high + 12.65 + 6 + 3 for *_, (_, high) in self.cases()) + 12.65, 697.9)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6677,67 +6677,79 @@ def dark_rectangles(rows: list[list[bool]]) -> list[tuple[int, int, int, int]]:
     return rects
 
 
-def emf_picture(rows: list[list[bool]], module_px: int) -> bytes:
-    """An EMF picture ([MS-EMF]) of rows, black rectangles on no background, each module
-    module_px device pixels square, the device 1200 pixels an inch."""
-    width, height = len(rows[0]) * module_px, len(rows) * module_px
-    records = []
+def emf_record(kind: int, payload: bytes) -> bytes:
+    return struct.pack("<II", kind, 8 + len(payload)) + payload
 
-    def record(kind: int, payload: bytes) -> None:
-        records.append(struct.pack("<II", kind, 8 + len(payload)) + payload)
 
-    # EMR_CREATEBRUSHINDIRECT (39) of index 1, solid black; select it and the null pen
-    # (stock object 8 | 0x80000000), so that a rectangle fills its box alone.
-    record(39, struct.pack("<IIII", 1, 0, 0x000000, 0))
-    record(37, struct.pack("<I", 1))
-    record(37, struct.pack("<I", 0x80000008))
-    for left, top, right, bottom in dark_rectangles(rows):
-        # EMR_RECTANGLE (43): without a pen it fills up to, not including, right and
-        # bottom, so they are one past the last pixel.
-        record(43, struct.pack("<iiii", left * module_px, top * module_px,
-                               right * module_px + 1, bottom * module_px + 1))
-    record(14, struct.pack("<III", 0, 16, 20))  # EMR_EOF
+def emf_file(records: list[bytes], width: int, height: int, handles: int, per_inch: int = 1200,
+             device: tuple[int, int, int, int] = (9600, 7200, 203, 152)) -> bytes:
+    """An EMF picture ([MS-EMF]) of width x height device pixels, per_inch of them to the inch,
+    that these records draw; EMR_EOF and the header are added. handles is the header's count of
+    objects, index 0 among them, device the size of the device in pixels and in millimetres (as
+    it stands, 9600 x 7200 pixels on 203 x 152 mm: about 1200 an inch)."""
+    records = [*records, emf_record(14, struct.pack("<III", 0, 16, 20))]  # EMR_EOF
     body = b"".join(records)
-    # 9600 x 7200 pixels on 203 x 152 mm: about 1200 pixels an inch.
-    frame = (0, 0, round(width * 2540 / 1200), round(height * 2540 / 1200))
+    frame = (0, 0, round(width * 2540 / per_inch), round(height * 2540 / per_inch))
     header_size = 88
     total = header_size + len(body)
     header = struct.pack(
         "<II4i4iIIIIHHIII2i2i", 1, header_size, 0, 0, width - 1, height - 1, *frame,
-        0x464D4520, 0x10000, total, len(records) + 1, 2, 0, 0, 0, 0, 9600, 7200, 203, 152,
+        0x464D4520, 0x10000, total, len(records) + 1, handles, 0, 0, 0, 0, *device,
     )
     return header + body
 
 
-def wmf_picture(rows: list[list[bool]], module_twips: int) -> bytes:
-    """A placeable WMF picture ([MS-WMF]) of rows, black rectangles, each module
-    module_twips twips square (1440 to the inch)."""
-    width, height = len(rows[0]) * module_twips, len(rows) * module_twips
-    records = []
-
-    def record(function: int, *words: int) -> None:
-        records.append(struct.pack(f"<IH{len(words)}h", 3 + len(words), function, *words))
-
-    record(0x020B, 0, 0)  # META_SETWINDOWORG y, x
-    record(0x020C, height, width)  # META_SETWINDOWEXT y, x
-    record(0x02FC, 0, 0, 0, 0)  # META_CREATEBRUSHINDIRECT solid, black (two words), hatch
-    record(0x012D, 0)  # META_SELECTOBJECT the brush
-    record(0x02FA, 5, 0, 0, 0, 0)  # META_CREATEPENINDIRECT PS_NULL, width (x, y), black
-    record(0x012D, 1)  # META_SELECTOBJECT the pen
+def emf_picture(rows: list[list[bool]], module_px: int) -> bytes:
+    """An EMF picture of rows, black rectangles on no background, each module module_px device
+    pixels square, the device 1200 pixels an inch."""
+    # EMR_CREATEBRUSHINDIRECT (39) of index 1, solid black; select it and the null pen
+    # (stock object 8 | 0x80000000), so that a rectangle fills its box alone.
+    records = [emf_record(39, struct.pack("<IIII", 1, 0, 0x000000, 0)),
+               emf_record(37, struct.pack("<I", 1)),
+               emf_record(37, struct.pack("<I", 0x80000008))]
     for left, top, right, bottom in dark_rectangles(rows):
-        # META_RECTANGLE bottom, right, top, left; one past, as a null pen leaves out.
-        record(0x041B, bottom * module_twips + 1, right * module_twips + 1,
-               top * module_twips, left * module_twips)
-    record(0x0000)  # META_EOF
+        # EMR_RECTANGLE (43): without a pen it fills up to, not including, right and
+        # bottom, so they are one past the last pixel.
+        records.append(emf_record(43, struct.pack("<iiii", left * module_px, top * module_px,
+                                                  right * module_px + 1,
+                                                  bottom * module_px + 1)))
+    return emf_file(records, len(rows[0]) * module_px, len(rows) * module_px, handles=2)
+
+
+def wmf_record(function: int, *words: int) -> bytes:
+    return struct.pack(f"<IH{len(words)}H", 3 + len(words), function, *(w & 0xFFFF for w in words))
+
+
+def wmf_file(records: list[bytes], width: int, height: int, objects: int) -> bytes:
+    """A placeable WMF picture ([MS-WMF]) of width x height twips (1440 to the inch) that these
+    records draw, with so many objects at once; the window, META_EOF and the headers are
+    added."""
+    records = [wmf_record(0x020B, 0, 0),  # META_SETWINDOWORG y, x
+               wmf_record(0x020C, height, width),  # META_SETWINDOWEXT y, x
+               *records, wmf_record(0x0000)]  # META_EOF
     body = b"".join(records)
     words = (18 + len(body)) // 2
     largest = max(len(r) for r in records) // 2
-    header = struct.pack("<HHHIHIH", 1, 9, 0x0300, words, 2, largest, 0)
+    header = struct.pack("<HHHIHIH", 1, 9, 0x0300, words, objects, largest, 0)
     placeable = struct.pack("<IHhhhhHI", 0x9AC6CDD7, 0, 0, 0, width, height, 1440, 0)
     checksum = 0
     for (word,) in struct.iter_unpack("<H", placeable[:20]):
         checksum ^= word
     return placeable + struct.pack("<H", checksum) + header + body
+
+
+def wmf_picture(rows: list[list[bool]], module_twips: int) -> bytes:
+    """A placeable WMF picture of rows, black rectangles, each module module_twips twips
+    square."""
+    records = [wmf_record(0x02FC, 0, 0, 0, 0),  # META_CREATEBRUSHINDIRECT solid, black, hatch
+               wmf_record(0x012D, 0),  # META_SELECTOBJECT the brush
+               wmf_record(0x02FA, 5, 0, 0, 0, 0),  # META_CREATEPENINDIRECT PS_NULL, width, black
+               wmf_record(0x012D, 1)]  # META_SELECTOBJECT the pen
+    for left, top, right, bottom in dark_rectangles(rows):
+        # META_RECTANGLE bottom, right, top, left; one past, as a null pen leaves out.
+        records.append(wmf_record(0x041B, bottom * module_twips + 1, right * module_twips + 1,
+                                  top * module_twips, left * module_twips))
+    return wmf_file(records, len(rows[0]) * module_twips, len(rows) * module_twips, objects=2)
 
 
 BARCODE_TEXT = "OW-2026-0001"
@@ -14070,6 +14082,108 @@ def picture_turned_angles() -> Doc:
     )
 
 
+# What a crop hides of an EMF or a WMF picture (#978): whether the PDF Word makes still holds the
+# points of a line or a filled shape past the crop's edge. The PDF's paths tell the shapes of
+# the drawing by their colours; both pictures hold the same one, 3600 x 1800 units, 20 to the
+# point, and every frame keeps that scale, so that a point (x, y) stands x / 20 pt right of and
+# y / 20 pt below the top left corner of the whole picture, which a crop puts to the left of its
+# frame or above it. The edges are x = 1800 for one crop, x = 1080 and y = 450 for the other.
+CROP_SIZE = (3600, 1800)
+CROP_LINE = 40  # The width of the lines; no point is nearer to an edge than 60.
+CROP_SHAPES = (
+    # (what both crops make of it, line or polygon, its colour, its points), in the order drawn
+    ("crossing", "polygon", "2060E0",
+     ((400, 1020), (1480, 380), (2300, 860), (2060, 1640), (860, 1700))),
+    ("crossing", "line", "E02020",
+     ((180, 1500), (700, 240), (1240, 1160), (1640, 300), (2150, 980), (2750, 560),
+      (3440, 1420))),
+    ("hidden", "line", "20A040", ((1940, 120), (2560, 340))),
+    ("hidden", "polygon", "E0A000", ((2760, 380), (3060, 90), (3380, 300))),
+    ("visible", "line", "8020C0", ((1180, 1420), (1700, 1560))),
+    ("visible", "polygon", "00A0C0", ((1500, 760), (1720, 1000), (1460, 1240))),
+)
+# What is cropped off the sides, in percent.
+CROPS = (("not cropped", {}), ("the right half cropped off", {"r": 50}),
+         ("the left 30 % and the upper 25 % cropped off", {"l": 30, "t": 25}))
+
+
+def color_ref(color: str) -> int:
+    """A colour RRGGBB as a COLORREF (0x00BBGGRR), as both formats write it."""
+    return int.from_bytes(bytes.fromhex(color), "little")
+
+
+def crop_emf() -> bytes:
+    """The drawing of CROP_SHAPES as an EMF picture, on a device of exactly 1440 pixels an inch,
+    with the records GDI writes for short coordinates."""
+    records = []
+    for n, (_, kind, color, points) in enumerate(CROP_SHAPES, 1):
+        if kind == "line":
+            # EMR_CREATEPEN (38): index, PS_SOLID, width (x, y), colour.
+            records.append(emf_record(38, struct.pack("<IIiiI", n, 0, CROP_LINE, 0,
+                                                      color_ref(color))))
+            draw = 87  # EMR_POLYLINE16
+        else:
+            # EMR_CREATEBRUSHINDIRECT, and the null pen, a stock object, for no outline.
+            records += [emf_record(39, struct.pack("<IIII", n, 0, color_ref(color), 0)),
+                        emf_record(37, struct.pack("<I", 0x80000008))]
+            draw = 86  # EMR_POLYGON16
+        xs, ys = zip(*points)
+        records += [emf_record(37, struct.pack("<I", n)), emf_record(draw, struct.pack(
+            f"<4iI{2 * len(points)}h", min(xs), min(ys), max(xs), max(ys), len(points),
+            *itertools.chain(*points)))]
+    return emf_file(records, *CROP_SIZE, handles=len(CROP_SHAPES) + 1, per_inch=1440,
+                    device=(14400, 14400, 254, 254))
+
+
+def crop_wmf() -> bytes:
+    """The drawing of CROP_SHAPES as a placeable WMF picture."""
+    records = [wmf_record(0x02FA, 5, 0, 0, 0, 0)]  # META_CREATEPENINDIRECT PS_NULL, object 0
+    for n, (_, kind, color, points) in enumerate(CROP_SHAPES, 1):
+        words = color_ref(color) & 0xFFFF, color_ref(color) >> 16
+        if kind == "line":
+            records.append(wmf_record(0x02FA, 0, CROP_LINE, 0, *words))  # PS_SOLID
+        else:
+            records += [wmf_record(0x02FC, 0, *words, 0),  # META_CREATEBRUSHINDIRECT
+                        wmf_record(0x012D, 0)]  # META_SELECTOBJECT the null pen
+        records += [wmf_record(0x012D, n),
+                    # META_POLYLINE or META_POLYGON: how many points, then each as x, y.
+                    wmf_record(0x0325 if kind == "line" else 0x0324, len(points),
+                               *itertools.chain(*points))]
+    return wmf_file(records, *CROP_SIZE, objects=len(CROP_SHAPES) + 1)
+
+
+def picture_crop_metafile() -> Doc:
+    media = (("image1.emf", crop_emf()), ("image2.wmf", crop_wmf()))
+    body, n = "", 0
+    for name, _ in media:
+        for said, crop in CROPS:
+            n += 1
+            width = CROP_SIZE[0] / 20 * (100 - crop.get("l", 0) - crop.get("r", 0)) / 100
+            height = CROP_SIZE[1] / 20 * (100 - crop.get("t", 0)) / 100
+            sides = "".join(f' {side}="{percent * 1000}"' for side, percent in crop.items())
+            body += labelled_case(n, f"{name[-3:].upper()}, {said}", space=spacing(before=6))
+            body += para(picture_run(inline_drawing(n, width, height, drawing_picture(
+                name, width, height, crop=f"<a:srcRect{sides}/>" if crop else ""))))
+    shapes = {}
+    for which, kind, color, points in CROP_SHAPES:
+        shapes.setdefault(which, []).append(
+            f"{kind} {color} " + " ".join(f"{x},{y}" for x, y in points))
+    return Doc(
+        "E-picture-crop-metafile",
+        "Whether the PDF Word makes still holds the points of lines and filled polygons that a "
+        "crop of an EMF or WMF picture in line hides: one drawing of 3600 x 1800 units, 20 to "
+        "the point, in each format, not cropped, with the right half and with the left 30 % and "
+        "the upper 25 % cropped off, always in the same scale. Its shapes, by colour, with "
+        f"their points, lines {CROP_LINE} units wide, polygons without an outline: "
+        + "; ".join(f"{said} {' and '.join(shapes[which])}" for which, said in (
+            ("crossing", "crossing every edge,"), ("hidden", "hidden by both crops,"),
+            ("visible", "visible in both,"))),
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+        media=media,
+    )
+
+
 # The font Word takes for one that is missing (#843). Word's references show two cases: the
 # other name the font table gives (w:altName; Calibri for Public Sans in
 # tests/corpus/business/form-gsa-dira-dias-template), and Times New Roman for a font of unknown
@@ -15044,6 +15158,7 @@ def documents() -> list[Doc]:
         footnote_whole_then_line(15),
         footnote_whole_then_line(14),
         *(line_east_asian_fonts(mode) for mode in (15, 14, 12, 11)),
+        picture_crop_metafile(),
     ]
 
 
