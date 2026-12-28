@@ -325,6 +325,12 @@ mod translated {
         let sides = sides_of(&[later.clone(), excepted.clone(), later], 1);
         assert_eq!(sides[0], ["0.25", "0.5", "1.5", "3"]);
         assert_eq!(sides[1], ["2.5", "3", "2.5", "3"]);
+        // An excepted row that starts later, past the one cell above and below it.
+        let one = row("", "", 1);
+        let late = row(&own, r#"<w:gridBefore w:val="1"/>"#, 2);
+        let sides = sides_of(&[one.clone(), late, one], 1);
+        assert_eq!(sides[0], ["0.25", "0.5", "1.5", "3"]);
+        assert_eq!(sides[1], last("0.25", "1.5"));
         // A cell with others across from a part of it alone has one border there: insideH.
         let wide = row(&own, "", 2).replace(
             "</w:tc><w:tc>",
@@ -335,6 +341,14 @@ mod translated {
         let far = row("", r#"<w:gridBefore w:val="2"/>"#, 1);
         let sides = sides_of(&[far.clone(), wide.clone(), far], 1);
         assert_eq!(sides[1], last("2.5", "2.5"));
+        // A cell that continues a merge above and below counts with the one it widens.
+        let cell = |properties: &str| {
+            format!("<w:tc><w:tcPr>{properties}</w:tcPr><w:p><w:r><w:t>c</w:t></w:r></w:p></w:tc>")
+        };
+        let merging = [r#"<w:hMerge w:val="restart"/>"#, "<w:hMerge/>"];
+        let merged = format!("<w:tr>{}{}</w:tr>", cell(""), merging.map(cell).concat());
+        let sides = sides_of(&[merged.clone(), excepted.clone(), merged], 1);
+        assert_eq!(sides[2], last("2.5", "2.5"));
         // The span counts of a cell above and below too.
         let covering = wide.replace(&format!("<w:tblPrEx>{own}</w:tblPrEx>"), "");
         let sides = sides_of(&[covering.clone(), excepted, covering], 1);
@@ -387,6 +401,61 @@ mod translated {
         let [under, _] = sides_after(&[500, 500], [2, 4, 12, 16, 20, 24]);
         let tops: Vec<&str> = under.iter().map(|sides| sides[0].as_str()).collect();
         assert_eq!(tops, ["2.5", "0.25", "0.25"]);
+    }
+
+    #[test]
+    fn counts_the_cells_of_columns_without_a_width_in_joined_tables() {
+        // Two columns of 75 pt in the first table, of 1 pt lines; the second's have no width
+        // or one of them alone has, so that its cells take the first's columns one by one.
+        let grid = |columns: &str, table: String| {
+            table.replace(&r#"<w:gridCol w:w="1000"/>"#.repeat(3), columns)
+        };
+        let [none, zero, wide] =
+            ["", r#" w:w="0""#, r#" w:w="1500""#].map(|width| format!("<w:gridCol{width}/>"));
+        let box_of = |size: u32| borders([size, size, size, size, 0, 0]);
+        let of = |count: usize| row("", "", count);
+        let first = grid(&wide.repeat(2), table(&box_of(8), &[of(2)]));
+        for columns in [
+            none.repeat(2),
+            zero.repeat(2),
+            format!("{none}{wide}"),
+            format!("{wide}{zero}"),
+        ] {
+            // Lines of 2 pt around the second table alone, but at its top, where it has the
+            // first's cells above it; a third table as the first after it.
+            let second = grid(&columns, table(&box_of(16), &[of(2), of(2), of(2)]));
+            let translation = translated("", &format!("{first}{second}{first}"));
+            let [start, end] = [1, 3].map(|side| {
+                let mut sides = INHERIT;
+                sides[side] = "2";
+                sides
+            });
+            for at in 1..4 {
+                assert_eq!(
+                    row_sides(&translation, at),
+                    [start, end],
+                    "{columns}, row {at}"
+                );
+            }
+            assert_eq!(row_sides(&translation, 4), [INHERIT; 2], "{columns}");
+        }
+        // Lines all of its own: its last cell has none above or below it beside a shorter
+        // row, and one at its bottom, where the third table has two cells of three.
+        let own = borders([2, 4, 12, 16, 20, 24]);
+        let second = grid(&none.repeat(3), table(&own, &[of(3), of(2), of(3)]));
+        let third = grid(&wide.repeat(2), table(&own, &[of(2), of(2)]));
+        let translation = translated("", &format!("{first}{second}{third}"));
+        let ends = |at: usize| {
+            let sides = row_sides(&translation, at).into_iter();
+            sides
+                .map(|[top, _, bottom, _]| format!("{top} {bottom}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ends(1), ["2.5 2.5", "2.5 2.5", "0.25 1.5"]);
+        assert_eq!(ends(2), ["2.5 2.5", "2.5 2.5"]);
+        assert_eq!(ends(3), ["2.5 2.5", "2.5 2.5", "0.25 1.5"]);
+        assert_eq!(ends(4), ["2.5 2.5", "2.5 2.5"]);
+        assert_eq!(ends(5), ["2.5 1.5", "2.5 1.5"]);
     }
 
     #[test]

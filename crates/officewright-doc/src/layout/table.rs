@@ -353,7 +353,7 @@ impl<'a> Translator<'a> {
                     continue;
                 }
             }
-            close(&mut cells, &mut open, join, open_from, false);
+            close(&mut cells, &mut open, join, open_from);
             self.path
                 .extend([Step::Field("cells"), Step::Index(cells.len())]);
             open_from = column;
@@ -382,7 +382,7 @@ impl<'a> Translator<'a> {
             open = Some(built);
             self.path.truncate(self.path.len().saturating_sub(2));
         }
-        close(&mut cells, &mut open, join, open_from, true);
+        close(&mut cells, &mut open, join, open_from);
         cells.shrink_to_fit();
         if cells.is_empty() {
             self.leave_out(ReportKind::FeatureUnsupported, || {
@@ -667,23 +667,21 @@ struct Part {
 }
 
 /// Moves the cell kept open, which starts at column `from` of its table's grid, to the
-/// row's `cells`, placed in the joined table when the row is joined; `last` says whether
-/// it is the row's last. A function of its own, so that the cell takes no room in the
-/// frame of [`Translator::row`], which every nested table repeats (#187).
+/// row's `cells`, with its span in the joined table when the row is joined. A function of
+/// its own, so that the cell takes no room in the frame of [`Translator::row`], which every
+/// nested table repeats (#187).
 #[inline(never)]
 fn close(
     cells: &mut Vec<ir::Cell>,
     open: &mut Option<ir::Cell>,
     join: Option<&Join<'_>>,
     from: usize,
-    last: bool,
 ) {
     let Some(done) = open.take() else {
         return;
     };
-    let first = cells.is_empty();
     cells.push(match join {
-        Some(join) => join.cell(done, from, first, last),
+        Some(join) => join.cell(done, from),
         None => done,
     });
 }
@@ -693,10 +691,11 @@ fn close(
 /// [`close`] is.
 #[inline(never)]
 fn finish_row(head: ir::Row, cells: Vec<ir::Cell>, join: Option<&Join<'_>>, end: usize) -> ir::Row {
-    let head = match join {
-        Some(join) => join.head(head, end),
-        None => head,
+    let Some(join) = join else {
+        return head.with_cells(cells);
     };
+    let head = join.head(head, end);
+    let cells = join.bordered(cells, usize::from(head.grid_before()));
     head.with_cells(cells)
 }
 
@@ -730,10 +729,10 @@ struct Join<'j> {
     own: &'j ir::TableProps,
     /// The properties of the joined table, the first table's.
     joined: &'j ir::TableProps,
-    /// The columns of the joined grid that the cells of the row above cover, none for the
+    /// The columns of the joined table that the cells of the row above take, none for the
     /// first row; found only for a row whose borders are not the joined table's.
     above: Range<usize>,
-    /// Those that the cells of the row below cover, none for the last row.
+    /// Those that the cells of the row below take, none for the last row.
     below: Range<usize>,
 }
 
@@ -752,13 +751,30 @@ fn joined_edge(edges: &[usize], own: usize) -> usize {
     }
 }
 
-/// The columns of the joined grid that a row's cells cover, from the first cell's to the
-/// last's, which follow each other without a gap; `edges` are its table's.
+/// How many columns of the joined grid lie where `count` columns of the grid of a table with
+/// these `edges` lie from column `from`; none where those have no width.
+fn joined_columns(edges: &[usize], from: usize, count: usize) -> u16 {
+    let end = joined_edge(edges, from.saturating_add(count));
+    u16::try_from(end.saturating_sub(joined_edge(edges, from))).unwrap_or(u16::MAX)
+}
+
+/// The span in the joined grid of a cell that spans `count` columns from column `from` of
+/// the grid of a table with these `edges`: one at least, since every cell takes a column.
+fn joined_span(edges: &[usize], from: usize, count: u16) -> u16 {
+    joined_columns(edges, from, usize::from(count)).max(1)
+}
+
+/// The columns of the joined table that a row's cells take, from the first cell's to the
+/// last's, one after the other as the layout places them; `edges` are its table's.
 fn covered(row: TableRow<'_>, edges: &[usize]) -> Range<usize> {
-    let before = usize::from(column_count(row.properties().grid_before()));
-    let spans = merged_spans(row).into_iter().map(usize::from);
-    let end = spans.fold(before, usize::saturating_add);
-    joined_edge(edges, before)..joined_edge(edges, end)
+    let mut from = usize::from(column_count(row.properties().grid_before()));
+    let start = usize::from(joined_columns(edges, 0, from));
+    let mut end = start;
+    for span in merged_spans(row) {
+        end = end.saturating_add(usize::from(joined_span(edges, from, span)));
+        from = from.saturating_add(usize::from(span));
+    }
+    start..end
 }
 
 impl<'j> Join<'j> {
@@ -786,39 +802,19 @@ impl<'j> Join<'j> {
         }
     }
 
-    /// The joined grid's edge at edge `own` of the row's own grid.
-    fn edge(&self, own: usize) -> usize {
-        joined_edge(self.edges, own)
-    }
-
-    /// How many columns of the joined grid lie where `count` columns of the own grid lie
-    /// from column `from`.
-    fn columns(&self, from: usize, count: usize) -> u16 {
-        let columns = self
-            .edge(from.saturating_add(count))
-            .saturating_sub(self.edge(from));
-        u16::try_from(columns).unwrap_or(u16::MAX)
-    }
-
     /// The row's head with its columns before and after its cells in the joined grid;
     /// `end` is the own grid's column after its last cell.
     fn head(&self, head: ir::Row, end: usize) -> ir::Row {
         let before = usize::from(head.grid_before());
         let after = usize::from(head.grid_after());
-        head.with_grid_before(self.columns(0, before))
-            .with_grid_after(self.columns(end, after))
+        head.with_grid_before(joined_columns(self.edges, 0, before))
+            .with_grid_after(joined_columns(self.edges, end, after))
     }
 
-    /// A cell of the row that starts at column `from` of the own grid, its span in the
-    /// joined grid; `first` and `last` say whether it is the row's first and last.
-    fn cell(&self, cell: ir::Cell, from: usize, first: bool, last: bool) -> ir::Cell {
-        let span = self.columns(from, usize::from(cell.grid_span())).max(1);
-        let end = from.saturating_add(usize::from(cell.grid_span()));
-        let sides = self.sides(
-            cell.borders(),
-            self.edge(from)..self.edge(end),
-            [first, last],
-        );
+    /// A cell of the row that starts at column `from` of the own grid, with its span in the
+    /// joined grid and what it takes of its row's cell margins and shading.
+    fn cell(&self, cell: ir::Cell, from: usize) -> ir::Cell {
+        let span = joined_span(self.edges, from, cell.grid_span());
         // What differs from the joined table's, for a cell without its own.
         let margins = Some(self.own.cell_margins());
         let margins = margins.filter(|own| *own != self.joined.cell_margins());
@@ -827,12 +823,25 @@ impl<'j> Join<'j> {
         let shading = shading.filter(|_| shading != self.joined.shading());
         let shading = cell.shading().or(shading);
         cell.with_grid_span(span)
-            .with_borders(sides)
             .with_margins(margins)
             .with_shading(shading)
     }
 
-    /// The sides of a cell over these columns of the joined grid with those it has none of
+    /// The cells of the row, the first at column `next` of the joined table, with what they
+    /// take of its borders. The columns are counted as the layout counts them, cell after
+    /// cell: a cell over columns without a width takes one too.
+    fn bordered(&self, cells: Vec<ir::Cell>, mut next: usize) -> Vec<ir::Cell> {
+        let last = cells.len().saturating_sub(1);
+        let bordered = cells.into_iter().enumerate().map(|(index, cell)| {
+            let from = next;
+            next = from.saturating_add(usize::from(cell.grid_span()));
+            let sides = self.sides(cell.borders(), from..next, [index == 0, index == last]);
+            cell.with_borders(sides)
+        });
+        bordered.collect()
+    }
+
+    /// The sides of a cell over these columns of the joined table with those it has none of
     /// from its row's own borders; `ends` says whether it is the row's first and last cell.
     /// A side whose border is the joined table's too is left to the layout, which takes it
     /// from there. A border that is not written is none.
@@ -841,8 +850,9 @@ impl<'j> Join<'j> {
     /// lies across from it, and its inside one elsewhere: at the top and bottom of the
     /// joined table and where the row above or below it is shorter. That Word does so with a
     /// row's exceptions is a hypothesis: no reference has their borders in a first row or
-    /// beside a shorter one. A cell with others across from a part of a side alone is taken
-    /// as one with others across from all of it, since the IR's cell has one border a side.
+    /// beside a shorter one. A side with cells across from a part of it alone takes the
+    /// inside border, since the IR's cell has one border a side; where that is the joined
+    /// table's, the layout draws the joined table's outer border along the rest of it.
     fn sides(
         &self,
         sides: ir::CellBorders,
