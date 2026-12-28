@@ -1,6 +1,6 @@
-//! Parts cut out of a PNG image while its pixels are read, so that an image of which a
-//! document shows many parts is decompressed once: a PDF that draws a part holds no pixel
-//! beside it.
+//! Parts cut out of an image while it is read, so that an image of which a document shows many
+//! parts is decompressed once: a PDF that draws a part holds no pixel beside it. The parts of
+//! JPEG files are cut in `jpeg.rs`, those of PNG files here.
 //!
 //! A PNG filter works out each byte of a row from the pixels to the left, above and above to
 //! the left (PNG specification, 9.2). The filtered rows of a part are therefore those of the
@@ -10,6 +10,7 @@
 use std::fmt;
 
 use crate::image::{average, paeth, unfilter};
+use crate::jpeg;
 use crate::stream::{Kept, Zlib};
 
 /// A part of an image, in pixels from its upper left corner
@@ -66,9 +67,11 @@ impl ImagePart {
 pub enum Uncut {
     /// The part is empty or reaches past the image.
     Outside,
-    /// The image is a JPEG file, which goes into the PDF without being decoded.
+    /// The image is a JPEG file that is damaged where the part needs it, or of a rare kind
+    /// whose parts are not cut.
     Jpeg,
-    /// Cutting it takes more than is left of the [`ImageAllowance`](crate::ImageAllowance).
+    /// Cutting it takes more than is left of the [`ImageAllowance`](crate::ImageAllowance), or
+    /// than is spent on any part.
     Allowance,
 }
 
@@ -76,7 +79,7 @@ impl fmt::Display for Uncut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Outside => "the part of the image is empty or reaches past it",
-            Self::Jpeg => "a part of a JPEG image cannot be cut out",
+            Self::Jpeg => "a part of this JPEG image cannot be cut out",
             Self::Allowance => "cutting parts out of images takes more than is allowed",
         })
     }
@@ -90,9 +93,11 @@ impl std::error::Error for Uncut {}
 /// ask for any number of parts of an image that take seconds together, and as many megabytes.
 #[derive(Debug)]
 pub(crate) struct CutAllowance {
-    /// The work, as [`PixelRows::cost`] and [`WRITTEN`](Self::WRITTEN) count it.
+    /// The work, as [`PixelRows::cost`] and [`WRITTEN`](Self::WRITTEN) count it, and the
+    /// constants of `jpeg.rs` that of JPEG files.
     pub(crate) work: u64,
-    /// The bytes of the compressed parts, which are kept until the PDF is written.
+    /// The bytes of the compressed parts and of the files of JPEG parts, which are kept until
+    /// the PDF is written.
     pub(crate) room: usize,
 }
 
@@ -111,8 +116,8 @@ impl CutAllowance {
     /// tenth, takes less, and five seconds.
     const WORK: u64 = 4 << 30;
 
-    /// The room of a document, 96 MiB, which writing the PDF needs a second time: enough for
-    /// the same report, or for six parts of a photo of 12 million pixels.
+    /// The room of a document, 96 MiB: enough for the same report, or for six parts of a photo of
+    /// 12 million pixels, or thirty when it is a JPEG file.
     const ROOM: usize = 96 << 20;
 
     /// How many bytes read take as long as writing a byte of the compressed part.
@@ -164,6 +169,8 @@ pub(crate) enum Cut {
         samples: Option<CutPlane>,
         alpha: Option<CutPlane>,
     },
+    /// The part of a JPEG file.
+    Jpeg(jpeg::Cut),
     Uncut(Uncut),
 }
 
@@ -202,12 +209,15 @@ impl Cuts {
         )
     }
 
-    /// Cuts nothing of the parts, but the whole image, because of `why`.
-    pub(crate) fn refuse(&mut self, why: Uncut) {
-        for (_, cut) in &mut self.0 {
-            if matches!(cut, Cut::Planes { .. }) {
-                *cut = Cut::Uncut(why);
-            }
+    /// Cuts the parts out of `data`, the JPEG file of the image.
+    pub(crate) fn cut_jpeg(&mut self, data: &[u8], allowance: &mut CutAllowance) {
+        let cuts = self.0.iter_mut();
+        let (parts, cuts): (Vec<_>, Vec<_>) = cuts
+            .filter(|(_, cut)| matches!(cut, Cut::Planes { .. }))
+            .map(|(part, cut)| (*part, cut))
+            .unzip();
+        for (cut, file) in cuts.into_iter().zip(jpeg::cut(data, &parts, allowance)) {
+            *cut = file.map_or_else(Cut::Uncut, Cut::Jpeg);
         }
     }
 

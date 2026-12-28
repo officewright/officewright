@@ -12,7 +12,8 @@ use std::path::Path;
 use build::{bytes, emf, i16s, i32s, left_out, number, steps, wmf};
 // `build.rs` names these as items of its crate.
 use officewright_metafile::{
-    FillRule, Limits, LineCap, LineJoin, Metafile, Path as Outline, Point, Segment, Step,
+    FillRule, FontSize, Limits, LineCap, LineJoin, Metafile, Path as Outline, Point, Segment, Step,
+    Text,
 };
 use officewright_opc::{Package, PartName};
 
@@ -177,6 +178,7 @@ fn every_emf_record() -> Vec<u8> {
     }
     records.extend(path);
     records.extend([empty(60), (67, i32s(&[1]))]);
+    records.extend(emf_texts());
     records.extend([empty(28), (34, i32s(&[-1]))]);
     records.extend([
         (75, bytes().i32(&[64, 5]).raw(&region).0),
@@ -214,10 +216,47 @@ fn every_emf_record() -> Vec<u8> {
     emf((0, 0), (200, 100), &records)
 }
 
+/// A font, how texts are set, and a text of each kind of record.
+fn emf_texts() -> Vec<(u32, Vec<u8>)> {
+    let family: Vec<u8> = "Arial".bytes().flat_map(|letter| [letter, 0]).collect();
+    let font = bytes()
+        .i32(&[4, -12, 5, 300, 300, 700])
+        .raw(&[1, 1, 1, 204, 0, 0, 0, 0x22])
+        .raw(&family)
+        .raw(&[0; 54]);
+    let start = bytes().i32(&[0, 0, 99, 99, 1]).f32(&[1.0, 1.0]);
+    let place = |count: i32, at: i32, options: i32, distances: i32| {
+        [5, 5, count, at, options, 5, 5, 40, 20, distances]
+    };
+    let one = start.clone().i32(&place(2, 76, 6, 80));
+    let two = |letters: &[u8]| {
+        let both = [place(2, 120, 0, 0), place(1, 120, 0x80, 0)].concat();
+        start.clone().i32(&[2]).i32(&both).raw(letters).0
+    };
+    let small = bytes().i32(&[5, 5, 2, 0x300, 2]).f32(&[1.0, 1.0]);
+    vec![
+        (82, font.0),
+        (37, i32s(&[4])),
+        (22, i32s(&[24])),
+        (24, i32s(&[0xFF])),
+        (120, i32s(&[8, 2])),
+        (83, one.clone().raw(b"a\xE0\0\0").i32(&[6, 7]).0),
+        (22, i32s(&[1])),
+        (84, one.raw(b"a\0\x31\x04").i32(&[6, 7]).0),
+        (96, two(b"ab\0\0")),
+        (97, two(b"a\0b\0")),
+        (108, small.raw(b"ab\0\0").0),
+    ]
+}
+
 fn every_wmf_record() -> Vec<u8> {
     let quarter = i16s(&[10, 30, 30, 60, 60, 60, 10, 10]);
     let copy = bytes().u32(&[0x00F0_0021]);
     let place = [20, 40, 5, 5];
+    let font = bytes()
+        .i16(&[-12, 5, 300, 300, 700])
+        .raw(&[1, 1, 1, 204, 0, 0, 0, 0x22]);
+    let box_and_text = bytes().i16(&[5, 5, 2, 6, 5, 5, 40, 20]);
     let records = [
         (0x0103, i16s(&[8])),
         (0x020B, i16s(&[0, 0])),
@@ -255,6 +294,14 @@ fn every_wmf_record() -> Vec<u8> {
         (0x0940, copy.clone().i16(&[0, 0, 0]).i16(&place).0),
         (0x0B41, copy.i16(&[0; 5]).i16(&place).0),
         (0x0A32, i16s(&[5, 5, 0, 2, 5, 5, 40, 20])),
+        (0x02FB, font.raw(b"Arial\0").0),
+        (0x012D, i16s(&[3])),
+        (0x012E, i16s(&[24])),
+        (0x0209, bytes().u32(&[0xFF]).0),
+        (0x0108, i16s(&[1])),
+        (0x020A, i16s(&[2, 8])),
+        (0x0521, bytes().i16(&[3]).raw(b"a \xE0\0").i16(&[5, 5]).0),
+        (0x0A32, box_and_text.raw(b"a\xE0").i16(&[6, 7]).0),
         (0x01F0, i16s(&[0])),
     ];
     wmf([0, 0, 200, 100], 1440, &records)

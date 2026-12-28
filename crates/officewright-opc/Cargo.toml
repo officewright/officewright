@@ -12,6 +12,7 @@ repository.workspace = true
 # DEFLATE for ZIP entries. The ZIP container itself is read by this crate: OOXML allows
 # only a small part of ZIP, and every check on it is ours to fuzz.
 miniz_oxide = { version = "0.9.1", default-features = false, features = [
+  "block-boundary",
   "with-alloc",
 ] }
 officewright-core.workspace = true

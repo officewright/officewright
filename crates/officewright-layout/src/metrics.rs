@@ -8,6 +8,8 @@
 use officewright_core::Pt;
 use officewright_font::{FontFace, OutlineFormat};
 
+use crate::east_asian::{is_east_asian, raise};
+
 /// When the typographic metrics of the `OS/2` table take the place of its Windows ones:
 /// when the font sets `USE_TYPO_METRICS` (bit 7 of `fsSelection`), and the rule says so.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -37,10 +39,56 @@ pub(crate) struct LineMetrics {
     pub(crate) leading: Pt,
 }
 
+/// How high the lines of a font are that another font stands in for, and how the baseline
+/// parts them, in shares of the font size. Every face that draws text of the font takes it,
+/// so that a line that mixes them is as high as one in a single face.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StandInLine {
+    /// Above the baseline.
+    ascent: f64,
+    /// Below the baseline, as a positive distance.
+    descent: f64,
+}
+
+impl StandInLine {
+    /// Lines `height` ten-thousandths of the font size high, whose baseline is `baseline`
+    /// ten-thousandths below their top, or where that is not known, parts them as the ascent
+    /// and descent of `face` do; `None` then for a face that has no height of its own.
+    pub(crate) fn new(face: &FontFace, height: u16, baseline: Option<u16>) -> Option<Self> {
+        let Some(baseline) = baseline else {
+            let own = line_metrics(face, Pt(1.0), TypoRule::default());
+            return Self::parted(own, height);
+        };
+        Some(Self {
+            ascent: f64::from(baseline) / 10_000.0,
+            descent: (f64::from(height) - f64::from(baseline)) / 10_000.0,
+        })
+    }
+
+    fn parted(own: LineMetrics, height: u16) -> Option<Self> {
+        let sum = own.ascent.0 + own.descent.0;
+        let scale = f64::from(height) / 10_000.0 / sum;
+        (sum > 0.0).then_some(Self {
+            ascent: own.ascent.0 * scale,
+            descent: own.descent.0 * scale,
+        })
+    }
+}
+
 impl LineMetrics {
     /// The height of a single-spaced line.
     pub(crate) fn height(self) -> Pt {
         Pt(self.ascent.0 + self.descent.0 + self.leading.0)
+    }
+
+    /// The metrics at `size` of a face that stands in for a font whose lines are as
+    /// `line_height` says, if that is known: a line of that height without leading.
+    pub(crate) fn standing_in(self, line_height: Option<StandInLine>, size: Pt) -> Self {
+        line_height.map_or(self, |line| Self {
+            ascent: Pt(line.ascent * size.0),
+            descent: Pt(line.descent * size.0),
+            leading: Pt(0.0),
+        })
     }
 }
 
@@ -49,15 +97,24 @@ impl LineMetrics {
 /// `hhea` line is taller ("Recommendations for OpenType fonts", baseline to baseline
 /// distances); or from the typographic metrics when `rule` honours `USE_TYPO_METRICS`.
 /// A face without an `OS/2` table has the `hhea` metrics. Values are not rounded.
+///
+/// A font for East Asian text ([`is_east_asian`]) has a higher line ([`raise`]), without
+/// external leading: Word's PDFs give SimSun one, which its lines of 1.297 em do not have on
+/// top. Its Windows metrics count, not the `hhea` ones: only 1.3 times the former gives the
+/// lines of Yu Gothic Light, 1.673 em apart in the Word sweep. That they count even if the
+/// font sets `USE_TYPO_METRICS` is a hypothesis.
 pub(crate) fn line_metrics(face: &FontFace, size: Pt, rule: TypoRule) -> LineMetrics {
     let metrics = face.metrics();
     let scale = size.0 / f64::from(face.units_per_em().max(1));
     let scaled = |units: f64| Pt(units * scale);
     let hhea = metrics.hhea();
+    let east_asian = is_east_asian(face);
     let typo_rule = match rule {
         TypoRule::Always => true,
         TypoRule::Never => false,
-        TypoRule::TrueTypeOnly => face.outline_format() == Some(OutlineFormat::TrueType),
+        TypoRule::TrueTypeOnly => {
+            !east_asian && face.outline_format() == Some(OutlineFormat::TrueType)
+        }
     };
     if let (Some(typo), true) = (metrics.typo(), typo_rule && metrics.use_typo_metrics()) {
         return LineMetrics {
@@ -67,6 +124,16 @@ pub(crate) fn line_metrics(face: &FontFace, size: Pt, rule: TypoRule) -> LineMet
         };
     }
     match metrics.win() {
+        // A face with code pages has an `OS/2` table, and so Windows metrics.
+        Some(win) if east_asian => {
+            let (ascent, descent) = (f64::from(win.ascent()), f64::from(win.descent()));
+            let raise = raise(ascent + descent);
+            LineMetrics {
+                ascent: scaled(ascent + raise),
+                descent: scaled(descent + raise),
+                leading: Pt(0.0),
+            }
+        }
         Some(win) => {
             let (ascent, descent) = (f64::from(win.ascent()), f64::from(win.descent()));
             let hhea_line = f64::from(hhea.ascender()) - f64::from(hhea.descender())
@@ -88,7 +155,7 @@ pub(crate) fn line_metrics(face: &FontFace, size: Pt, rule: TypoRule) -> LineMet
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{face, minimal, patched, with_typo_metrics};
+    use crate::testing::{face, minimal, patched, with_code_pages, with_typo_metrics};
 
     fn at_10(font: Vec<u8>, rule: TypoRule) -> (f64, f64, f64) {
         let metrics = line_metrics(&face(font), Pt(10.0), rule);
@@ -98,6 +165,47 @@ mod tests {
             round(metrics.descent),
             round(metrics.leading),
         )
+    }
+
+    #[test]
+    fn a_stand_in_takes_the_line_height_of_the_font_it_replaces() {
+        let own = LineMetrics {
+            ascent: Pt(0.75),
+            descent: Pt(0.25),
+            leading: Pt(0.125),
+        };
+        assert_eq!(own.standing_in(None, Pt(10.0)), own);
+        let line = StandInLine::parted(own, 20_000);
+        assert!(line.is_some());
+        // Any face that draws text of the font takes the same line.
+        let other = LineMetrics {
+            ascent: Pt(10.0),
+            ..own
+        };
+        for face in [own, other] {
+            let stand_in = face.standing_in(line, Pt(10.0));
+            assert_eq!((stand_in.ascent, stand_in.descent), (Pt(15.0), Pt(5.0)));
+            assert_eq!((stand_in.leading, stand_in.height()), (Pt(0.0), Pt(20.0)));
+        }
+        // A baseline that is known is where the lines have it, whatever the face.
+        let face = crate::testing::face(crate::testing::minimal());
+        let measured = StandInLine::new(&face, 11_250, Some(10_000));
+        let stand_in = own.standing_in(measured, Pt(8.0));
+        assert_eq!((stand_in.ascent, stand_in.descent), (Pt(8.0), Pt(1.0)));
+        let height = stand_in.height();
+        assert_eq!((stand_in.leading, height), (Pt(0.0), Pt(9.0)));
+        // The test font's own parts the line at 0.9 of its 1.15 em.
+        let parted = StandInLine::new(&face, 11_250, None);
+        let stand_in = own.standing_in(parted, Pt(8.0));
+        assert!((stand_in.ascent.0 - 9.0 * 0.9 / 1.15).abs() < 1e-9);
+        assert!((stand_in.height().0 - 9.0).abs() < 1e-9);
+        // A face with no height of its own has no baseline to part a line at.
+        let none = LineMetrics {
+            ascent: Pt(0.0),
+            descent: Pt(0.0),
+            leading: Pt(0.0),
+        };
+        assert_eq!(StandInLine::parted(none, 20_000), None);
     }
 
     #[test]
@@ -123,6 +231,38 @@ mod tests {
         assert_eq!(at_10(font.clone(), TypoRule::TrueTypeOnly), (8.0, 2.0, 0.9));
         assert_eq!(at_10(font.clone(), TypoRule::Always), (8.0, 2.0, 0.9));
         assert_eq!(at_10(font, TypoRule::Never), (9.0, 2.5, 0.0));
+    }
+
+    #[test]
+    fn a_font_for_east_asian_text_has_a_higher_line() {
+        // Windows ascent 900 and descent 250: 0.15 of 1150 is 172.5, 173 whole units, above
+        // the ascent and as many below the descent.
+        let japanese = |font| with_code_pages(font, 0x0002_009F);
+        assert_eq!(
+            at_10(japanese(minimal()), TypoRule::default()),
+            (10.73, 4.23, 0.0)
+        );
+        // An hhea line taller than the Windows one adds no leading, and the font keeps its
+        // Windows metrics when it sets USE_TYPO_METRICS.
+        let tall = patched(minimal(), b"hhea", 8, &300i16.to_be_bytes());
+        for font in [tall, with_typo_metrics(minimal())] {
+            assert_eq!(
+                at_10(japanese(font), TypoRule::default()),
+                (10.73, 4.23, 0.0)
+            );
+        }
+        // Where the rule honours the flag in every font, the typographic metrics, as they are.
+        let flagged = japanese(with_typo_metrics(minimal()));
+        assert_eq!(at_10(flagged, TypoRule::Always), (8.0, 2.0, 0.9));
+        // A font of 256 units to the em and as high: lines of 332 units, 1.297 em, as Word sets
+        // those of SimSun and MS Gothic.
+        let font = [(b"head", 18, 256u16), (b"OS/2", 74, 200), (b"OS/2", 76, 56)]
+            .into_iter()
+            .fold(japanese(minimal()), |font, (tag, offset, value)| {
+                patched(font, tag, offset, &value.to_be_bytes())
+            });
+        let metrics = line_metrics(&face(font), Pt(256.0), TypoRule::default());
+        assert_eq!((metrics.ascent, metrics.descent), (Pt(238.0), Pt(94.0)));
     }
 
     #[test]

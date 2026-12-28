@@ -48,7 +48,7 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ),
     ("embedded object", &["an embedded object"]),
     ("equation", &["an equation is left out"]),
-    // Formats other than PNG and JPEG are drawn as same-size placeholders (phase 1).
+    // Formats other than PNG, JPEG, EMF and WMF (`DRAWN`) are drawn as grey boxes.
     ("picture format", &["format are drawn as grey boxes"]),
     ("columns", &["text in columns"]),
     (
@@ -57,8 +57,9 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ),
     ("line numbers", &["line numbers (w:lnnumtype)"]),
     ("page borders", &["page borders (w:pgborders)"]),
-    // Phase 1 lays out text frames as ordinary paragraphs and floating tables in the text
-    // flow, and reports both.
+    // Phase 1 lays out text frames as ordinary paragraphs, and in the text flow the floating
+    // tables that have no paragraph after them or that hold the reference of a footnote, and
+    // reports both.
     (
         "text frame",
         &["a text frame (w:framepr)", "a drop cap (w:framepr)"],
@@ -69,10 +70,10 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ),
     ("vertical alignment", &["whatever its vertical alignment"]),
     // Text wrapping the layout does not lay out: around the floating objects of headers,
-    // footers, notes, table cells and text boxes, tight or through without a wrapping
-    // polygon the layout goes around (`OUTLINE_POINTS`), and around a floating object the
-    // translation leaves out. An entry may say instead that the object is not drawn at
-    // all.
+    // footers, footnotes, the continuation separator and notice of endnotes, table cells and
+    // text boxes, tight or through without a wrapping polygon the layout goes around
+    // (`OUTLINE_POINTS`), and around a floating object the translation leaves out. An entry
+    // may say instead that the object is not drawn at all.
     (
         "text wrapping",
         &[
@@ -153,10 +154,14 @@ const MAIN: [&str; 4] = [
     "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
 ];
 
+/// The content type of the endnotes part.
+const ENDNOTES: &str =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml";
+
 /// The content types of the notes parts.
 const NOTES: [&str; 2] = [
     "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml",
+    ENDNOTES,
 ];
 
 /// The content type of a part, without parameters.
@@ -597,13 +602,18 @@ const VML_SHAPES: [&str; 8] = [
     "curve",
 ];
 
-/// The picture formats the layout draws.
-const DRAWN: [&str; 5] = [
+/// The picture formats the layout draws: of EMF and WMF pictures what the report does not
+/// name.
+const DRAWN: [&str; 9] = [
     "image/png",
     "image/x-png",
     "image/jpeg",
     "image/jpg",
     "image/pjpeg",
+    "image/x-emf",
+    "image/emf",
+    "image/x-wmf",
+    "image/wmf",
 ];
 
 /// The text directions of horizontal lines (`w:textDirection`): Transitional `lrTb`, Strict
@@ -727,6 +737,13 @@ enum Open {
     Object { preview: bool, drawing: bool },
     /// The paragraphs of a text box.
     TextBox,
+    /// The body, a header or a footer, and whether a floating table of its text still waits
+    /// for the paragraph after it, which it is anchored to: past other floating tables only.
+    /// The layout puts such a table at its place, and one without a paragraph in the text.
+    Story { waiting: bool },
+    /// A table of the text of the body, a header or a footer: whether it floats, and whether
+    /// it holds the reference of a footnote, with which the layout leaves it in the text.
+    StoryTable { floats: bool, note: bool },
     /// A table cell.
     Cell,
     /// A paragraph, which may be hidden whole.
@@ -746,6 +763,8 @@ enum Open {
     Columns(usize),
     /// A section's page borders.
     PageBorders,
+    /// The continuation separator or continuation notice of endnotes.
+    Continuation,
     /// Anything else.
     Other,
 }
@@ -967,11 +986,15 @@ fn start(
         .any(|element| matches!(element, Open::Object { .. }));
     let in_text_box = open.iter().any(|element| matches!(element, Open::TextBox));
     // The layout lays out text wrapped square or top and bottom around the floating
-    // objects of the body (the main part, the only one read with its sections), but not
-    // around those of table cells and text boxes.
-    let wrap_laid_out = sections.is_some()
+    // objects of the body (the main part, the only one read with its sections) and of
+    // endnotes, which it lays out as text of the body with their separator, but not around
+    // those of table cells and text boxes, nor of the continuation separator and notice of
+    // endnotes, which it places on their own.
+    let wrap_laid_out = (sections.is_some() || content_type(part) == Some(ENDNOTES))
         && !in_text_box
-        && !open.iter().any(|element| matches!(element, Open::Cell));
+        && !open
+            .iter()
+            .any(|element| matches!(element, Open::Cell | Open::Continuation));
     if names.is_w(&name) {
         let parent_section = matches!(open.last(), Some(Open::Section { .. }));
         match local {
@@ -1109,9 +1132,19 @@ fn start(
             "framePr" => {
                 found.insert("text frame");
             }
-            "tblpPr" => {
-                found.insert("floating table");
-            }
+            // Word ignores the position of a table in a note (MS-OI29500 §17.4.57(b)): the
+            // reader leaves it out, and there is nothing to report.
+            "tblpPr" if content_type(part).is_some_and(|kind| NOTES.contains(&kind)) => {}
+            "tblpPr" => match open
+                .iter_mut()
+                .rev()
+                .find(|e| matches!(e, Open::StoryTable { .. } | Open::Cell))
+            {
+                Some(Open::StoryTable { floats, .. }) => *floats = true,
+                _ => {
+                    found.insert("floating table");
+                }
+            },
             "textDirection" => {
                 if w_value(tag, names, "val").is_some_and(|value| !HORIZONTAL.contains(&value)) {
                     found.insert("vertical text");
@@ -1165,7 +1198,33 @@ fn start(
             "tbl" if in_text_box => {
                 found.insert("text box content");
             }
+            "hdr" | "ftr" if open.is_empty() => {
+                return Step::Open(Open::Story { waiting: false });
+            }
+            "body" if open.len() == 1 => return Step::Open(Open::Story { waiting: false }),
+            "tbl" if in_story_text(open) => {
+                return Step::Open(Open::StoryTable {
+                    floats: false,
+                    note: false,
+                });
+            }
+            "footnoteReference" if !in_hidden_run(open, hiding) => {
+                if let Some(Open::StoryTable { note, .. }) = open
+                    .iter_mut()
+                    .find(|e| matches!(e, Open::StoryTable { .. }))
+                {
+                    *note = true;
+                }
+            }
             "tc" => return Step::Open(Open::Cell),
+            "endnote" => {
+                if matches!(
+                    w_value(tag, names, "type"),
+                    Some("continuationSeparator" | "continuationNotice")
+                ) {
+                    return Step::Open(Open::Continuation);
+                }
+            }
             _ => {}
         }
     } else if in_any(&name, &names.a) {
@@ -1478,7 +1537,25 @@ fn end(element: Open, open: &mut [Open], hiding: &Hiding, found: &mut BTreeSet<&
             if !paragraph.shown && hiding.hides(paragraph.style, paragraph.mark) {
                 *found = paragraph.before;
                 found.extend(paragraph.section);
+            } else if in_story_text(open) {
+                // The paragraph after the floating tables that wait for one.
+                if let Some(waiting) = waiting(open) {
+                    *waiting = false;
+                }
             }
+        }
+        Open::StoryTable { floats, note } => {
+            if let Some(waiting) = waiting(open) {
+                // A table of the text comes between a floating one and its paragraph.
+                let in_text = !floats || note;
+                if (*waiting && in_text) || (floats && note) {
+                    found.insert("floating table");
+                }
+                *waiting = !in_text;
+            }
+        }
+        Open::Story { waiting: true } => {
+            found.insert("floating table");
         }
         Open::Section { outside } => {
             let own = std::mem::replace(found, outside);
@@ -1559,6 +1636,27 @@ fn end(element: Open, open: &mut [Open], hiding: &Hiding, found: &mut BTreeSet<&
         }
         _ => {}
     }
+}
+
+/// Whether what comes next is of the text of the body, a header or a footer, in none of its
+/// tables and text boxes.
+fn in_story_text(open: &[Open]) -> bool {
+    open.iter().any(|e| matches!(e, Open::Story { .. }))
+        && !open.iter().any(|element| {
+            matches!(
+                element,
+                Open::StoryTable { .. } | Open::Cell | Open::TextBox
+            )
+        })
+}
+
+/// Whether a floating table of the story being read, if it is one with such tables, waits
+/// for its paragraph.
+fn waiting(open: &mut [Open]) -> Option<&mut bool> {
+    open.iter_mut().find_map(|element| match element {
+        Open::Story { waiting } => Some(waiting),
+        _ => None,
+    })
 }
 
 /// Whether the innermost run being read is hidden.
@@ -1676,8 +1774,8 @@ pub(crate) mod tests {
 
     /// A Word document whose body is `body`, with three headers (header1 to header3.xml,
     /// relationships rId3 to rId5) holding `headers`, settings `settings`, a styles part
-    /// `styles` and pictures rId1 (EMF) and rId2 (PNG). The body's sections name the headers
-    /// they show.
+    /// `styles` and pictures rId1 (GIF), rId2 (PNG), and rId8 to rId11 (EMF and WMF, each by
+    /// its two content types). The body's sections name the headers they show.
     fn package(body: &str, headers: [&str; 3], settings: &str, styles: &str) -> Vec<u8> {
         let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         package_with(
@@ -1705,7 +1803,11 @@ pub(crate) mod tests {
 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
 <Default Extension="xml" ContentType="application/xml"/>
 <Default Extension="emf" ContentType="image/x-emf"/>
+<Default Extension="gif" ContentType="image/gif"/>
 <Default Extension="png" ContentType="image/png"/>
+<Default Extension="wmf" ContentType="image/x-wmf"/>
+<Override PartName="/word/media/image4.emf" ContentType="image/emf"/>
+<Override PartName="/word/media/image6.wmf" ContentType="image/wmf"/>
 <Override PartName="/word/document.xml" ContentType="{main}.document.main+xml"/>
 <Override PartName="/word/header1.xml" ContentType="{main}.header+xml"/>
 <Override PartName="/word/header2.xml" ContentType="{main}.header+xml"/>
@@ -1716,7 +1818,7 @@ pub(crate) mod tests {
         let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
         let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         let document_rels = format!(
-            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/image" Target="media/image1.emf"/><Relationship Id="rId2" Type="{rel}/image" Target="media/image2.png"/><Relationship Id="rId3" Type="{rel}/header" Target="header1.xml"/><Relationship Id="rId4" Type="{rel}/header" Target="header2.xml"/><Relationship Id="rId5" Type="{rel}/header" Target="header3.xml"/><Relationship Id="rId6" Type="{settings_type}" Target="settings.xml"/><Relationship Id="rId7" Type="{styles_type}" Target="styles.xml"/></Relationships>"#
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/image" Target="media/image1.gif"/><Relationship Id="rId2" Type="{rel}/image" Target="media/image2.png"/><Relationship Id="rId3" Type="{rel}/header" Target="header1.xml"/><Relationship Id="rId4" Type="{rel}/header" Target="header2.xml"/><Relationship Id="rId5" Type="{rel}/header" Target="header3.xml"/><Relationship Id="rId6" Type="{settings_type}" Target="settings.xml"/><Relationship Id="rId7" Type="{styles_type}" Target="styles.xml"/><Relationship Id="rId8" Type="{rel}/image" Target="media/image3.emf"/><Relationship Id="rId9" Type="{rel}/image" Target="media/image4.emf"/><Relationship Id="rId10" Type="{rel}/image" Target="media/image5.wmf"/><Relationship Id="rId11" Type="{rel}/image" Target="media/image6.wmf"/></Relationships>"#
         );
         let story = |root: &str, content: &str| {
             format!(
@@ -1737,8 +1839,12 @@ pub(crate) mod tests {
             ("word/header3.xml", three.as_bytes()),
             ("word/settings.xml", settings.as_bytes()),
             ("word/styles.xml", styles.as_bytes()),
-            ("word/media/image1.emf", b"EMF"),
+            ("word/media/image1.gif", b"GIF"),
             ("word/media/image2.png", b"PNG"),
+            ("word/media/image3.emf", b"EMF"),
+            ("word/media/image4.emf", b"EMF"),
+            ("word/media/image5.wmf", b"WMF"),
+            ("word/media/image6.wmf", b"WMF"),
         ])
     }
 
@@ -1984,6 +2090,78 @@ pub(crate) mod tests {
         assert_eq!(seen, all, "every kind has a case");
     }
 
+    /// The layout lays endnotes and their separator out as text of the body, which goes
+    /// around their floating objects, but not around those of footnotes, nor of the
+    /// continuation separator and notice of endnotes.
+    #[test]
+    fn text_wraps_around_the_objects_of_endnotes_as_around_the_body_s() {
+        let main = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let typed = |notes: &str, attributes: &str, content: &str| {
+            let types = format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="{main}.document.main+xml"/><Override PartName="/word/notes.xml" ContentType="{main}.{notes}+xml"/></Types>"#
+            );
+            let rels = format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/officeDocument" Target="word/document.xml"/></Relationships>"#
+            );
+            let body = format!("<w:document {NAMESPACES}><w:body><w:p/></w:body></w:document>");
+            let note = notes.trim_end_matches('s');
+            let part = format!(
+                r#"<w:{notes} {NAMESPACES}><w:{note} {attributes} w:id="1">{content}</w:{note}></w:{notes}>"#
+            );
+            scan_bytes(zip(&[
+                ("[Content_Types].xml", types.as_bytes()),
+                ("_rels/.rels", rels.as_bytes()),
+                ("word/document.xml", body.as_bytes()),
+                ("word/notes.xml", part.as_bytes()),
+            ]))
+            .unwrap()
+            .kinds
+        };
+        let kinds = |notes: &str, content: &str| typed(notes, "", content);
+        let vml = pict(r#"<v:rect><v:textbox/><w10:wrap type="square"/></v:rect>"#);
+        for content in [anchored("<wp:wrapSquare/>"), vml] {
+            assert_eq!(kinds("endnotes", &content), Vec::<String>::new());
+            assert_eq!(kinds("footnotes", &content), ["text wrapping"]);
+            let cell = format!("<w:tbl><w:tr><w:tc>{content}</w:tc></w:tr></w:tbl>");
+            assert_eq!(kinds("endnotes", &cell), ["text wrapping"]);
+            for (kind, found) in [
+                ("normal", false),
+                ("separator", false),
+                ("continuationSeparator", true),
+                ("continuationNotice", true),
+            ] {
+                let attributes = format!(r#"w:type="{kind}""#);
+                assert_eq!(
+                    typed("endnotes", &attributes, &content).contains(&"text wrapping".to_owned()),
+                    found,
+                    "{kind}"
+                );
+            }
+        }
+        // A table of a note does not float: Word ignores its position, so there is nothing
+        // to report, with a paragraph after it or none, in the text or in a cell.
+        let floating = r#"<w:tbl><w:tblPr><w:tblpPr w:tblpY="10"/></w:tblPr><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>"#;
+        let cell = format!("<w:tbl><w:tr><w:tc>{floating}<w:p/></w:tc></w:tr></w:tbl>");
+        for notes in ["footnotes", "endnotes"] {
+            for content in [
+                format!("{floating}<w:p/>"),
+                format!("<w:p/>{floating}"),
+                cell.clone(),
+            ] {
+                assert_eq!(
+                    kinds(notes, &content),
+                    Vec::<String>::new(),
+                    "{notes} {content}"
+                );
+            }
+        }
+        assert_eq!(
+            kinds("endnotes", &anchored("<wp:wrapTight/>")),
+            ["text wrapping"]
+        );
+    }
+
     /// What the layout lays out, or leaves out as Word does, is no such content.
     #[test]
     fn what_the_layout_lays_out_is_not_found() {
@@ -2013,6 +2191,10 @@ pub(crate) mod tests {
             shape(&format!(r#"<wps:bodyPr vert="horz"/><wps:spPr><a:xfrm rot="0"/></wps:spPr>{TEXT}"#)),
             pict(r#"<v:rect style="rotation:0"><v:textbox style="layout-flow:horizontal"/></v:rect>"#),
             pict(r#"<v:shape><v:imagedata r:id="rId2"/></v:shape>"#),
+            pict(r#"<v:shape><v:imagedata r:id="rId8"/></v:shape>"#),
+            pict(r#"<v:shape><v:imagedata r:id="rId9"/></v:shape>"#),
+            pict(r#"<v:shape><v:imagedata r:id="rId10"/></v:shape>"#),
+            pict(r#"<v:shape><v:imagedata r:id="rId11"/></v:shape>"#),
             // A turned picture is not a turned text box; wrapping in front of the text.
             pict(r#"<v:shape style="rotation:90"><v:imagedata r:id="rId2"/><w10:wrap type="none"/></v:shape>"#),
             // An embedded object shown by its preview picture; a shape type defines only.
@@ -2078,6 +2260,70 @@ pub(crate) mod tests {
         // Kinds come in the order of KINDS, each once.
         let both = format!("{}{}{}", section(r#"<w:cols w:num="3"/>"#), chart, chart);
         assert_eq!(kinds(&both), ["chart", "columns"]);
+    }
+
+    #[test]
+    fn floating_tables_are_found_where_no_paragraph_comes_after_them() {
+        // The layout puts a floating table of the body or a header at its place when it has a
+        // paragraph after it to be anchored to, past other floating tables only, and reports
+        // the others.
+        let table = |position: &str, cell: &str| {
+            format!("<w:tbl><w:tblPr>{position}</w:tblPr><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>")
+        };
+        let floating = table(r#"<w:tblpPr w:tblpY="10"/>"#, "<w:p/>");
+        let still = table("", "<w:p/>");
+        let within =
+            |content: &str| format!("<w:sdt><w:sdtContent>{content}</w:sdtContent></w:sdt>");
+        let hidden = "<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr></w:p>";
+        let in_header = |header: &str| scan_bytes(document("<w:p/>", header, "")).unwrap().kinds;
+        for text in [
+            format!("{floating}<w:p/>"),
+            format!("{floating}{floating}<w:p/>{still}<w:p/>"),
+            format!("{}<w:p/>", within(&floating)),
+            format!("{floating}{}", within("<w:p/>")),
+            format!("{floating}{hidden}<w:p/>"),
+            format!("{still}{still}"),
+        ] {
+            assert!(in_header(&text).is_empty(), "{text}");
+            assert!(kinds(&text).is_empty(), "{text}");
+        }
+        for text in [
+            floating.clone(),
+            format!("<w:p/>{floating}"),
+            format!("{floating}{still}<w:p/>"),
+            format!("{floating}<w:p/>{floating}"),
+            // A hidden paragraph shows nothing, and the translation leaves it out.
+            format!("{floating}{hidden}"),
+            // In a table cell, though a paragraph comes after both tables.
+            format!("{}<w:p/>", table("", &format!("{floating}<w:p/>"))),
+        ] {
+            assert_eq!(in_header(&text), ["floating table"], "{text}");
+            assert_eq!(kinds(&text), ["floating table"], "{text}");
+        }
+        // With the reference of a footnote it stays in the text, in a nested table too, and
+        // so does a table before it, which it parts from the paragraph. Not with one in a
+        // hidden run, which the translation leaves out.
+        let reference = |props: &str| {
+            format!(r#"<w:p><w:r>{props}<w:footnoteReference w:id="1"/></w:r></w:p>"#)
+        };
+        let noted = |cell: &str| table(r#"<w:tblpPr w:tblpY="10"/>"#, cell);
+        let shown = noted(&reference(""));
+        for text in [
+            format!("{shown}<w:p/>"),
+            format!("{}<w:p/>", noted(&table("", &reference("")))),
+            format!("{floating}{}<w:p/>", table("", &reference(""))),
+        ] {
+            assert_eq!(kinds(&text), ["floating table"], "{text}");
+        }
+        let hidden = noted(&reference("<w:rPr><w:vanish/></w:rPr>"));
+        assert!(kinds(&format!("{hidden}<w:p/>")).is_empty());
+        assert!(
+            kinds(&format!(
+                "{floating}<w:p/>{}<w:p/>",
+                table("", &reference(""))
+            ))
+            .is_empty()
+        );
     }
 
     #[test]
@@ -2773,7 +3019,7 @@ pub(crate) mod tests {
             ("equation", "an equation is left out"),
             (
                 "picture format",
-                "pictures in emf format are drawn as grey boxes",
+                "pictures in gif format are drawn as grey boxes",
             ),
             ("columns", "text in columns is laid out in one column"),
             (
@@ -2873,6 +3119,10 @@ pub(crate) mod tests {
             (
                 "vertical text",
                 "rows that a vertically merged cell ties together are not split across pages",
+            ),
+            (
+                "rotated text box",
+                "turned or mirrored EMF and WMF pictures are drawn upright and not mirrored",
             ),
             (
                 "picture format",

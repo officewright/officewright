@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 147] = [
+pub const MESSAGES: [(&str, Option<&str>); 152] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -50,6 +50,7 @@ pub const MESSAGES: [(&str, Option<&str>); 147] = [
     ("the rest of a footnote cut on a page", Some("notes")),
     // Pictures: cropping and rotation (phase 2, required), PNG and JPEG anchored or inline
     // (phase 1), also in table cells.
+    ("turned or mirrored emf and wmf pictures", Some("pictures")),
     ("pictures cropped to nothing", Some("pictures")),
     ("pictures whose crop lies beside", Some("pictures")),
     ("pictures enlarged by their crop", Some("pictures")),
@@ -125,6 +126,15 @@ pub const MESSAGES: [(&str, Option<&str>); 147] = [
         None,
     ),
     ("tables do not wrap around floating objects", None),
+    (
+        "the text of footnotes does not wrap around the floating objects",
+        None,
+    ),
+    (
+        "the continuation separator and notice of endnotes do not go around",
+        None,
+    ),
+    ("floating tables that may not overlap others", None),
     ("a line beside a floating object whose room changes", None),
     ("go around a floating object it positions from a line", None),
     ("a line does not go around a floating object it holds", None),
@@ -139,6 +149,7 @@ pub const MESSAGES: [(&str, Option<&str>); 147] = [
     ("automatic hyphenation", None),
     ("the cell's text fitting", None),
     ("format are drawn as grey boxes", None),
+    ("emf and wmf pictures", None),
     ("a drawing that shows no picture", None),
     ("a chart is left out", None),
     ("a vml drawing", None),
@@ -199,7 +210,6 @@ pub const MESSAGES: [(&str, Option<&str>); 147] = [
         None,
     ),
     // Not required: details the plan does not name.
-    ("an absolute position tab", None),
     ("a picture's ", None),
     ("a vml picture's ", None),
     ("a text box's ", None),
@@ -253,6 +263,12 @@ pub const MESSAGES: [(&str, Option<&str>); 147] = [
     ("is not installed: its symbols are drawn", None),
     // Not required: fields shown with their stored result, as phase 1 lays them out.
     ("fields other than page, numpages and sectionpages", None),
+    // Not required: phase 1 names page numbers and stored results; Word draws a check box of
+    // a legacy form from the field's data (#826).
+    (
+        "check boxes of legacy forms (formcheckbox) are not drawn",
+        None,
+    ),
 ];
 
 /// The class of a report entry.
@@ -286,6 +302,11 @@ mod tests {
                 Class::Required("notes"),
             ),
             (
+                "check boxes of legacy forms (FORMCHECKBOX) are not drawn, here and wherever else \
+                 the document has them",
+                Class::NotRequired,
+            ),
+            (
                 "notes that start their numbers again on each page but that no page lays out \
                  are numbered through their section",
                 Class::Required("notes"),
@@ -301,6 +322,10 @@ mod tests {
                 Class::Required("notes"),
             ),
             (
+                "turned or mirrored EMF and WMF pictures are drawn upright and not mirrored",
+                Class::Required("pictures"),
+            ),
+            (
                 "pictures cropped to nothing are drawn whole",
                 Class::Required("pictures"),
             ),
@@ -309,7 +334,8 @@ mod tests {
                 Class::Required("pictures"),
             ),
             (
-                "the parts cut off cropped JPEG pictures are hidden, but stay in the PDF",
+                "the parts cut off cropped JPEG pictures that are damaged or of a rare kind are \
+                 hidden, but stay in the PDF",
                 Class::Required("pictures"),
             ),
             (
@@ -382,6 +408,21 @@ mod tests {
                 Class::NotRequired,
             ),
             (
+                "the text of footnotes does not wrap around the floating objects and tables of \
+                 the body yet: it runs over or under them",
+                Class::NotRequired,
+            ),
+            (
+                "the continuation separator and notice of endnotes do not go around floating \
+                 objects and tables yet: they run over or under them",
+                Class::NotRequired,
+            ),
+            (
+                "floating tables that may not overlap others are not moved apart yet \
+                 (w:tblOverlap): they run over each other where their places meet",
+                Class::NotRequired,
+            ),
+            (
                 "a line beside a floating object whose room changes its height is fitted to the \
                  room of the tallest it took",
                 Class::NotRequired,
@@ -404,7 +445,32 @@ mod tests {
                 Class::NotRequired,
             ),
             (
-                "pictures in emf format are drawn as grey boxes",
+                "pictures in gif format are drawn as grey boxes",
+                Class::NotRequired,
+            ),
+            (
+                "EMF and WMF pictures that hold text are drawn as grey boxes",
+                Class::NotRequired,
+            ),
+            (
+                "EMF and WMF pictures that cannot be read are drawn as grey boxes: metafile: a \
+                 damaged header at byte 0",
+                Class::NotRequired,
+            ),
+            (
+                "EMF and WMF pictures past the first 1048576 units of drawing in a document (one \
+                 for each line, dash and character, three for each curve, and 8 more for each path \
+                 and text) are drawn as grey boxes",
+                Class::NotRequired,
+            ),
+            (
+                "some clips in EMF and WMF pictures, such as those joined out of several areas, \
+                 cut off nothing",
+                Class::NotRequired,
+            ),
+            (
+                "pointed corners of lines in EMF and WMF pictures are cut off where they would be \
+                 longer than 10 times the line's width, whatever other limit the picture sets",
                 Class::NotRequired,
             ),
             (

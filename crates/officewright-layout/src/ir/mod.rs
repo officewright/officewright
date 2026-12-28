@@ -50,7 +50,8 @@ pub use list::{
 pub use note::{Note, NoteKind, NotePosition, NoteProps, NoteRestart, NoteSeparators};
 pub use paragraph::{
     Alignment, Block, Border, BorderStyle, Indent, LineSpacing, Paragraph, ParagraphBorders,
-    ParagraphProps, Shading, ShadingPattern, Spacing, StyleKey, TabKind, TabLeader, TabStop,
+    ParagraphProps, PositionTab, PositionTabAlignment, PositionTabBase, Shading, ShadingPattern,
+    Spacing, StyleKey, TabKind, TabLeader, TabStop,
 };
 pub use section::{
     Column, Columns, HeaderFooterSet, Margins, NumberFormat, Orientation, PageNumbering, PageSetup,
@@ -64,7 +65,8 @@ pub use style::{
 };
 pub use table::{
     BorderSide, Cell, CellBorders, CellMargins, CellVerticalAlign, PreferredWidth, Row, RowHeight,
-    Table, TableAlignment, TableBorders, TableLayout, TableProps, TextDirection, VerticalMerge,
+    Table, TableAlignment, TableBorders, TableLayout, TablePosition, TableProps, TextDirection,
+    VerticalMerge,
 };
 pub use walk::MAX_TABLE_DEPTH;
 

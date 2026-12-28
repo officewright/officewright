@@ -9,8 +9,9 @@
 //!   fonts installed on the system. [`FontResolver`] finds the face for each family a
 //!   document asks for, the way Word names fonts; when the family is not installed it
 //!   takes a metric-compatible substitute (Carlito for Calibri, Liberation for Arial,
-//!   Times New Roman and Courier New) or a fallback, preferring one of similar design
-//!   (Caladea for Cambria), and reports every substitution so users know why the
+//!   Times New Roman and Courier New, and Gelasio for Georgia where the caller draws the
+//!   characters Gelasio lacks in another font) or a fallback, preferring one of similar
+//!   design (Caladea for Cambria), and reports every substitution so users know why the
 //!   output differs.
 //!
 //! All metrics are in font design units; [`FontFace::units_per_em`] of them make one em.

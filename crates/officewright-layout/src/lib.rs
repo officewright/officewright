@@ -32,6 +32,7 @@ mod breaks;
 #[cfg(feature = "pdf")]
 mod device;
 mod display;
+mod east_asian;
 mod error;
 mod fonts;
 #[cfg(feature = "fuzzing")]

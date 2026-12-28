@@ -383,7 +383,7 @@ pub(crate) fn content_widths(
     };
     let mut breaker = Breaker::new(input, &itemized, &shaped, fonts, shaper);
     let min = breaker.min_width();
-    let max = breaker.max_width();
+    let max = breaker.max_width(min);
     (min, Pt(max.0.max(min.0)))
 }
 
@@ -395,7 +395,9 @@ pub(crate) fn content_widths(
 /// Contextual spacing leaves out a paragraph's own space next to a paragraph of the
 /// same style (ECMA-376 Part 1, §17.3.1.9). Automatic spacing is 14 pt
 /// (`E-autospacing.docx`), and the legacy option `doNotUseHTMLParagraphAutoSpacing`
-/// turns it off, so that the explicit values apply (`E-autospacing-nohtml.docx`).
+/// turns it off, so that the explicit values apply (`E-autospacing-nohtml.docx`). Word puts
+/// no automatic space between two items of a list (`E-autospacing-first.docx`, cases 24 and
+/// 25), where the layout does not follow it yet.
 pub(crate) fn space_between(
     document: &Document,
     above: &ParagraphProps,
@@ -448,12 +450,26 @@ pub(crate) fn space_before(document: &Document, props: &ParagraphProps) -> Pt {
     }
 }
 
-/// The space above the first paragraph of the document, with `props`: its own, but no
-/// automatic space. Word's render of `business/letter-cfo-controller-alert` (mode 14),
-/// whose first paragraph has 5 pt before and automatic spacing, starts its first line at
-/// the top margin (#833). That the other modes do the same is a hypothesis until a Word
-/// render, as is that automatic space stays wherever else a page, a cell or a text box
-/// starts with such a paragraph.
+/// The space above the first paragraph of the document or of a table cell, with `props`:
+/// its own, but no automatic space. Word's renders, all of paragraphs with 5 pt before and
+/// automatic spacing:
+///
+/// - `business/letter-cfo-controller-alert` (mode 14) starts the document's first line at
+///   the top margin (#833).
+/// - `business/form-ec-state-aid-notification-de`, `-el` and `-bg` (mode 14) start the first
+///   line of 17 cells right below the row's top border: its box ends 13.4 to 14.3 pt below
+///   the border, one line's height (#879).
+/// - `business/contract-hhs-sow-usability-testing`, `business/report-hhs-usability-test-plan`
+///   and `-report` (mode 12) centre the text of a footer's cells level with that of the cell
+///   beside them without the space.
+/// - `E-autospacing-first` and `E-autospacing-first-14` (modes 15 and 14) do so for the
+///   document's first line (case 01) and for a cell's (cases 12, 16 and 18).
+///
+/// They also show none above the first paragraph of a text box (case 20) and of a header
+/// (case 27), where the layout does not follow Word yet. Hypotheses: the same in mode 11;
+/// that where the document turns automatic spacing off, the explicit space stands there as
+/// between paragraphs; and that automatic space stays above a cell's first paragraph after a
+/// nested table.
 pub(crate) fn first_space_before(document: &Document, props: &ParagraphProps) -> Pt {
     if auto_spacing(document) && props.spacing().before_auto() {
         Pt(0.0)
@@ -491,6 +507,19 @@ pub(crate) fn space_after(document: &Document, props: &ParagraphProps) -> Pt {
         AUTO_SPACING
     } else {
         spacing.after()
+    }
+}
+
+/// The space below the last paragraph of a table cell, with `props`: its own, but no automatic
+/// space, as above the first ([`first_space_before`]). In Word's renders of
+/// `E-autospacing-first` and `E-autospacing-first-14` (modes 15 and 14) the row ends right
+/// below its line (cases 14, 16 and 18). Hypotheses: the same in modes 11 and 12, and that the
+/// explicit space stands there where the document turns automatic spacing off.
+pub(crate) fn last_space_after(document: &Document, props: &ParagraphProps) -> Pt {
+    if auto_spacing(document) && props.spacing().after_auto() {
+        Pt(0.0)
+    } else {
+        space_after(document, props)
     }
 }
 
@@ -862,17 +891,24 @@ mod tests {
 
     #[test]
     fn a_large_mark_makes_a_line_of_text_no_taller_in_a_table_cell_either() {
+        for mode in [CompatMode::Word2007, CompatMode::Word2013] {
+            check_a_large_mark(mode);
+        }
+    }
+
+    fn check_a_large_mark(mode: CompatMode) {
         use crate::fonts::Fonts;
         use crate::ir::{
-            AnchoredObject, BreakClear, Field, FieldKind, HorizontalAnchor, ImageData, ImageFormat,
-            Inline, InlineObject, ObjectContent, Picture, RunFonts, RunStyle, Size, VerticalAnchor,
+            AnchoredObject, BreakClear, DocumentSettings, Field, FieldKind, HorizontalAnchor,
+            ImageData, ImageFormat, Inline, InlineObject, ObjectContent, Picture, RunFonts,
+            RunStyle, Size, VerticalAnchor,
         };
         use crate::testing::{book, minimal};
         // The test font: a line of 1.15 em. 10 pt text with a 20 pt mark and a 20 pt
         // break: in a cell as out of one, each line of text is as tall as its text, as in
         // Word's references of E-cell-mark-height and -14.
         let book = book(vec![minimal()]);
-        let mut document = Document::default();
+        let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
         let style = |size: f64| {
             RunStyle::default()
                 .with_fonts(RunFonts::new("Officewright Test"))
@@ -887,10 +923,13 @@ mod tests {
             Inline::line_break(BreakClear::None, big),
             Inline::text("A", small),
         ]);
-        // A line of an inline picture is as tall as the picture, and no lower than an empty
-        // line in the 10 pt font of its run, 11.5 pt, in a cell as out of one: Word's renders
-        // of E-object-line-height, and of E-cell-mark-height-picture, whose 20 pt marks add
-        // nothing to pictures of 20 pt in runs of 11 pt (#729). The font's ascent is 9 pt.
+        // A line of an inline picture is as tall as the picture, and in mode 15 no lower than
+        // an empty line in the 10 pt font of its run, 11.5 pt, in a cell as out of one: Word's
+        // renders of E-object-line-height, and of E-cell-mark-height-picture, whose 20 pt
+        // marks add nothing to pictures of 20 pt in runs of 11 pt (#729). The font's ascent is
+        // 9 pt. In older modes it is no lower than the empty line of the mark, 23 pt, or on a
+        // line a break ends of the break (E-line-multiple-mixed-14, cases 5 and 6; for cells,
+        // and for mode 12, a hypothesis).
         let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
         let object = |height: f64| {
             InlineObject::new(
@@ -918,12 +957,13 @@ mod tests {
                 .with_result([inline(height)]);
             Paragraph::new(big).with_inlines([Inline::Field(field)])
         };
-        // Beside text a picture's run adds nothing, however low the picture (a hypothesis).
+        // Beside text a low picture's run gives the line its empty line in mode 15 (family
+        // 3 of the Word sweep), and nothing in older modes (a hypothesis).
         let low_beside = |height: f64| {
             let low = Inline::Object(object(height).with_style(Some(big)));
             Paragraph::new(big).with_inlines([Inline::text("A", small), low])
         };
-        // A 20 pt break ending the picture's line adds nothing to it either (a hypothesis).
+        // A 20 pt break ending the picture's line adds nothing to it in mode 15 (a hypothesis).
         let broken = |height: f64| {
             Paragraph::new(big).with_inlines([
                 inline(height),
@@ -983,32 +1023,37 @@ mod tests {
             heights(&text, true)
         );
         for cell in [false, true] {
-            for (paragraph, expected) in [
-                (picture(5.0), vec![11.5]),
-                (picture(9.0), vec![11.5]),
-                (picture(9.5), vec![11.5]),
-                (picture(11.25), vec![11.5]),
-                (picture(12.0), vec![12.0]),
-                (picture(20.0), vec![20.0]),
-                (picture(30.0), vec![30.0]),
-                (unnamed(5.0), vec![23.0]),
-                (unnamed(20.0), vec![23.0]),
-                (unnamed(24.0), vec![24.0]),
-                (two(12.0, 5.0), vec![23.0]),
-                (two(20.0, 19.0), vec![23.0]),
-                (two(24.0, 5.0), vec![24.0]),
-                (turned(5.0, 12.0), vec![23.0]),
-                (turned(19.0, 20.0), vec![23.0]),
-                (in_field(5.0), vec![11.5]),
-                (in_field(20.0), vec![20.0]),
-                (low_beside(5.0), vec![11.5]),
-                (broken(5.0), vec![11.5, 11.5]),
-                (broken(20.0), vec![20.0, 11.5]),
+            for (paragraph, in_15, older) in [
+                (picture(5.0), vec![11.5], vec![23.0]),
+                (picture(9.0), vec![11.5], vec![23.0]),
+                (picture(9.5), vec![11.5], vec![23.0]),
+                (picture(11.25), vec![11.5], vec![23.0]),
+                (picture(12.0), vec![12.0], vec![23.0]),
+                (picture(20.0), vec![20.0], vec![23.0]),
+                (picture(30.0), vec![30.0], vec![30.0]),
+                (unnamed(5.0), vec![23.0], vec![23.0]),
+                (unnamed(20.0), vec![23.0], vec![23.0]),
+                (unnamed(24.0), vec![24.0], vec![24.0]),
+                (two(12.0, 5.0), vec![23.0], vec![23.0]),
+                (two(20.0, 19.0), vec![23.0], vec![23.0]),
+                (two(24.0, 5.0), vec![24.0], vec![24.0]),
+                (turned(5.0, 12.0), vec![23.0], vec![23.0]),
+                (turned(19.0, 20.0), vec![23.0], vec![23.0]),
+                (in_field(5.0), vec![11.5], vec![23.0]),
+                (in_field(20.0), vec![20.0], vec![23.0]),
+                (low_beside(5.0), vec![23.0], vec![11.5]),
+                (broken(5.0), vec![11.5, 11.5], vec![23.0, 11.5]),
+                (broken(20.0), vec![20.0, 11.5], vec![23.0, 11.5]),
             ] {
+                let expected = if mode == CompatMode::Word2013 {
+                    in_15
+                } else {
+                    older
+                };
                 let found = heights(&paragraph, cell);
                 assert!(
                     close(&found, &expected),
-                    "cell {cell}: {found:?}, not {expected:?}, of {:?}",
+                    "{mode:?}, cell {cell}: {found:?}, not {expected:?}, of {:?}",
                     paragraph.inlines()
                 );
             }
@@ -1095,40 +1140,52 @@ mod tests {
     }
 
     #[test]
-    fn a_list_label_leaves_a_low_picture_the_descent_of_its_run() {
+    fn a_list_label_stands_at_the_bottom_of_the_line_of_a_low_picture() {
         use crate::fonts::Fonts;
         use crate::ir::{
-            ImageData, ImageFormat, Inline, InlineObject, Level, LevelTextPart, ListDefinition,
-            ListInstance, ListItem, ObjectContent, Picture, RunFonts, RunStyle, Size, Suffix,
+            CompatMode, DocumentSettings, ImageData, ImageFormat, Inline, InlineObject, Level,
+            LevelTextPart, LineSpacing, ListDefinition, ListInstance, ListItem, ObjectContent,
+            ParagraphProps, Picture, RunFonts, RunStyle, Size, Spacing, Suffix,
         };
         use crate::testing::{book, minimal};
-        // A picture 5 pt high in a run of 10 pt stands in an empty line of that run, ascent
-        // 9 pt and descent 2.5 pt, whatever the label before it: one of 10 pt changes nothing,
-        // one of 20 pt raises the line to its ascent, 18 pt (a hypothesis, as for text beside
-        // a taller label). The 20 pt mark adds nothing.
+        // A picture 5 pt high in a run of 10 pt stands at the bottom of an empty line of that
+        // run, ascent 9 pt and descent 2.5 pt, and so does the label before it: one of 10 pt
+        // changes nothing, one of 20 pt makes the line its ascent, 18 pt, with no descent
+        // below (E-label-picture-line, cases 1 and 13, #802). The 20 pt mark adds nothing.
+        //
+        // In mode 14 the 20 pt label makes the line as tall as a line of its text, 23 pt, and
+        // so does a mark of 20 pt, whose empty line it is (E-label-picture-line-14, case 13;
+        // E-line-multiple-mixed-14, case 5).
+        //
+        // In a line of at least 6 pt no empty line counts, and the label as it does in a single
+        // one (a hypothesis).
         let book = book(vec![minimal()]);
-        let mut document = Document::default();
         let style = |size: f64| {
             RunStyle::default()
                 .with_fonts(RunFonts::new("Officewright Test"))
                 .with_size(Pt(size))
         };
-        let (small, big) = (
-            document.add_run_style(style(10.0)),
-            document.add_run_style(style(20.0)),
-        );
-        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
-        let level = Level::default()
-            .with_text([LevelTextPart::Literal("A".into())])
-            .with_suffix(Suffix::Tab);
-        let list = document.add_list(ListDefinition::default().with_levels([level]));
-        let instance = document.add_list_instance(ListInstance::new(list));
-        for (label, expected) in [(small, (11.5, 9.0)), (big, (20.5, 18.0))] {
+        let lines = |mode: CompatMode, mark_is_big: bool, label_is_big: bool, line| {
+            let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
+            let (small, big) = (
+                document.add_run_style(style(10.0)),
+                document.add_run_style(style(20.0)),
+            );
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let level = Level::default()
+                .with_text([LevelTextPart::Literal("A".into())])
+                .with_suffix(Suffix::Tab);
+            let list = document.add_list(ListDefinition::default().with_levels([level]));
+            let instance = document.add_list_instance(ListInstance::new(list));
+            let label = if label_is_big { big } else { small };
+            let mark = if mark_is_big { big } else { small };
             let picture = InlineObject::new(
                 ObjectContent::Picture(Picture::new(image)),
                 Size::new(Pt(30.0), Pt(5.0)),
             );
-            let paragraph = Paragraph::new(big)
+            let spacing = Spacing::default().with_line(line);
+            let paragraph = Paragraph::new(mark)
+                .with_props(ParagraphProps::default().with_spacing(spacing))
                 .with_list(Some(ListItem::new(instance, 0, label)))
                 .with_inlines([Inline::Object(picture.with_style(Some(small)))]);
             let mut fonts = Fonts::new(&book);
@@ -1144,19 +1201,578 @@ mod tests {
                 &location,
                 None,
             );
-            let lines: Vec<_> = layout
+            layout
                 .lines
                 .iter()
                 .map(|line| (line.height.0, line.baseline.0))
-                .collect();
-            assert_eq!(lines, [expected]);
+                .collect::<Vec<_>>()
+        };
+        let (single, at_least) = (LineSpacing::Multiple(1.0), LineSpacing::AtLeast(Pt(6.0)));
+        for (mode, mark_is_big, label_is_big, line, height) in [
+            (CompatMode::Word2013, true, false, single, 11.5),
+            (CompatMode::Word2013, true, true, single, 18.0),
+            (CompatMode::Word2010, false, false, single, 11.5),
+            (CompatMode::Word2010, false, true, single, 23.0),
+            (CompatMode::Word2010, true, false, single, 23.0),
+            (CompatMode::Word2013, true, false, at_least, 9.0),
+            (CompatMode::Word2013, true, true, at_least, 18.0),
+            (CompatMode::Word2010, true, false, at_least, 11.5),
+            (CompatMode::Word2010, false, true, at_least, 23.0),
+        ] {
+            assert_eq!(
+                lines(mode, mark_is_big, label_is_big, line),
+                [(height, height)],
+                "{mode:?}, 20 pt mark {mark_is_big}, label {label_is_big}, {line:?}"
+            );
         }
+    }
+
+    #[test]
+    fn a_line_with_position_tabs_is_measured_by_the_width_that_holds_it() {
+        use crate::fonts::Fonts;
+        use crate::ir::{
+            Indent, Inline, PositionTab, PositionTabAlignment, PositionTabBase, RunFonts, RunStyle,
+        };
+        use crate::testing::{book, minimal};
+        use PositionTabAlignment::{Center, End, Start};
+        // The test font at 10 pt: `A` 6 pt.
+        let book = book(vec![minimal()]);
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let none = Indent::default();
+        let start = none.with_start(Pt(10.0)).with_end(Pt(4.0));
+        let end = none.with_end(Pt(20.0));
+        let only_start = none.with_start(Pt(10.0));
+        let hanging = none.with_start(Pt(20.0)).with_first_line(Pt(-12.0));
+        let (margins, indents) = (PositionTabBase::Margins, PositionTabBase::Indents);
+        type Tabbed<'a> = (PositionTabAlignment, &'a str);
+        // The text before the first tab, the tabs, each with the text after it, their base
+        // and the indents; the width, and the lines the paragraph takes in it.
+        let cases: [(&str, &[Tabbed<'_>], _, _, f64, usize); 19] = [
+            // A tab to the end takes no room of its own.
+            ("AA", &[(End, "A")], margins, none, 18.0, 1),
+            // The middle of the column is not before the end of the text before the tab.
+            ("AAAAA", &[(Center, "A")], margins, none, 60.0, 1),
+            ("A", &[(Center, "AAAAA")], margins, none, 36.0, 1),
+            // Centred text leaves the text at the end its room, on both sides alike.
+            ("AA", &[(Center, "AA"), (End, "A")], margins, none, 30.0, 1),
+            (
+                "A",
+                &[(Center, "A"), (End, "AAAAA")],
+                margins,
+                none,
+                66.0,
+                1,
+            ),
+            // Between indents of 10 and 4: the middle is 5 pt right of the column's, and the
+            // text ends 4 pt before its edge.
+            ("AAAAA", &[(Center, "A")], indents, start, 70.0, 1),
+            ("A", &[(End, "A")], indents, start, 26.0, 1),
+            // The text ends at the end indent for both bases.
+            ("AAAA", &[(End, "AAAA")], margins, end, 68.0, 1),
+            ("AAAA", &[(End, "AAAA")], indents, end, 68.0, 1),
+            // The first line starts at 8, and the tab goes from 14 to the indent at 20.
+            ("A", &[(Start, "AA")], indents, hanging, 32.0, 1),
+            // An ordinary tab after centred text goes to a stop that depends on the column:
+            // the text before it ends at 41, its stop is 72, and the text after it 24 wide.
+            ("AAAA", &[(Center, "AA\tAAAA")], margins, none, 96.0, 1),
+            // One before the tab to the middle, to its stop at 36 in every column.
+            ("A\tA", &[(Center, "A")], margins, none, 84.0, 1),
+            // One after text at the end reaches the end of the line in every column, and the
+            // text after it goes to the next.
+            ("A", &[(End, "AA\tAA")], margins, none, 18.0, 2),
+            // Spaces before a tab take room before its place.
+            ("AAAA    ", &[(End, "A")], margins, end, 60.0, 1),
+            // Past the start, and past the end after text at the end, a tab goes to the next
+            // line in every column: the widest line counts.
+            ("AA", &[(Start, "AAA")], margins, none, 18.0, 2),
+            ("A", &[(End, "AA"), (Center, "A")], margins, none, 18.0, 2),
+            // The next line starts at the start indent.
+            (
+                "A",
+                &[(End, "A"), (Center, "AAAA"), (End, "A")],
+                margins,
+                only_start,
+                40.0,
+                2,
+            ),
+            // So does a second tab to the middle after text there, and text after a second
+            // tab to the end.
+            (
+                "A",
+                &[(Center, "AAAAA"), (Center, "A")],
+                margins,
+                none,
+                36.0,
+                2,
+            ),
+            ("A", &[(End, "A"), (End, "AAA")], margins, none, 18.0, 2),
+        ];
+        for (before, tabs, base, indent, width, lines) in cases {
+            let mut inlines = Vec::new();
+            for (index, text) in before.split('\t').enumerate() {
+                inlines.extend((index > 0).then(|| Inline::tab(style)));
+                inlines.push(Inline::text(text, style));
+            }
+            for &(alignment, text) in tabs {
+                let tab = PositionTab::default()
+                    .with_alignment(alignment)
+                    .with_base(base);
+                inlines.push(Inline::position_tab(tab, style));
+                let mut parts = text.split('\t');
+                inlines.extend(parts.next().map(|text| Inline::text(text, style)));
+                for text in parts {
+                    inlines.extend([Inline::tab(style), Inline::text(text, style)]);
+                }
+            }
+            let paragraph = Paragraph::new(style)
+                .with_props(ParagraphProps::default().with_indent(indent))
+                .with_inlines(inlines);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let location = Location::default();
+            let measured = content_widths(
+                &document,
+                (&paragraph, None),
+                (&mut fonts, &mut shaper),
+                &location,
+                None,
+            );
+            let mut count = |width: f64| {
+                let with = (&mut fonts, &mut shaper);
+                lay_out_in_cell(
+                    &document,
+                    (&paragraph, None),
+                    Pt(width),
+                    with,
+                    &location,
+                    None,
+                )
+                .lines
+                .len()
+            };
+            let case = (before, tabs, base);
+            let found = measured.1.0;
+            assert!((width..width + 0.02).contains(&found), "{case:?}: {found}");
+            assert_eq!(count(found), lines, "{case:?}");
+            assert_eq!(count(1000.0), lines, "{case:?}");
+            if lines == 1 {
+                assert!(count(width - 0.5) > 1, "{case:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_column_with_position_tabs_is_as_wide_as_its_lines_need() {
+        use crate::fonts::Fonts;
+        use crate::ir::{
+            BreakClear, CompatMode, DocumentSettings, Indent, Inline, Level, LevelTextPart,
+            ListDefinition, ListInstance, ListItem, PositionTab, PositionTabAlignment,
+            PositionTabBase, RunFonts, RunStyle, Suffix, TabKind, TabStop,
+        };
+        use crate::testing::{book, minimal, with_hyphen, with_soft_hyphen};
+        use CompatMode::{Word2007, Word2010, Word2013};
+        use PositionTabAlignment::{Center, End, Start};
+        // The test font at 10 pt: `Á` and the hyphen 6 pt, a space 2.5 pt; a tab stop every
+        // 36 pt. In the content, `A` stands for `Á`, `l`, `c` and `r` for position tabs from
+        // the margins and `L`, `C` and `R` for those from the indents.
+        let book = book(vec![with_soft_hyphen(with_hyphen(minimal()))]);
+        let measure = |mode, content: &str, label: Option<Suffix>, indent, stop| {
+            let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let inlines: Vec<_> = content
+                .chars()
+                .map(|ch| {
+                    let alignment = match ch.to_ascii_lowercase() {
+                        'l' => Start,
+                        'c' => Center,
+                        'r' => End,
+                        '\t' => return Inline::tab(style),
+                        '\n' => return Inline::line_break(BreakClear::None, style),
+                        '-' => return Inline::soft_hyphen(style),
+                        'a' => return Inline::text("Á", style),
+                        _ => return Inline::text(ch.to_string(), style),
+                    };
+                    let base = if ch.is_lowercase() {
+                        PositionTabBase::Margins
+                    } else {
+                        PositionTabBase::Indents
+                    };
+                    let tab = PositionTab::default().with_alignment(alignment);
+                    Inline::position_tab(tab.with_base(base), style)
+                })
+                .collect();
+            let list = label.map(|suffix| {
+                let level = Level::default()
+                    .with_text([LevelTextPart::Literal("Á".into())])
+                    .with_suffix(suffix);
+                let list = document.add_list(ListDefinition::default().with_levels([level]));
+                ListItem::new(
+                    document.add_list_instance(ListInstance::new(list)),
+                    0,
+                    style,
+                )
+            });
+            let stop: Option<(TabKind, f64)> = stop;
+            let stops =
+                stop.map(|(kind, at)| TabStop::default().with_position(Pt(at)).with_kind(kind));
+            let paragraph = Paragraph::new(style)
+                .with_props(
+                    ParagraphProps::default()
+                        .with_indent(indent)
+                        .with_tabs(stops),
+                )
+                .with_list(list)
+                .with_inlines(inlines);
+            let location = Location::default();
+            let label = paragraph.list().and_then(|item| {
+                crate::lists::Counters::default().label(&document, &item, &location)
+            });
+            let content = (&paragraph, label.as_ref());
+            let (mut fonts, mut shaper) = (Fonts::new(&book), Shaper::new());
+            let with = (&mut fonts, &mut shaper);
+            let width = content_widths(&document, content, with, &location, None).1;
+            let with = (&mut fonts, &mut shaper);
+            let cell = lay_out_in_cell(&document, content, width, with, &location, None);
+            (width.0, cell.lines.len())
+        };
+        let (space, tab, bare) = (
+            Some(Suffix::Space),
+            Some(Suffix::Tab),
+            Some(Suffix::Nothing),
+        );
+        let none = Indent::default();
+        let end = |at: f64| none.with_end(Pt(at));
+        let start = |at: f64| none.with_start(Pt(at));
+        let row = "AAAAAAAAArAAAA\t";
+        // The content, the suffix of a list label `A` before it, the indents and a tab stop;
+        // the width and the lines before mode 15, and in it.
+        let cases = [
+            // A row of a price list: a text, a number at the column's edge and an ordinary
+            // tab. They take 78 pt, and the line goes on 10.8 or 5.4 pt past the column's
+            // edge. Before mode 15 the tab reaches the end of the line. In mode 15 it needs
+            // its stop, and from 97.2 or 102.6 on the stop at 108 lies on the line. With no
+            // room past the edge, the tab goes to the next line in every column.
+            (row, None, end(-10.8), None, (67.2, 1), (97.2, 1)),
+            (row, None, end(-5.4), None, (72.6, 1), (102.6, 1)),
+            (row, None, none, None, (78.0, 1), (78.0, 2)),
+            // The first line starts 30 pt before the others, so that a column of 24 pt would
+            // hold it, with the stop at 30. But the paragraph takes 37.2 pt for "AAA" on a
+            // later line, and there the next stop is 72, on the line from 61.2 on.
+            (
+                "ArAAA\t",
+                None,
+                start(30.0).with_first_line(Pt(-30.0)).with_end(Pt(-10.8)),
+                None,
+                (37.2, 1),
+                (61.2, 1),
+            ),
+            // A tab does not stay on the line after a space that hangs past the end; on the
+            // next line, the space hangs at the end of the first.
+            ("AAAArAAA \t", None, none, None, (44.5, 1), (42.0, 2)),
+            // The space after a label takes room before a position tab, but a label past the
+            // tab's place needs none; and the label's own tab reaches the end in every mode.
+            ("r", space, none, None, (8.5, 1), (8.5, 1)),
+            ("c", bare, none, None, (6.0, 1), (6.0, 1)),
+            ("r", tab, none, None, (6.0, 1), (6.0, 1)),
+            // Text after a tab has room once the tab goes to its stop, 36 pt; without text it
+            // needs the stop in mode 15 only.
+            ("AA\tAAr", None, none, None, (48.0, 1), (48.0, 1)),
+            ("AAAA\tr", None, none, None, (24.0, 1), (36.0, 1)),
+            // An end stop past the end is at the end in mode 15; a centre or decimal one is
+            // not.
+            (
+                "A\tAAr",
+                None,
+                none,
+                Some((TabKind::End, 100.0)),
+                (100.0, 1),
+                (18.0, 1),
+            ),
+            (
+                "A\tAAr",
+                None,
+                none,
+                Some((TabKind::Decimal, 100.0)),
+                (100.0, 1),
+                (100.0, 1),
+            ),
+            (
+                "A\tAAr",
+                None,
+                none,
+                Some((TabKind::Center, 100.0)),
+                (106.0, 1),
+                (106.0, 1),
+            ),
+            // The line starts in the column, also where only a tab is on it.
+            (
+                "\tr",
+                None,
+                start(40.0).with_end(Pt(10.0)),
+                None,
+                (50.0, 1),
+                (82.0, 1),
+            ),
+            // Each line of a break counts.
+            ("AAAArA\nA", None, none, None, (30.0, 2), (30.0, 2)),
+            ("ArA\nAAAA", None, none, None, (24.0, 2), (24.0, 2)),
+            // The first line ends at the soft hyphen, whose hyphen is at 36 + 6 + 6, within the
+            // 20 pt past the column's edge.
+            ("ArA\tA-AAA", None, end(-20.0), None, (28.0, 2), (28.0, 2)),
+            // After text at the column's edge it has no room for the hyphen in any column, before
+            // a tab that goes to the next line, where in mode 15 it needs its stop at 36; nor has
+            // one right after a tab.
+            ("ArA-lA", None, none, None, (12.0, 2), (12.0, 2)),
+            ("ArA-\tA", None, none, None, (12.0, 2), (42.0, 2)),
+            ("rr-AAAA", None, none, None, (24.0, 2), (24.0, 2)),
+            // At the paragraph's end it draws none, and hangs with the space before it.
+            ("rAAA -", None, none, None, (18.0, 1), (18.0, 1)),
+            // A tab after centred text, to a stop before the middle between the indents: 72
+            // in this column, in some wider ones past that middle.
+            ("AcA\tC", None, start(32.0), None, (112.0, 1), (112.0, 1)),
+            // So does a space after text take room before a tab to a place past the end.
+            (
+                "AA L",
+                None,
+                start(40.0).with_first_line(Pt(-40.0)),
+                None,
+                (14.5, 1),
+                (14.5, 1),
+            ),
+            // Text after a second tab to the end goes to the next line in every column, and
+            // there with all that follows before mode 15. In mode 15 the ordinary tab does.
+            ("r\trARAA AAA", None, none, None, (38.5, 2), (42.0, 3)),
+            // An end indent past the middle of the column: the middle is at the end of the
+            // line, and centred text needs its half after it, 43 + 3 + 40.
+            ("cR", None, end(40.0), None, (40.0, 1), (40.0, 1)),
+            ("cA", None, end(40.0), None, (86.0, 1), (86.0, 1)),
+        ];
+        for (content, label, indent, stop, old, new) in cases {
+            for (mode, (width, lines)) in [(Word2007, old), (Word2010, old), (Word2013, new)] {
+                let found = measure(mode, content, label, indent, stop);
+                let case = (mode, content, label, indent, found);
+                assert!((width..width + 0.02).contains(&found.0), "{case:?}");
+                assert_eq!(found.1, lines, "{case:?}");
+            }
+        }
+        // Two tabs, to stops at 296 and 324, and a space, which has no room before the last
+        // tab in any column narrower than that.
+        let far = Some((TabKind::End, 296.0));
+        let found = measure(Word2007, "\t\t rL", None, start(10.0), far);
+        assert!((326.5..326.52).contains(&found.0), "{found:?}");
+        assert_eq!(found.1, 2);
+    }
+
+    #[test]
+    fn a_column_fitted_to_position_tabs_wraps_no_more_than_a_wide_one() {
+        use crate::fonts::Fonts;
+        use crate::ir::{
+            Alignment, CompatMode, DocumentSettings, Indent, Inline, PositionTab,
+            PositionTabAlignment, PositionTabBase, RunFonts, RunStyle,
+        };
+        use crate::testing::{book, minimal};
+        // Every order of up to three of these tabs and an ordinary one, with short and long
+        // texts between them, in paragraphs with and without indents, before mode 15 and in it.
+        let book = book(vec![minimal()]);
+        for mode in [
+            CompatMode::Word2007,
+            CompatMode::Word2010,
+            CompatMode::Word2013,
+        ] {
+            let settings = DocumentSettings::default().with_compat_mode(mode);
+            let mut document = Document::new(settings);
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let bases = [PositionTabBase::Margins, PositionTabBase::Indents];
+            let alignments = [
+                PositionTabAlignment::Start,
+                PositionTabAlignment::Center,
+                PositionTabAlignment::End,
+            ];
+            let mut tabs = vec![None, Some(Inline::tab(style))];
+            for (base, alignment) in bases
+                .into_iter()
+                .flat_map(|base| alignments.map(|a| (base, a)))
+            {
+                let tab = PositionTab::default()
+                    .with_alignment(alignment)
+                    .with_base(base);
+                tabs.push(Some(Inline::position_tab(tab, style)));
+            }
+            let texts = ["A", "AAAA AAA", "", "AA A ", "AAAAAAAA"];
+            let none = Indent::default();
+            let hanging = none.with_start(Pt(20.0)).with_first_line(Pt(-12.0));
+            let indents = [none, none.with_end(Pt(20.0)), hanging.with_end(Pt(-20.0))];
+            let (mut fonts, mut shaper) = (Fonts::new(&book), Shaper::new());
+            let location = Location::default();
+            let count = tabs.len().pow(3);
+            for index in 0..count * indents.len() {
+                let choice =
+                    |radix: usize| tabs.get(index / tabs.len().pow(radix as u32) % tabs.len());
+                let mut inlines = Vec::new();
+                // The room the texts need, on both sides of the middle, the indents, and a tab
+                // interval for each of the ordinary tabs.
+                let mut room = 2.0 * 18.0 + 40.0;
+                for place in 0..3 {
+                    let text = texts.get((index * 7 + place * 3) % texts.len()).unwrap();
+                    inlines.push(Inline::text(*text, style));
+                    room += 2.0 * 6.0 * text.len() as f64 + 36.0;
+                    inlines.extend(choice(place).unwrap().clone());
+                }
+                inlines.push(Inline::text("AAA", style));
+                let indent = indents.get(index / count).unwrap();
+                let props = ParagraphProps::default().with_indent(*indent);
+                let paragraph = Paragraph::new(style).with_inlines(inlines);
+                let justified = props.clone().with_alignment(Alignment::Both);
+                let justified = paragraph.clone().with_props(justified);
+                let paragraph = paragraph.with_props(props);
+                let mut measure = |paragraph: &Paragraph| {
+                    let with = (&mut fonts, &mut shaper);
+                    content_widths(&document, (paragraph, None), with, &location, None).1
+                };
+                let width = measure(&paragraph);
+                // A line that may narrow its spaces takes the room of the spaces it has.
+                assert_eq!(measure(&justified), width);
+                assert!(width.0 <= room, "{width:?}: {:?}", paragraph.inlines());
+                let mut ends = |width: Pt| {
+                    let with = (&mut fonts, &mut shaper);
+                    let cell = lay_out_in_cell(
+                        &document,
+                        (&paragraph, None),
+                        width,
+                        with,
+                        &location,
+                        None,
+                    );
+                    cell.lines
+                        .iter()
+                        .map(|line| line.range.end)
+                        .collect::<Vec<_>>()
+                };
+                // Each line reaches as far as in a wide column, or on to the text after.
+                let (found, wide) = (ends(width), ends(Pt(1.0e5)));
+                assert!(
+                    found.len() <= wide.len() && found.iter().zip(&wide).all(|(a, b)| a >= b),
+                    "{mode:?} {width:?}: {found:?} {wide:?} {:?}",
+                    paragraph.inlines()
+                );
+                // A line that is the only one has no more room than it needs.
+                if found.len() == 1 && wide.len() == 1 {
+                    assert!(
+                        ends(Pt(width.0 - 0.1)).len() > 1,
+                        "{mode:?} {width:?}: {:?}",
+                        paragraph.inlines()
+                    );
+                }
+            }
+            assert_eq!(fonts.into_report().entries().len(), 0);
+        }
+    }
+
+    #[test]
+    fn a_list_label_beside_text_adds_no_room_to_multiple_line_spacing() {
+        use crate::fonts::Fonts;
+        use crate::ir::{
+            DocumentSettings, ImageData, ImageFormat, Inline, InlineObject, Level, LevelTextPart,
+            LineSpacing, ListDefinition, ListInstance, ListItem, ObjectContent, ParagraphProps,
+            Picture, RunFonts, RunStyle, Size, Spacing, Suffix,
+        };
+        use crate::testing::{book, minimal};
+        // A 20 pt label, ascent 18 pt, before 10 pt text, whose line is 11.5 pt and whose
+        // descent is 2.5 pt: a single line of 20.5 pt, to which 2 lines add the text's 11.5 pt
+        // (form-gsa-pacs-series-form, page 8, in mode 15; contract-hhs-teaming-agreement,
+        // page 4, in mode 14).
+        let book = book(vec![minimal()]);
+        let style = |size: f64| {
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(size))
+        };
+        let measure =
+            |mode: CompatMode, (text, picture): (bool, bool), suffix: Suffix, factor: f64| {
+                let mut document =
+                    Document::new(DocumentSettings::default().with_compat_mode(mode));
+                let (small, big) = (
+                    document.add_run_style(style(10.0)),
+                    document.add_run_style(style(20.0)),
+                );
+                let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+                let level = Level::default()
+                    .with_text([LevelTextPart::Literal("A".into())])
+                    .with_suffix(suffix);
+                let list = document.add_list(ListDefinition::default().with_levels([level]));
+                let instance = document.add_list_instance(ListInstance::new(list));
+                let object = InlineObject::new(
+                    ObjectContent::Picture(Picture::new(image)),
+                    Size::new(Pt(30.0), Pt(5.0)),
+                );
+                let mut content = Vec::new();
+                content.extend(picture.then(|| Inline::Object(object.with_style(Some(small)))));
+                content.extend(text.then(|| Inline::text("A", small)));
+                let spacing = Spacing::default().with_line(LineSpacing::Multiple(factor));
+                let paragraph = Paragraph::new(small)
+                    .with_props(ParagraphProps::default().with_spacing(spacing))
+                    .with_list(Some(ListItem::new(instance, 0, big)))
+                    .with_inlines(content);
+                let location = Location::default();
+                let label = paragraph.list().and_then(|item| {
+                    crate::lists::Counters::default().label(&document, &item, &location)
+                });
+                let layout = lay_out_with(
+                    &document,
+                    (&paragraph, label.as_ref()),
+                    Pt(200.0),
+                    (&mut Fonts::new(&book), &mut Shaper::new()),
+                    &location,
+                    None,
+                );
+                let line = layout.lines.first().expect("a line");
+                (line.height.0, line.baseline.0, line.below_text.0)
+            };
+        // A picture of 5 pt between them changes nothing (a hypothesis).
+        for mode in [CompatMode::Word2010, CompatMode::Word2013] {
+            for suffix in [Suffix::Tab, Suffix::Nothing] {
+                for picture in [false, true] {
+                    let content = (true, picture);
+                    assert_eq!(measure(mode, content, suffix, 1.0), (20.5, 18.0, 0.0));
+                    assert_eq!(
+                        measure(mode, content, suffix, 2.0),
+                        (32.0, 18.0, 11.5),
+                        "{mode:?}, {suffix:?}, a picture {picture}"
+                    );
+                }
+            }
+        }
+        // On a line of a picture alone the label counts, in mode 15 with its ascent and
+        // before with its whole line (hypotheses).
+        assert_eq!(
+            measure(CompatMode::Word2013, (false, true), Suffix::Tab, 2.0),
+            (36.0, 18.0, 18.0)
+        );
+        assert_eq!(
+            measure(CompatMode::Word2010, (false, true), Suffix::Tab, 2.0),
+            (46.0, 23.0, 23.0)
+        );
     }
 
     #[test]
     fn a_paragraph_is_measured_by_its_widest_word_and_its_widest_line() {
         use crate::fonts::Fonts;
-        use crate::ir::{BreakClear, Indent, Inline, RunFonts, RunStyle};
+        use crate::ir::{
+            BreakClear, Indent, Inline, PositionTab, PositionTabBase, RunFonts, RunStyle,
+        };
         use crate::testing::{book, minimal};
         // The test font at 10 pt: `A` 6 pt, a space 2.5 pt.
         let book = book(vec![minimal()]);
@@ -1248,6 +1864,19 @@ mod tests {
         let after_page = || vec![Inline::page_break(style), Inline::text("AAAA", style)];
         assert_eq!(measure(after_page(), hanging), (24.0, 24.0));
         assert_eq!(measure(after_page(), indented), (44.0, 44.0));
+        // So it does before an absolute position tab: the text ends at 20 + 6, before the
+        // place of the tab, the indent at 30, where 12 pt follow.
+        let tab = PositionTab::default().with_base(PositionTabBase::Indents);
+        let tabbed = vec![
+            Inline::page_break(style),
+            Inline::text("A", style),
+            Inline::position_tab(tab, style),
+            Inline::text("AA", style),
+        ];
+        let out = Indent::default()
+            .with_start(Pt(30.0))
+            .with_first_line(Pt(-10.0));
+        assert!((42.0..42.02).contains(&measure(tabbed, out).1));
         // The widest line counts its own indent: the first line indented 20 pt, the second
         // not.
         let two = vec![

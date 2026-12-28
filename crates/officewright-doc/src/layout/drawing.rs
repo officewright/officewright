@@ -646,7 +646,8 @@ impl<'a> Translator<'a> {
 }
 
 /// The format of an image, by its signature whatever the package calls it, else by the
-/// short name of its content type (`emf` for `image/x-emf`, `svg` for `image/svg+xml`).
+/// short name of its content type (`emf` for `image/x-emf`, `svg` for `image/svg+xml`): a WMF
+/// without the header that places it has no signature.
 fn format(content_type: &str, bytes: &[u8]) -> ir::ImageFormat {
     if bytes.starts_with(PNG) {
         return ir::ImageFormat::Png;
@@ -655,14 +656,15 @@ fn format(content_type: &str, bytes: &[u8]) -> ir::ImageFormat {
         return ir::ImageFormat::Jpeg;
     }
     let name = signature(bytes).map_or_else(|| subtype(content_type), str::to_owned);
-    ir::ImageFormat::Other(if name.is_empty() {
-        "unknown".into()
-    } else {
-        name
-    })
+    match name.as_str() {
+        "emf" => ir::ImageFormat::Emf,
+        "wmf" => ir::ImageFormat::Wmf,
+        "" => ir::ImageFormat::Other("unknown".into()),
+        _ => ir::ImageFormat::Other(name),
+    }
 }
 
-/// The short name of a format the layout does not draw, by its signature: GIF, BMP,
+/// The short name of a format other than PNG and JPEG, by its signature: GIF, BMP,
 /// TIFF, EMF ([MS-EMF] 2.3.4.2, the header record with " EMF" at byte 40) and placeable
 /// WMF ([MS-WMF] 2.3.2.3).
 fn signature(bytes: &[u8]) -> Option<&'static str> {
@@ -837,15 +839,16 @@ mod tests {
             (b"BM\0\0", other("bmp")),
             (b"II*\0", other("tiff")),
             (b"MM\0*", other("tiff")),
-            (&emf, other("emf")),
-            (&[0xD7, 0xCD, 0xC6, 0x9A], other("wmf")),
+            (&emf, ir::ImageFormat::Emf),
+            (&[0xD7, 0xCD, 0xC6, 0x9A], ir::ImageFormat::Wmf),
         ];
         for (bytes, expected) in cases {
             assert_eq!(format(octets, bytes), expected, "{bytes:?}");
         }
-        // Without a signature, the content type: an EMF whose header lacks " EMF" is
-        // named by it.
-        assert_eq!(format("image/x-emf", &[1, 0, 0, 0]), other("emf"));
+        // Without a signature, the content type: an EMF whose header lacks " EMF", or a WMF
+        // without the header that places it.
+        assert_eq!(format("image/x-emf", &[1, 0, 0, 0]), ir::ImageFormat::Emf);
+        assert_eq!(format("image/x-wmf", &[1, 0, 9, 0]), ir::ImageFormat::Wmf);
         assert_eq!(format("image/svg+xml", b"<svg"), other("svg"));
         assert_eq!(format("", b"?"), other("unknown"));
     }
