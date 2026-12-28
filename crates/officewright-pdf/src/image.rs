@@ -4,6 +4,7 @@
 //! otherwise (ISO 32000-1, 8.9 and 7.4.4.4).
 
 use std::borrow::Cow;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -83,10 +84,26 @@ impl PartialEq for Image {
 
 impl Eq for Image {}
 
+/// Takes no longer for a long file than for a short one: the file was hashed as it was read.
+impl Hash for Image {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.inner.digest, self.inner.part).hash(state);
+    }
+}
+
+/// A hash of `data`, the same in every run.
+fn digest(data: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
+}
+
 struct Inner {
     /// The file, which tells images apart; empty for one made of pixels
     /// ([`Image::from_pixels`]), whose pixels do.
     source: Arc<[u8]>,
+    /// A hash of the file, or of the pixels of an image made of them.
+    digest: u64,
     /// The part of the file's image that this is; `None` for the whole of it.
     part: Option<ImagePart>,
     width: u32,
@@ -238,7 +255,7 @@ impl Encoding {
 }
 
 /// Samples of an image: its colours or its alpha.
-#[derive(PartialEq)]
+#[derive(PartialEq, Hash)]
 struct Plane {
     data: Kept,
     /// The bits of a sample: 8, or 1 for an alpha that is all or nothing. Each row begins at
@@ -368,7 +385,7 @@ impl fmt::Debug for Encoding {
 }
 
 /// The colour space of an image's samples.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ColorSpace {
     Gray,
     Rgb,
@@ -625,9 +642,18 @@ impl Image {
     pub fn from_pixels(pixels: Pixels, allowance: &mut ImageAllowance) -> Result<Self> {
         let (width, height) = (pixels.width, pixels.height);
         let encoding = encode(pixels, allowance).map_err(|problem| problem.error(None))?;
+        let digest = match &encoding {
+            Encoding::Decoded {
+                samples,
+                space,
+                alpha,
+            } => digest((width, height, samples, space, alpha)),
+            Encoding::Jpeg { .. } | Encoding::Png { .. } => 0,
+        };
         Ok(Self {
             inner: Arc::new(Inner {
                 source: Arc::new([]),
+                digest,
                 part: None,
                 width,
                 height,
@@ -659,6 +685,7 @@ impl Image {
         };
         let image = Self {
             inner: Arc::new(Inner {
+                digest: digest(&source),
                 source,
                 part: None,
                 width,
@@ -682,6 +709,7 @@ impl Image {
         Ok(Self {
             inner: Arc::new(Inner {
                 source: Arc::clone(&self.inner.source),
+                digest: self.inner.digest,
                 part: Some(part),
                 width: part.width(),
                 height: part.height(),
@@ -2901,9 +2929,18 @@ pub(crate) mod tests {
         let image = Image::from_bytes(png.encode()).unwrap();
         let part = part_of(&png, [3, 2, 5, 4]).unwrap();
         assert_ne!(part, image);
-        assert_eq!(part, part_of(&png, [3, 2, 5, 4]).unwrap());
+        let again = part_of(&png, [3, 2, 5, 4]).unwrap();
+        assert_eq!(part, again);
+        // Each is looked up by its hash.
+        assert_eq!(digest(&part), digest(&again));
+        assert_ne!(digest(&part), digest(&image));
+        let file = |width| Image::from_bytes(Png::new(width, 7, 0, 1).encode()).unwrap();
+        assert_eq!(digest(&image), digest(file(9)));
+        assert_ne!(digest(&image), digest(file(8)));
         for other in [[2, 2, 5, 4], [3, 1, 5, 4], [3, 2, 4, 4], [3, 2, 5, 3]] {
-            assert_ne!(part, part_of(&png, other).unwrap());
+            let other = part_of(&png, other).unwrap();
+            assert_ne!(part, other);
+            assert_ne!(digest(&part), digest(&other));
         }
         // Reaching past the image, or empty.
         for part in [
@@ -4233,12 +4270,15 @@ pub(crate) mod tests {
             Pixels::rgb(2, 1, vec![1, 2, 3, 4, 5, 6]),
             Pixels::gray(3, 2, vec![1, 2, 3, 4, 5, 6]).with_alpha(vec![0; 6]),
         ] {
-            assert_ne!(gray, image(other.clone()), "{other:?}");
+            let different = image(other.clone());
+            assert_ne!(gray, different, "{other:?}");
+            assert_ne!(digest(&gray), digest(&different), "{other:?}");
         }
         let file = Image::from_bytes(Png::new(3, 2, 0, 8).encode()).unwrap();
         assert_ne!(gray, file);
         // A document embeds an image once, made again or not.
         let again = image(Pixels::gray(3, 2, vec![1, 2, 3, 4, 5, 6]));
+        assert_eq!(digest(&gray), digest(&again));
         let other = image(Pixels::gray(3, 2, vec![0; 6]));
         let pdf = pdf_with(&[&gray, &again, &other, &gray]);
         let pdf = String::from_utf8_lossy(&pdf);

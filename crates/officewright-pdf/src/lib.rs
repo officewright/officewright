@@ -45,6 +45,7 @@ mod glyphs;
 mod helvetica;
 mod image;
 mod link;
+mod numbered;
 mod parts;
 mod path;
 mod pixels;

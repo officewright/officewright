@@ -16,6 +16,7 @@ use crate::image::draw_operators;
 use crate::link::{
     CheckedLinkTarget, Destination, Destinations, Link, LinkTargets, MAX_LINKS, Target,
 };
+use crate::numbered::Numbered;
 use crate::path::check_range;
 use crate::stream::stream_object;
 use crate::{
@@ -116,8 +117,9 @@ pub struct Page {
     /// resource `/F1`.
     fonts: Vec<Font>,
     /// The images the page draws, in the order of first use; the first is the page's
-    /// image resource `/Im1`.
-    images: Vec<Image>,
+    /// image resource `/Im1`. They are looked up by their hashes only on the page handed out
+    /// last.
+    images: Numbered<Image>,
     /// The content stream: operators, followed by the text and glyph runs drawn since the
     /// page was last encoded and the operators drawn after them. The document encodes
     /// a page when it hands out another one, so that only the page being drawn keeps text
@@ -207,7 +209,7 @@ impl Document {
         self.pages.push(Page {
             size,
             fonts: Vec::new(),
-            images: Vec::new(),
+            images: Numbered::default(),
             content: Vec::new(),
             clips: 0,
             actual_text: false,
@@ -246,6 +248,7 @@ impl Document {
     fn encode_open_page(&mut self) {
         if let Some(page) = self.open.take().and_then(|index| self.pages.get_mut(index)) {
             page.encode(&mut self.codes, self.id);
+            page.images.forget_numbers();
             self.link_targets = std::mem::take(&mut page.link_targets);
         }
     }
@@ -360,25 +363,16 @@ impl Document {
             })
             .collect();
         // The same for images.
-        let mut images: Vec<&Image> = Vec::new();
+        let mut images = Numbered::default();
         let page_images: Vec<Vec<usize>> = self
             .pages
             .iter()
             .map(|page| {
-                page.images
-                    .iter()
-                    .map(
-                        |image| match images.iter().position(|known| *known == image) {
-                            Some(index) => index,
-                            None => {
-                                images.push(image);
-                                images.len() - 1
-                            }
-                        },
-                    )
-                    .collect()
+                let page_images = page.images.things().iter();
+                page_images.map(|image| images.number(&image)).collect()
             })
             .collect();
+        let images: &[&Image] = images.things();
 
         // Everything is prepared before anything is written, so an error leaves `out`
         // untouched. First the text and runs of the page drawn last, which give the last
@@ -434,7 +428,7 @@ impl Document {
         // The images' objects are only numbered here: making them cannot fail, so each is
         // made as it is written, and the images are never all copied at once.
         let mut image_objects = Vec::with_capacity(images.len());
-        for image in &images {
+        for image in images {
             image_objects.push(next_object);
             next_object += image.object_count();
         }
@@ -822,13 +816,7 @@ impl Page {
         check_range("image height", height.0, MIN_IMAGE_SIDE, MAX_POSITION)?;
         check_position(x, y)?;
         check_position(Pt(x.0 + width.0), Pt(y.0 + height.0))?;
-        let resource = match self.images.iter().position(|known| known == image) {
-            Some(index) => index,
-            None => {
-                self.images.push(image.clone());
-                self.images.len() - 1
-            }
-        };
+        let resource = self.images.number(image);
         let operators = draw_operators(resource + 1, x.0, y.0, width.0, height.0);
         self.push_operators(operators.as_bytes());
         Ok(())
@@ -1893,6 +1881,40 @@ mod tests {
     }
 
     #[test]
+    fn a_page_drawn_on_again_still_knows_its_images() {
+        use crate::image::tests::Png;
+        let [one, two] =
+            [1, 2].map(|width| Image::from_bytes(Png::new(width, 2, 0, 8).encode()).unwrap());
+        let mut doc = Document::new();
+        for page in 0..2 {
+            doc.add_page(PageSize::A4).unwrap();
+            for image in [&one, &two] {
+                let page = doc.page_mut(page).unwrap();
+                page.draw_image(image, Pt(0.0), Pt(0.0), Pt(10.0), Pt(10.0))
+                    .unwrap();
+            }
+        }
+        // Only the page handed out last keeps what it takes to look them up.
+        let kept = doc.pages.iter().map(|page| page.images.has_numbers());
+        assert_eq!(kept.collect::<Vec<_>>(), [false, true]);
+        for image in [&two, &one] {
+            let page = doc.page_mut(0).unwrap();
+            page.draw_image(image, Pt(0.0), Pt(0.0), Pt(10.0), Pt(10.0))
+                .unwrap();
+        }
+        doc.set_compression(Compression::None);
+        let pdf = String::from_utf8_lossy(&doc.to_bytes().unwrap()).into_owned();
+        let drawn: Vec<&str> = pdf.lines().filter(|line| line.ends_with(" Do")).collect();
+        assert_eq!(
+            drawn,
+            [
+                "/Im1 Do", "/Im2 Do", "/Im2 Do", "/Im1 Do", "/Im1 Do", "/Im2 Do"
+            ]
+        );
+        assert_eq!(pdf.matches("/Subtype /Image").count(), 2);
+    }
+
+    #[test]
     fn sixteen_bit_images_make_the_file_pdf_1_5() {
         use crate::image::tests::Png;
         let mut doc = Document::new();
@@ -1947,7 +1969,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.to_string(), message);
         }
-        assert!(page.content.is_empty() && page.images.is_empty());
+        assert!(page.content.is_empty() && page.images.things().is_empty());
         page.draw_image(&image, Pt(-32767.0), Pt(0.0), Pt(0.01), Pt(32767.0))
             .unwrap();
     }

@@ -165,7 +165,7 @@ fn object(filter: &str, entries: &str, data: &[u8]) -> Vec<u8> {
 /// The samples of a picture, kept until the document is written, which may be long: as the
 /// file stores them with [`Compression::Flate`], so that those that compress well take little
 /// memory until then.
-#[derive(PartialEq)]
+#[derive(PartialEq, Hash)]
 pub(crate) struct Kept {
     data: Vec<u8>,
     /// How long the data is decompressed, if it is kept compressed.
