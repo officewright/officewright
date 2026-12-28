@@ -677,7 +677,7 @@ fn pieces(text: &str) -> Vec<Part> {
 struct Shaped {
     glyphs: Vec<ShapedGlyph>,
     /// The cluster of each glyph that became the missing-glyph shape because the face does
-    /// not have it.
+    /// not have it, in the same order.
     replaced: Vec<usize>,
 }
 
@@ -685,6 +685,11 @@ impl Shaped {
     /// How many glyphs are of clusters before `place`.
     fn count_before(&self, place: usize) -> usize {
         self.glyphs.partition_point(|glyph| glyph.cluster < place)
+    }
+
+    /// How many of the replaced glyphs are of clusters before `place`.
+    fn replaced_before(&self, place: usize) -> usize {
+        self.replaced.partition_point(|&cluster| cluster < place)
     }
 
     /// The last cluster that starts before `place`.
@@ -702,13 +707,13 @@ impl Shaped {
     /// Drops the clusters that start at `place` or after it.
     fn keep_before(&mut self, place: usize) {
         self.glyphs.truncate(self.count_before(place));
-        self.replaced.retain(|&cluster| cluster < place);
+        self.replaced.truncate(self.replaced_before(place));
     }
 
     /// Without the clusters that start before `place`.
     fn keep_from(mut self, place: usize) -> Self {
         self.glyphs.drain(..self.count_before(place));
-        self.replaced.retain(|&cluster| cluster >= place);
+        self.replaced.drain(..self.replaced_before(place));
         self
     }
 
@@ -1798,6 +1803,53 @@ mod tests {
         assert_eq!(parted.replaced_glyphs(), 21);
         assert_eq!(parted.glyphs(), whole.glyphs());
         assert_eq!(calls, pieces(&text).len());
+    }
+
+    #[test]
+    fn the_missing_glyphs_of_a_piece_are_cut_with_its_clusters() {
+        // Of three characters, the space has a glyph and the ligature none. The list of
+        // the missing ones is in the order of the clusters, so it is cut at a place, not
+        // gone through at every join (#849).
+        let font = crate::testing::with_ligature(crate::testing::minimal(), 999);
+        let face = ShapingFace::new(FontFace::from_bytes(font, 0).expect("the test font"));
+        let request = ShapeRequest {
+            features: Features {
+                ligatures: Ligatures::default().with_standard(true),
+                ..Features::default()
+            },
+            ..ShapeRequest::default()
+        };
+        let text = "AÁ ".repeat(200);
+        let shaped = |part: Part| {
+            let font = face.font.as_ref().expect("HarfRust reads it");
+            let (mut plans, mut work) = (Plans::default(), Work::default());
+            let request = (&request, None);
+            shape_part(&face, font, &text, part, request, &mut plans, &mut work).expect("shaped")
+        };
+        let missing = |shaped: &Shaped| -> Vec<usize> {
+            let glyphs = shaped.glyphs.iter();
+            let missing = glyphs.filter(|glyph| glyph.glyph == GlyphId::NOTDEF);
+            missing.map(|glyph| glyph.cluster).collect()
+        };
+        for part in pieces(&text) {
+            let Range { start, end } = part.shaped;
+            let whole = shaped(part);
+            assert!(whole.replaced.len() >= 40, "{}", whole.replaced.len());
+            assert!(whole.replaced.is_sorted());
+            assert_eq!(whole.replaced, missing(&whole));
+            let copy = || Shaped {
+                glyphs: whole.glyphs.clone(),
+                replaced: whole.replaced.clone(),
+            };
+            for place in start..=end {
+                let mut before = copy();
+                before.keep_before(place);
+                let after = copy().keep_from(place);
+                assert_eq!(before.replaced, missing(&before), "before {place}");
+                assert_eq!(after.replaced, missing(&after), "from {place}");
+                assert_eq!([before.replaced, after.replaced].concat(), whole.replaced);
+            }
+        }
     }
 
     #[test]
