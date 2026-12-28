@@ -118,6 +118,11 @@ impl Zlib {
         Some(())
     }
 
+    /// The bytes of the stream so far.
+    pub(crate) fn written(&self) -> usize {
+        self.stream.len()
+    }
+
     /// The data, compressed, whether or not that makes it shorter; `None` if it takes more
     /// than the stream's room.
     pub(crate) fn finish(mut self) -> Option<Kept> {

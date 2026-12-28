@@ -18,7 +18,9 @@ use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 use miniz_oxide::inflate::{DecompressError, TINFLStatus};
 
 use crate::document::number;
-use crate::parts::{Cut, CutAllowance, CutPlane, Cuts, ImagePart, PixelRows, Reading, Turn, Uncut};
+use crate::parts::{
+    ByRows, Cut, CutAllowance, CutPlane, Cuts, ImagePart, PixelRows, Reading, Turn, Uncut,
+};
 use crate::pixels::Pixels;
 use crate::planes::{Rows, unfiltered_rows};
 use crate::stream::{Kept, stream_object};
@@ -591,6 +593,15 @@ impl ImageAllowance {
     #[must_use]
     pub fn with_cutting_by_byte(mut self, work: u64, room: usize) -> Self {
         self.parts.by_byte = (work, room);
+        self
+    }
+
+    /// Has no more than `bytes` of the compressed parts of one file in memory at a time while a
+    /// document is written, but for the last part: the others wait for another reading of it. A
+    /// PNG image of more bytes than that is not in memory as a whole then either.
+    #[must_use]
+    pub fn with_held(mut self, bytes: usize) -> Self {
+        self.parts.held = bytes;
         self
     }
 
@@ -2312,6 +2323,33 @@ fn read_png(
     if !cuts.whole() && !cuts.wanted() {
         return Ok(read(Format::Decoded { space }, None, cuts));
     }
+    let alpha = if header.has_alpha() {
+        Some(samples_of(1, 8, true))
+    } else {
+        keyed.map(|_| samples_of(1, alpha_bits, false))
+    };
+    let planes = [Some(samples), alpha];
+    if !header.interlaced && !cuts.whole() && cuts.go_by_rows(planes, reading) {
+        let by_rows = cuts.by_rows(planes, reading, &mut allowance.parts);
+        let keyed = keyed.map(|transparency| Keyed {
+            palette: palette.as_deref(),
+            transparency,
+            bits: alpha_bits,
+        });
+        let blocks = &mut allowance.blocks;
+        cut_by_rows(header, &compressed, size, keyed, blocks, by_rows)?;
+        let format = if pass_through {
+            Format::Png {
+                space,
+                bits: header.bits,
+                mask: key.flatten(),
+                alpha_bits,
+            }
+        } else {
+            Format::Decoded { space }
+        };
+        return Ok(read(format, None, cuts));
+    }
     let (rows, blocks) = inflate(&compressed, size, allowance)?;
     cuts.read_blocks(blocks, &mut allowance.parts);
     check_filters(header, &rows)?;
@@ -2390,6 +2428,113 @@ fn read_png(
     Ok(read(Format::Decoded { space }, whole, cuts))
 }
 
+/// What gives the pixels of a file without an alpha channel their alpha, of `bits` bits.
+#[derive(Clone, Copy)]
+struct Keyed<'a> {
+    palette: Option<&'a [u8]>,
+    transparency: &'a [u8],
+    bits: u8,
+}
+
+/// Cuts the parts of `by_rows` out of the PNG image without interlacing whose `size` bytes of
+/// rows the stream `compressed` holds, row by row as it is decompressed. The alpha is that of the
+/// file, or what `keyed` gives.
+/// The whole stream is read, and `blocks` counted, as [`inflate`] does.
+fn cut_by_rows(
+    header: Header,
+    compressed: &[u8],
+    size: usize,
+    keyed: Option<Keyed>,
+    blocks: &mut usize,
+    mut by_rows: ByRows,
+) -> std::result::Result<(), Problem> {
+    let width = usize::try_from(header.width).unwrap_or(usize::MAX);
+    let length = usize::try_from(header.row_bytes(header.width.into())).unwrap_or(usize::MAX);
+    let channels = usize::try_from(header.channels()).unwrap_or(1);
+    let pixel = (channels * usize::from(header.bits)).div_ceil(8);
+    let mut damage = None;
+    let mut at = 0;
+    let (mut unfiltered, mut previous) = (Vec::new(), Vec::new());
+    if keyed.is_some() {
+        (unfiltered, previous) = (vec![0; length], vec![0; length]);
+    }
+    let mut alpha_row = Vec::new();
+    let mut cut_row = |row: &[u8], blocks: usize| {
+        let Some((&filter, bytes)) = row.split_first() else {
+            return;
+        };
+        if filter > 4 {
+            damage.get_or_insert_with(|| unknown_filter(at, filter));
+        }
+        at += row.len();
+        if header.has_alpha() {
+            let rows = Rows {
+                data: row,
+                width,
+                channels,
+                bytes: usize::from(header.bits / 8),
+            };
+            let samples = rows.plane(0..channels - 1);
+            by_rows.row(&samples, Some(&rows.plane(channels - 1..channels)), blocks);
+        } else if let Some(Keyed {
+            palette,
+            transparency,
+            bits,
+        }) = keyed
+        {
+            unfiltered.copy_from_slice(bytes);
+            unfilter(filter, &mut unfiltered, &previous, pixel);
+            alpha_row.clear();
+            alpha_of_row(
+                header,
+                &unfiltered,
+                palette,
+                transparency,
+                bits,
+                &mut alpha_row,
+            );
+            by_rows.row(row, Some(&alpha_row), blocks);
+            std::mem::swap(&mut unfiltered, &mut previous);
+        } else {
+            by_rows.row(row, None, blocks);
+        }
+    };
+    // The beginning of a row whose end is not decompressed yet.
+    let mut begun: Vec<u8> = Vec::new();
+    let mut ring = vec![0; RING];
+    let read = decompress_each(
+        compressed,
+        size,
+        blocks,
+        &mut ring,
+        true,
+        |mut piece, blocks| {
+            while !piece.is_empty() {
+                let missing = 1 + length - begun.len();
+                let Some((end, rest)) = piece.split_at_checked(missing) else {
+                    begun.extend_from_slice(piece);
+                    return;
+                };
+                if begun.is_empty() {
+                    cut_row(end, blocks);
+                } else {
+                    begun.extend_from_slice(end);
+                    cut_row(&begun, blocks);
+                    begun.clear();
+                }
+                piece = rest;
+            }
+        },
+    )?;
+    match damage {
+        Some(damage) => Err(damage),
+        None => {
+            by_rows.finish(read);
+            Ok(())
+        }
+    }
+}
+
 /// The parts of the JPEG file `data` that `parts` names.
 fn read_jpeg_parts(
     data: &[u8],
@@ -2439,22 +2584,37 @@ fn keyed_alpha(
     let mut samples = Vec::with_capacity(row_bytes.saturating_mul(height));
     let mut opaque = true;
     unfiltered_rows(rows, length, pixel.div_ceil(8), |row| {
-        let alpha = (0..width).map(|i| pixel_at(header, row, i, palette, Some(transparency)).1);
-        let mut byte = 0;
-        for (i, alpha) in alpha.enumerate() {
-            opaque &= alpha == 255;
-            if bits == 8 {
-                samples.push(alpha);
-                continue;
-            }
-            byte |= u8::from(alpha == 255) << (7 - i % 8);
-            if i % 8 == 7 || i + 1 == width {
-                samples.push(std::mem::take(&mut byte));
-            }
-        }
+        opaque &= alpha_of_row(header, row, palette, transparency, bits, &mut samples);
         true
     });
     (!opaque).then_some(samples)
+}
+
+/// Adds the alpha of each pixel of `row`, whose filter is undone, to `samples`, as
+/// [`keyed_alpha`] gives it, and says whether every pixel is opaque.
+fn alpha_of_row(
+    header: Header,
+    row: &[u8],
+    palette: Option<&[u8]>,
+    transparency: &[u8],
+    bits: u8,
+    samples: &mut Vec<u8>,
+) -> bool {
+    let width = usize::try_from(header.width).unwrap_or(usize::MAX);
+    let alpha = (0..width).map(|i| pixel_at(header, row, i, palette, Some(transparency)).1);
+    let (mut byte, mut opaque) = (0, true);
+    for (i, alpha) in alpha.enumerate() {
+        opaque &= alpha == 255;
+        if bits == 8 {
+            samples.push(alpha);
+            continue;
+        }
+        byte |= u8::from(alpha == 255) << (7 - i % 8);
+        if i % 8 == 7 || i + 1 == width {
+            samples.push(std::mem::take(&mut byte));
+        }
+    }
+    opaque
 }
 
 /// The colours and the alpha of the checked rows `data` of an image that has both and is not
@@ -2600,6 +2760,10 @@ thread_local! {
     static INFLATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// The bytes of a stream decompressed at a time where they are not kept: a power of two, and no
+/// less than the 32 KiB that a stream refers back to.
+const RING: usize = 1 << 16;
+
 /// Decompresses the zlib stream `compressed` and checks that it holds at least `size`
 /// bytes; data after them is ignored, as decoders ignore it. Its blocks are counted, and those
 /// that are more than its length lets expect are taken off `allowance`. Returns the data and
@@ -2609,33 +2773,56 @@ fn inflate(
     size: usize,
     allowance: &mut ImageAllowance,
 ) -> std::result::Result<(Vec<u8>, usize), Problem> {
+    let mut data = vec![0; size];
+    let left = &mut allowance.blocks;
+    let blocks = decompress_each(compressed, size, left, &mut data, false, |_, _| ())?;
+    Ok((data, blocks))
+}
+
+/// Decompresses `compressed` as [`inflate`] does, with `left` of the blocks that the allowance
+/// has, into `out`: all of it, or if `out` is a `ring`, over what is there each time it is full.
+/// Calls `each` with each piece of the first `size` bytes, and the blocks before its end.
+fn decompress_each(
+    compressed: &[u8],
+    size: usize,
+    left: &mut usize,
+    out: &mut [u8],
+    ring: bool,
+    mut each: impl FnMut(&[u8], usize),
+) -> std::result::Result<usize, Problem> {
     #[cfg(test)]
     INFLATED.with(|times| times.set(times.get() + 1));
-    let flags = TINFL_FLAG_PARSE_ZLIB_HEADER
-        | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF
-        | TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY;
+    let mut flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY;
+    if !ring {
+        flags |= TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    }
     let expected = compressed.len() / ImageAllowance::BYTES_PER_BLOCK;
-    let most = expected.saturating_add(allowance.blocks);
+    let most = expected.saturating_add(*left);
     let mut blocks = 0;
     let mut decompressor = Box::<DecompressorOxide>::default();
-    let mut data = vec![0; size];
-    let (mut read, mut written) = (0, 0);
+    let (mut read, mut written, mut at) = (0, 0_usize, 0);
     let result = loop {
         let rest = compressed.get(read..).unwrap_or_default();
-        let (status, from, to) = decompress(&mut decompressor, rest, &mut data, written, flags);
+        let (status, from, to) = decompress(&mut decompressor, rest, out, at, flags);
         read += from;
-        written += to;
+        let piece = to.min(size.saturating_sub(written));
+        each(out.get(at..at + piece).unwrap_or_default(), blocks);
+        written = written.saturating_add(to);
+        at += to;
         match status {
+            // The stream holds more than `size` bytes, whatever comes after them.
+            _ if written > size => break Ok(blocks),
             TINFLStatus::BlockBoundary => {
                 if blocks == most {
-                    allowance.blocks = 0;
+                    *left = 0;
                     return Err(Problem::AllowanceUsedUp);
                 }
                 blocks += 1;
             }
+            TINFLStatus::HasMoreOutput if ring => at = 0,
             // The output is full: the stream holds more than `size` bytes, or as many.
-            TINFLStatus::HasMoreOutput => break Ok((data, blocks)),
-            TINFLStatus::Done if written == size => break Ok((data, blocks)),
+            TINFLStatus::HasMoreOutput => break Ok(blocks),
+            TINFLStatus::Done if written == size => break Ok(blocks),
             TINFLStatus::Done => {
                 break Err(malformed(format!(
                     "the PNG image data decompresses to {written} bytes, not {size}"
@@ -2648,8 +2835,15 @@ fn inflate(
             }
         }
     };
-    allowance.blocks -= blocks.saturating_sub(expected).min(allowance.blocks);
+    *left -= blocks.saturating_sub(expected).min(*left);
     result
+}
+
+/// The error for a row, at byte `at` of the image's rows, that has no filter type there is.
+fn unknown_filter(at: usize, filter: u8) -> Problem {
+    malformed(format!(
+        "the PNG row at byte {at} of the image data has filter type {filter}"
+    ))
 }
 
 /// Fails unless every row of every pass starts with one of the five filter types.
@@ -2660,11 +2854,7 @@ fn check_filters(header: Header, rows: &[u8]) -> std::result::Result<(), Problem
         for _ in 0..pass.height {
             match rows.get(at) {
                 Some(0..=4) => at += length,
-                Some(filter) => {
-                    return Err(malformed(format!(
-                        "the PNG row at byte {at} of the image data has filter type {filter}"
-                    )));
-                }
+                Some(&filter) => return Err(unknown_filter(at, filter)),
                 None => return Err(malformed("the PNG image data is truncated")),
             }
         }
@@ -3072,6 +3262,12 @@ pub(crate) mod tests {
         }
 
         fn encode_with(&self, data: &[u8]) -> Vec<u8> {
+            // Two IDAT chunks, which the reader joins.
+            self.encode_split(data, data.len().div_ceil(2))
+        }
+
+        /// The file with the zlib stream `data` in IDAT chunks of `length` bytes.
+        fn encode_split(&self, data: &[u8], length: usize) -> Vec<u8> {
             let mut out = PNG_SIGNATURE.to_vec();
             Self::chunk(&mut out, b"IHDR", &self.header());
             if let Some(palette) = &self.palette {
@@ -3080,11 +3276,12 @@ pub(crate) mod tests {
             if let Some(transparency) = &self.transparency {
                 Self::chunk(&mut out, b"tRNS", transparency);
             }
-            // Two IDAT chunks, which the reader joins.
-            let (first, second) = data.split_at(data.len() / 2);
-            Self::chunk(&mut out, b"IDAT", first);
-            Self::chunk(&mut out, b"tEXt", b"Comment\0between data chunks");
-            Self::chunk(&mut out, b"IDAT", second);
+            for (number, data) in data.chunks(length).enumerate() {
+                if number == 1 {
+                    Self::chunk(&mut out, b"tEXt", b"Comment\0between data chunks");
+                }
+                Self::chunk(&mut out, b"IDAT", data);
+            }
             Self::chunk(&mut out, b"IEND", b"");
             out
         }
@@ -3588,21 +3785,148 @@ pub(crate) mod tests {
             let images = parts_to_cut(&file, &parts);
             let write = |held: usize| {
                 let mut doc = document_with(&images.iter().collect::<Vec<_>>());
-                let mut allowance = ImageAllowance::default();
-                allowance.parts.held = held;
-                doc.set_image_allowance(allowance);
+                doc.set_image_allowance(ImageAllowance::default().with_held(held));
                 let before = readings();
                 let mut pdf = Vec::new();
                 assert_eq!(doc.write_naming_uncut(&mut pdf).unwrap(), [], "{what}");
                 (drawn_of(&pdf), readings() - before)
             };
-            let (at_once, times) = write(usize::MAX - 1);
+            let (at_once, times) = write(ALL_HELD);
             assert_eq!(times, 1, "{what}");
             // Each part alone, since one takes all that is held.
             assert_eq!(write(1), (at_once.clone(), 6), "{what}");
             let (some, times) = write(3000);
-            assert!((2..6).contains(&times), "{what}: {times}");
+            assert!((2..=6).contains(&times), "{what}: {times}");
             assert_eq!(some, at_once, "{what}");
+        }
+    }
+
+    /// What a PDF of `images`, parts of one file, holds, and the parts that are not cut, when
+    /// `held` bytes of them are in memory at a time.
+    fn drawn_holding(images: &[Image], held: usize) -> (Vec<(String, Vec<u8>)>, Vec<UncutPart>) {
+        let mut doc = document_with(&images.iter().collect::<Vec<_>>());
+        doc.set_image_allowance(ImageAllowance::default().with_held(held));
+        let mut pdf = Vec::new();
+        let uncut = doc.write_naming_uncut(&mut pdf).unwrap();
+        (drawn_of(&pdf), uncut)
+    }
+
+    /// Held at a time, it leaves no part waiting and has the rows of the image in memory.
+    const ALL_HELD: usize = usize::MAX - 1;
+
+    #[test]
+    fn parts_cut_row_by_row_are_those_cut_out_of_rows_in_memory() {
+        // Rows of some bytes, and of more than are decompressed at a time.
+        let long = [
+            (0, 8, 150_000),
+            (3, 8, 70_000),
+            (2, 8, 30_000),
+            (6, 16, 9000),
+            (4, 8, 40_000),
+        ];
+        let short = KINDS
+            .iter()
+            .flat_map(|(kind, depths)| depths.iter().map(|&bits| (*kind, bits, 37)));
+        for (color_type, bits, width) in short.chain(long) {
+            for keyed in [false, true] {
+                let height = if width == 37 { 23 } else { 3 };
+                let mut png = Png {
+                    filter: 5,
+                    ..Png::new(width, height, color_type, bits)
+                };
+                match color_type {
+                    3 if keyed => png.transparency = Some(vec![0, 255, 128]),
+                    0 | 2 if keyed => {
+                        let key = png.pixels[1].iter().flat_map(|v| v.to_be_bytes());
+                        png.transparency = Some(key.collect());
+                    }
+                    // Opaque from the second row on.
+                    4 | 6 if keyed => {
+                        let row = width as usize;
+                        for pixel in png.pixels.iter_mut().skip(row) {
+                            *pixel.last_mut().unwrap() = u16::MAX >> (16 - bits);
+                        }
+                    }
+                    _ => {}
+                }
+                let stream = compress_to_vec_zlib(&png.rows(), 6);
+                let file = png.encode_split(&stream, 100);
+                let (w, h) = (width, height);
+                let parts = [
+                    [1, 0, w - 1, h],
+                    [0, 1, w, h - 1],
+                    [5, 1, w - 9, 1],
+                    [w - 1, h - 1, 1, 1],
+                    [w / 2, 0, w / 2, 2],
+                ];
+                let images = parts_to_cut(&file, &parts);
+                let from_memory = drawn_holding(&images, ALL_HELD);
+                assert_eq!(from_memory.1, []);
+                let what = format!("{color_type} {bits} {width} {keyed}");
+                // One part a reading, and some side by side.
+                let row = png.rows().len() / h as usize;
+                for held in [1, 6 * row, png.rows().len() - 1] {
+                    assert!(drawn_holding(&images, held) == from_memory, "{what} {held}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_file_is_refused_for_is_the_same_row_by_row() {
+        for (color_type, keyed) in [(0, false), (2, true), (3, true), (6, false)] {
+            let mut png = Png::new(200, 90, color_type, 8);
+            if keyed {
+                png.transparency = Some(if color_type == 3 {
+                    vec![0, 128]
+                } else {
+                    vec![0, 1, 0, 2, 0, 3]
+                });
+            }
+            let rows = png.rows();
+            let row = rows.len() / 90;
+            let zlib = |rows: &[u8]| compress_to_vec_zlib(rows, 6);
+            let good = zlib(&rows);
+            let with = |change: &dyn Fn(&mut Vec<u8>)| {
+                let mut stream = good.clone();
+                change(&mut stream);
+                stream
+            };
+            let filter_at = |place: usize| {
+                let mut rows = rows.clone();
+                rows[place] = 5;
+                zlib(&rows)
+            };
+            let longer = [&rows[..], &[9; 100_000]].concat();
+            let past_the_end = zlib(&longer);
+            let mut damaged_past_the_end = past_the_end.clone();
+            damaged_past_the_end.truncate(past_the_end.len() - 8);
+            let end = good.len();
+            for (what, stream, refused) in [
+                ("good", good.clone(), false),
+                ("half", with(&|s| s.truncate(end / 2)), true),
+                ("a row less", zlib(&rows[row..]), true),
+                ("a byte less", zlib(&rows[1..]), true),
+                ("no checksum", with(&|s| s.truncate(end - 4)), true),
+                ("a wrong checksum", with(&|s| s[end - 1] ^= 1), true),
+                ("a changed byte", with(&|s| s[end / 2] ^= 0x10), true),
+                ("a filter in the first row", filter_at(0), true),
+                ("a filter in the last row", filter_at(89 * row), true),
+                ("data past the end", past_the_end, false),
+                ("damage past the end", damaged_past_the_end, false),
+                ("nothing", Vec::new(), true),
+                ("many blocks", padded(&good, 100_000), true),
+            ] {
+                let file = png.encode_split(&stream, 1000);
+                // The parts end before the last row: what is after them is read too.
+                let images = parts_to_cut(&file, &[[1, 0, 150, 60], [20, 30, 180, 20]]);
+                let from_memory = drawn_holding(&images, ALL_HELD);
+                assert_eq!(!from_memory.1.is_empty(), refused, "{color_type} {what}");
+                for held in [1, rows.len() - 1] {
+                    let by_rows = drawn_holding(&images, held);
+                    assert!(by_rows == from_memory, "{color_type} {what} {held}");
+                }
+            }
         }
     }
 

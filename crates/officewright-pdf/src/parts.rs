@@ -308,6 +308,17 @@ pub(crate) struct CutPlane {
     pub(crate) filtered: bool,
 }
 
+impl Cut {
+    /// The bytes of memory that what is cut of a part of a PNG file takes.
+    fn room(&self) -> usize {
+        let Self::Planes { samples, alpha } = self else {
+            return 0;
+        };
+        let planes = [samples, alpha].into_iter().flatten();
+        planes.map(|plane| plane.data.room()).sum()
+    }
+}
+
 impl Cuts {
     /// How many times the pixels of an image with an alpha the parts have that one reading
     /// cuts. The colours and the alphas are cut one after the other, so that the work of the
@@ -386,6 +397,89 @@ impl Cuts {
         }
         if any {
             allowance.work = allowance.work.saturating_sub(reading.cost());
+        }
+    }
+
+    /// About what the part takes that has `raw` bytes of the image's rows, if it compresses as
+    /// the file does, with the memory of the rows it is cut from.
+    fn about(part: ImagePart, planes: [Option<PixelRows>; 2], reading: Reading) -> u64 {
+        let bytes = |length: usize| u64::try_from(length).unwrap_or(u64::MAX);
+        let planes = planes.into_iter().flatten();
+        let of_plane = planes.map(|rows| {
+            let row = rows.row(part.width).map_or(u64::MAX, bytes);
+            let raw = row.saturating_mul(part.height.into());
+            let compressed = raw.saturating_mul(bytes(reading.file)) / bytes(reading.rows).max(1);
+            compressed.saturating_add(4 * rows.row(rows.width).map_or(0, bytes))
+        });
+        of_plane.fold(0, u64::saturating_add)
+    }
+
+    /// Whether the parts are to be cut row by row: when the rows of the image take more memory
+    /// than the parts that are held, and so do its parts, those before this reading included.
+    pub(crate) fn go_by_rows(&self, planes: [Option<PixelRows>; 2], reading: Reading) -> bool {
+        let wanted = self
+            .parts
+            .iter()
+            .filter(|(_, cut)| matches!(cut, Cut::Planes { .. } | Cut::Waits));
+        let about = wanted.map(|(part, _)| Self::about(*part, planes, reading));
+        let held = u64::try_from(self.turn.held).unwrap_or(u64::MAX);
+        reading.rows > self.turn.held
+            && (self.turn.again || about.fold(0, u64::saturating_add) > held)
+    }
+
+    /// The parts to cut row by row in this reading, whose work is taken off `allowance` but for
+    /// that of writing them: so many of the first as take about as much as is held. The others
+    /// wait. `planes` are the rows of the colours and of the alpha, if there is one.
+    pub(crate) fn by_rows<'a>(
+        &'a mut self,
+        planes: [Option<PixelRows>; 2],
+        reading: Reading,
+        allowance: &'a mut CutAllowance,
+    ) -> ByRows<'a> {
+        let held = u64::try_from(self.turn.held).unwrap_or(u64::MAX);
+        let mut before = 0_u64;
+        let mut parts = Vec::new();
+        for (place, (part, cut)) in self.parts.iter_mut().enumerate() {
+            if !matches!(cut, Cut::Planes { .. }) {
+                continue;
+            }
+            if before >= held || parts.len() >= ByRows::MOST {
+                *cut = Cut::Waits;
+                continue;
+            }
+            let [samples, alpha] = planes;
+            let work = samples
+                .and_then(|rows| rows.cost(*part, false))
+                .zip(alpha.map_or(Some(0), |rows| rows.cost(*part, true)));
+            let work = work.map(|(samples, alpha)| samples.saturating_add(alpha));
+            let left = work.and_then(|work| allowance.work.checked_sub(work));
+            // The room of the part alone.
+            let affordable = left.map_or(0, |left| left / CutAllowance::WRITTEN);
+            let affordable = usize::try_from(affordable).unwrap_or(usize::MAX);
+            let room = allowance.room.min(affordable);
+            let cutter = |rows, check_set| PlaneCutter::new(rows, *part, check_set, room);
+            let row_part = left.and(samples).and_then(|samples| {
+                Some(RowPart {
+                    place,
+                    samples: cutter(samples, false)?,
+                    alpha: match alpha {
+                        Some(alpha) => Some(cutter(alpha, true)?),
+                        None => None,
+                    },
+                })
+            });
+            let (Some(row_part), Some(left)) = (row_part, left) else {
+                *cut = Cut::Uncut(Uncut::Allowance);
+                continue;
+            };
+            allowance.work = left;
+            before = before.saturating_add(Self::about(*part, planes, reading));
+            parts.push(row_part);
+        }
+        ByRows {
+            cuts: self,
+            allowance,
+            parts,
         }
     }
 
@@ -541,90 +635,306 @@ impl PixelRows {
     /// is full, and if `data` is not the rows of such an image, which reading the file has
     /// checked.
     fn cut(self, data: &[u8], part: ImagePart, check_set: bool, out: &mut Zlib) -> Option<bool> {
-        let length = self.bits(self.width)?.div_ceil(8);
-        let cut_length = self.bits(part.width)?.div_ceil(8);
-        let bytes_per_pixel = self.bits_per_pixel.div_ceil(8);
-        let first = usize::try_from(part.y).ok()?;
-        let end = first.checked_add(usize::try_from(part.height).ok()?)?;
-        let from = self.bits(part.x)?;
-        let (from, shift) = (from / 8, from % 8);
-        // The bits of the last byte past the part, which would show the pixels beside it.
-        let past = 8 * cut_length - self.bits(part.width)?;
-        // A byte of 0 follows the image's rows, and a pixel of 0 is before those of the part.
-        let (mut row, mut previous) = (vec![0; length + 1], vec![0; length + 1]);
-        let (mut cut, mut above) = (
-            vec![0; bytes_per_pixel + cut_length],
-            vec![0; bytes_per_pixel + cut_length],
-        );
-        let mut part_row = Vec::with_capacity(1 + cut_length);
-        let mut all_set = check_set;
-        let as_they_are = self.as_they_are(check_set);
-        let first_pixel = from..from + bytes_per_pixel;
-        // Filters are undone from the top; without them the rows above are not looked at.
-        let start = if self.filtered { 0 } else { first };
-        let rows = data.chunks_exact(self.row(self.width)?).enumerate();
-        for (y, bytes) in rows.take(end).skip(start) {
-            part_row.clear();
-            if as_they_are && y > first {
-                let (&filter, bytes) = bytes.split_first()?;
-                let row = row.get_mut(..first_pixel.end)?;
-                row.copy_from_slice(bytes.get(..first_pixel.end)?);
-                unfilter(filter, row, &previous, bytes_per_pixel);
-                let pixel = row.get(first_pixel.clone())?;
-                let above = previous.get(first_pixel.clone())?;
-                part_row.push(filter);
-                part_row.extend(pixel.iter().zip(above).map(|(byte, &up)| {
-                    byte.wrapping_sub(match filter {
-                        2 | 4 => up,
-                        3 => up / 2,
-                        _ => 0,
-                    })
-                }));
-                part_row.extend_from_slice(bytes.get(first_pixel.end..from + cut_length)?);
-                out.write(&part_row)?;
-                previous.get_mut(..first_pixel.end)?.copy_from_slice(row);
-                continue;
-            }
-            let filter = if self.filtered {
-                let (&filter, bytes) = bytes.split_first()?;
-                let row = row.get_mut(..length)?;
-                row.copy_from_slice(bytes);
-                unfilter(filter, row, &previous, bytes_per_pixel);
-                Some(filter)
-            } else {
-                row.get_mut(..length)?.copy_from_slice(bytes);
-                None
-            };
-            if y >= first {
-                let pixels = cut.get_mut(bytes_per_pixel..)?;
-                let bytes = row.get(from..from + cut_length)?;
-                if shift == 0 {
-                    pixels.copy_from_slice(bytes);
-                } else {
-                    let next = row.get(from + 1..=from + cut_length)?;
-                    for (byte, (&one, &next)) in pixels.iter_mut().zip(bytes.iter().zip(next)) {
-                        *byte = one << shift | next >> (8 - shift);
-                    }
-                }
-                if let Some((last, others)) = pixels.split_last_mut() {
-                    *last = *last >> past << past;
-                    all_set = all_set
-                        && *last == 0xFF >> past << past
-                        && others.iter().all(|&b| b == 0xFF);
-                }
-                match filter {
-                    Some(filter) => {
-                        part_row.push(filter);
-                        filter_row(filter, &cut, &above, bytes_per_pixel, &mut part_row)?;
-                        out.write(&part_row)?;
-                    }
-                    None => out.write(pixels)?,
-                }
-                std::mem::swap(&mut above, &mut cut);
-            }
-            std::mem::swap(&mut previous, &mut row);
+        let mut cutter = RowCutter::new(self, part, check_set)?;
+        for bytes in data.chunks_exact(self.row(self.width)?).take(cutter.end) {
+            cutter.row(bytes, out)?;
         }
-        Some(all_set)
+        Some(cutter.all_set)
+    }
+}
+
+/// Cuts a part out of the rows of an image, which come one by one from its top.
+struct RowCutter {
+    filtered: bool,
+    as_they_are: bool,
+    bytes_per_pixel: usize,
+    /// The bytes of a row of the image and of one of the part, without that of the filter type.
+    length: usize,
+    cut_length: usize,
+    /// The rows of the part, and the byte and the bit its pixels begin at.
+    first: usize,
+    end: usize,
+    from: usize,
+    shift: usize,
+    /// The bits of the last byte past the part, which would show the pixels beside it.
+    past: usize,
+    /// The next row of the image.
+    y: usize,
+    /// A row and the one before it, without their filters. A byte of 0 follows them.
+    row: Vec<u8>,
+    previous: Vec<u8>,
+    /// A row of the part and the one above it, a pixel of 0 before each.
+    cut: Vec<u8>,
+    above: Vec<u8>,
+    part_row: Vec<u8>,
+    /// Whether every bit of the part's pixels so far is set, if that is asked for.
+    all_set: bool,
+}
+
+impl RowCutter {
+    fn new(rows: PixelRows, part: ImagePart, check_set: bool) -> Option<Self> {
+        let length = rows.bits(rows.width)?.div_ceil(8);
+        let cut_length = rows.bits(part.width)?.div_ceil(8);
+        let bytes_per_pixel = rows.bits_per_pixel.div_ceil(8);
+        let first = usize::try_from(part.y).ok()?;
+        let from = rows.bits(part.x)?;
+        Some(Self {
+            filtered: rows.filtered,
+            as_they_are: rows.as_they_are(check_set),
+            bytes_per_pixel,
+            length,
+            cut_length,
+            first,
+            end: first.checked_add(usize::try_from(part.height).ok()?)?,
+            from: from / 8,
+            shift: from % 8,
+            past: 8 * cut_length - rows.bits(part.width)?,
+            y: 0,
+            row: vec![0; length + 1],
+            previous: vec![0; length + 1],
+            cut: vec![0; bytes_per_pixel + cut_length],
+            above: vec![0; bytes_per_pixel + cut_length],
+            part_row: Vec::with_capacity(1 + cut_length),
+            all_set: check_set,
+        })
+    }
+
+    /// Writes what the part has of the next row to `out`; `None` once `out` is full, and for a
+    /// row that is not as long as those of the image.
+    fn row(&mut self, bytes: &[u8], out: &mut Zlib) -> Option<()> {
+        let &mut Self {
+            bytes_per_pixel,
+            length,
+            cut_length,
+            first,
+            from,
+            shift,
+            past,
+            y,
+            ..
+        } = self;
+        self.y += 1;
+        // Filters are undone from the top; without them the rows above are not looked at.
+        if y >= self.end || (y < first && !self.filtered) {
+            return Some(());
+        }
+        let Self {
+            row,
+            previous,
+            cut,
+            above,
+            part_row,
+            ..
+        } = self;
+        part_row.clear();
+        if self.as_they_are && y > first {
+            let first_pixel = from..from + bytes_per_pixel;
+            let (&filter, bytes) = bytes.split_first()?;
+            let row = row.get_mut(..first_pixel.end)?;
+            row.copy_from_slice(bytes.get(..first_pixel.end)?);
+            unfilter(filter, row, previous, bytes_per_pixel);
+            let pixel = row.get(first_pixel.clone())?;
+            let above = previous.get(first_pixel.clone())?;
+            part_row.push(filter);
+            part_row.extend(pixel.iter().zip(above).map(|(byte, &up)| {
+                byte.wrapping_sub(match filter {
+                    2 | 4 => up,
+                    3 => up / 2,
+                    _ => 0,
+                })
+            }));
+            part_row.extend_from_slice(bytes.get(first_pixel.end..from + cut_length)?);
+            out.write(part_row)?;
+            previous.get_mut(..first_pixel.end)?.copy_from_slice(row);
+            return Some(());
+        }
+        let filter = if self.filtered {
+            let (&filter, bytes) = bytes.split_first()?;
+            let row = row.get_mut(..length)?;
+            row.copy_from_slice(bytes.get(..length)?);
+            unfilter(filter, row, previous, bytes_per_pixel);
+            Some(filter)
+        } else {
+            row.get_mut(..length)?.copy_from_slice(bytes.get(..length)?);
+            None
+        };
+        if y >= first {
+            let pixels = cut.get_mut(bytes_per_pixel..)?;
+            let bytes = row.get(from..from + cut_length)?;
+            if shift == 0 {
+                pixels.copy_from_slice(bytes);
+            } else {
+                let next = row.get(from + 1..=from + cut_length)?;
+                for (byte, (&one, &next)) in pixels.iter_mut().zip(bytes.iter().zip(next)) {
+                    *byte = one << shift | next >> (8 - shift);
+                }
+            }
+            if let Some((last, others)) = pixels.split_last_mut() {
+                *last = *last >> past << past;
+                self.all_set = self.all_set
+                    && *last == 0xFF >> past << past
+                    && others.iter().all(|&b| b == 0xFF);
+            }
+            match filter {
+                Some(filter) => {
+                    part_row.push(filter);
+                    filter_row(filter, cut, above, bytes_per_pixel, part_row)?;
+                    out.write(part_row)?;
+                }
+                None => out.write(pixels)?,
+            }
+            std::mem::swap(above, cut);
+        }
+        std::mem::swap(previous, row);
+        Some(())
+    }
+}
+
+/// The colours or the alpha of a part that is cut row by row.
+struct PlaneCutter {
+    rows: RowCutter,
+    out: Zlib,
+}
+
+impl PlaneCutter {
+    fn new(rows: PixelRows, part: ImagePart, check_set: bool, room: usize) -> Option<Self> {
+        Some(Self {
+            rows: RowCutter::new(rows, part, check_set)?,
+            out: Zlib::new(CUT_LEVEL, room),
+        })
+    }
+
+    /// The plane, and whether every bit of its pixels is set, if that was asked for.
+    fn finish(self) -> Option<(CutPlane, bool)> {
+        let filtered = self.rows.filtered;
+        let data = self.out.finish()?;
+        Some((CutPlane { data, filtered }, self.rows.all_set))
+    }
+}
+
+/// A part that is cut row by row: its place among those of the image, its colours and its
+/// alpha.
+struct RowPart {
+    place: usize,
+    samples: PlaneCutter,
+    alpha: Option<PlaneCutter>,
+}
+
+impl RowPart {
+    /// The bytes of its compressed rows so far.
+    fn written(&self) -> usize {
+        let alpha = self.alpha.as_ref().map_or(0, |alpha| alpha.out.written());
+        self.samples.out.written() + alpha
+    }
+
+    fn row(&mut self, samples: &[u8], alpha: Option<&[u8]>) -> Option<()> {
+        self.samples.rows.row(samples, &mut self.samples.out)?;
+        match (&mut self.alpha, alpha) {
+            (Some(plane), Some(alpha)) => plane.rows.row(alpha, &mut plane.out),
+            _ => Some(()),
+        }
+    }
+
+    fn finish(self) -> Option<Cut> {
+        let (samples, _) = self.samples.finish()?;
+        let alpha = match self.alpha {
+            Some(alpha) => {
+                let (alpha, opaque) = alpha.finish()?;
+                (!opaque).then_some(alpha)
+            }
+            None => None,
+        };
+        Some(Cut::Planes {
+            samples: Some(samples),
+            alpha,
+        })
+    }
+}
+
+/// The parts that a reading cuts row by row, side by side, so that the rows of the image are
+/// not in memory together ([`Cuts::by_rows`]).
+pub(crate) struct ByRows<'a> {
+    cuts: &'a mut Cuts,
+    allowance: &'a mut CutAllowance,
+    parts: Vec<RowPart>,
+}
+
+impl ByRows<'_> {
+    /// The most parts side by side: each has a compressor or two.
+    const MOST: usize = 64;
+
+    /// Cuts the next row of the image, given its colours and its alpha, after `blocks` of the
+    /// file's compressed data.
+    pub(crate) fn row(&mut self, samples: &[u8], alpha: Option<&[u8]>, blocks: usize) {
+        let mut at = 0;
+        while let Some(part) = self.parts.get_mut(at) {
+            if part.row(samples, alpha).is_some() {
+                at += 1;
+            } else {
+                // It takes more than is left for all of them.
+                let part = self.parts.remove(at);
+                self.leave(&part, Cut::Uncut(Uncut::Allowance));
+            }
+        }
+        // The last parts wait when all together take too much, and the first is not cut when it
+        // alone does.
+        while let Some((_, others)) = self.parts.split_last() {
+            let written = self.parts.iter().map(RowPart::written).sum::<usize>();
+            let too_much =
+                written > self.allowance.room || Self::work(written, blocks) > self.allowance.work;
+            let first = others.is_empty();
+            if !too_much && (first || written / 2 <= self.cuts.turn.held) {
+                break;
+            }
+            let cut = if first {
+                Cut::Uncut(Uncut::Allowance)
+            } else {
+                Cut::Waits
+            };
+            if let Some(part) = self.parts.pop() {
+                self.leave(&part, cut);
+            }
+        }
+    }
+
+    /// The work of writing `written` bytes and of reading `blocks`.
+    fn work(written: usize, blocks: usize) -> u64 {
+        let of = |count: usize, each: u64| {
+            let count = u64::try_from(count).unwrap_or(u64::MAX);
+            count.saturating_mul(each)
+        };
+        of(written, CutAllowance::WRITTEN).saturating_add(of(blocks, Reading::BLOCK))
+    }
+
+    /// Gives `part` up, which has taken the work of what is written of it.
+    fn leave(&mut self, part: &RowPart, cut: Cut) {
+        let work = Self::work(part.written(), 0);
+        self.allowance.work = self.allowance.work.saturating_sub(work);
+        self.set(part.place, cut);
+    }
+
+    fn set(&mut self, place: usize, cut: Cut) {
+        if let Some((_, of_part)) = self.cuts.parts.get_mut(place) {
+            *of_part = cut;
+        }
+    }
+
+    /// Ends the parts after the last row of the image, whose file has `blocks`.
+    pub(crate) fn finish(mut self, blocks: usize) {
+        self.allowance.work = self.allowance.work.saturating_sub(Self::work(0, blocks));
+        for part in std::mem::take(&mut self.parts) {
+            let place = part.place;
+            let cut = part.finish().unwrap_or(Cut::Uncut(Uncut::Allowance));
+            let room = cut.room();
+            let work = self.allowance.work.checked_sub(Self::work(room, 0));
+            let left = self.allowance.room.checked_sub(room).zip(work);
+            let Some((room, work)) = left else {
+                self.set(place, Cut::Uncut(Uncut::Allowance));
+                continue;
+            };
+            (self.allowance.room, self.allowance.work) = (room, work);
+            self.set(place, cut);
+        }
     }
 }
 
@@ -703,6 +1013,113 @@ mod tests {
         allowance.add_file(100_000_000);
         assert!(allowance.work <= 215_000_000_000);
         assert!(allowance.room <= 300_000_000 + (1 << 20));
+    }
+
+    /// The rows of an image of noise, 1024 by 2048 grey pixels, are cut one by one into `count`
+    /// parts of 128 by 2048 pixels, which take about as many bytes compressed. The file is said
+    /// to be small, so that the parts look small before they are cut. Returns how many parts
+    /// are cut at once at first and after the last row, and how many are cut, uncut and wait.
+    fn cut_noise_by_rows(
+        count: u32,
+        held: usize,
+        allowance: &mut CutAllowance,
+        blocks: usize,
+    ) -> ([usize; 2], [usize; 3]) {
+        let rows = PixelRows {
+            width: 1024,
+            bits_per_pixel: 8,
+            filtered: true,
+        };
+        let reading = Reading {
+            file: 1000,
+            rows: 2048 * 1025,
+            pixels: 0,
+        };
+        let turn = Turn { held, ..Turn::ALL };
+        let parts = (0..count).map(|x| ImagePart::new(x, 0, 128, 2048));
+        let mut cuts = Cuts::new(parts.collect(), 1024, 2048, turn);
+        let mut by_rows = cuts.by_rows([Some(rows), None], reading, allowance);
+        let at_first = by_rows.parts.len();
+        let mut state = 7_u32;
+        for _ in 0..2048 {
+            let mut row = vec![0; 1025];
+            for byte in row.iter_mut().skip(1) {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                *byte = state.to_le_bytes()[1];
+            }
+            by_rows.row(&row, None, 0);
+        }
+        let at_last = by_rows.parts.len();
+        by_rows.finish(blocks);
+        let of =
+            |wanted: fn(&Cut) -> bool| cuts.parts.iter().filter(|(_, cut)| wanted(cut)).count();
+        let cut = of(|cut| {
+            matches!(
+                cut,
+                Cut::Planes {
+                    samples: Some(_),
+                    ..
+                }
+            )
+        });
+        let uncut = of(|cut| matches!(cut, Cut::Uncut(Uncut::Allowance)));
+        (
+            [at_first, at_last],
+            [cut, uncut, of(|cut| matches!(cut, Cut::Waits))],
+        )
+    }
+
+    #[test]
+    fn parts_cut_side_by_side_stay_within_what_is_held_and_within_the_allowance() {
+        const PART: usize = 128 * 2048;
+        let endless = || CutAllowance {
+            work: u64::MAX,
+            room: usize::MAX,
+            ..CutAllowance::default()
+        };
+        // Each part has a compressor.
+        let (at_once, _) = cut_noise_by_rows(100, 100 * PART, &mut endless(), 0);
+        assert_eq!(at_once, [ByRows::MOST; 2]);
+        // They take more than they looked to: the last ones wait, and what is written of them
+        // is paid for.
+        let mut allowance = endless();
+        let held = cut_noise_by_rows(6, PART, &mut allowance, 0);
+        assert_eq!(held, ([6, 2], [2, 0, 4]));
+        let cutting = {
+            let mut allowance = endless();
+            assert_eq!(
+                cut_noise_by_rows(6, 6 * PART, &mut allowance, 0).1,
+                [6, 0, 0]
+            );
+            let written = usize::MAX - allowance.room;
+            u64::MAX - allowance.work - ByRows::work(written, 0)
+        };
+        let written = usize::MAX - allowance.room;
+        assert!((2 * PART..2 * PART + PART / 10).contains(&written));
+        let left = u64::MAX - allowance.work - cutting - ByRows::work(written, 0);
+        assert!(left > ByRows::work(PART, 0), "{left}");
+        // The room is that of two parts, then the work.
+        let room = CutAllowance {
+            room: 5 * PART / 2,
+            ..endless()
+        };
+        let work = CutAllowance {
+            work: cutting + ByRows::work(5 * PART / 2, 0),
+            ..endless()
+        };
+        for mut allowance in [room, work] {
+            let ([_, at_last], [cut, _, _]) = cut_noise_by_rows(6, 6 * PART, &mut allowance, 0);
+            assert!(at_last <= 2 && cut == at_last, "{at_last} {cut}");
+        }
+        // The blocks of the file are paid for as well.
+        let [none, thousand] = [0, 1000].map(|blocks| {
+            let mut allowance = endless();
+            cut_noise_by_rows(1, PART, &mut allowance, blocks);
+            allowance.work
+        });
+        assert_eq!(none - thousand, 1000 * Reading::BLOCK);
     }
 
     #[test]
