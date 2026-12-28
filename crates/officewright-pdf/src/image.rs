@@ -10,7 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fmt, fs};
 
-use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_zlib_with_limit};
+use miniz_oxide::inflate::core::inflate_flags::{
+    TINFL_FLAG_PARSE_ZLIB_HEADER, TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY,
+    TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+};
+use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
+use miniz_oxide::inflate::{DecompressError, TINFLStatus};
 
 use crate::document::number;
 use crate::parts::{Cut, CutAllowance, CutPlane, Cuts, ImagePart, PixelRows, Uncut};
@@ -465,7 +470,9 @@ impl ColorSpace {
 /// and minutes. An image that needs more room than is left is refused, and uses the rest up,
 /// since compressing it that far took the time already; then only images that take no more
 /// than their files let expect are read. An image with more pixels than are left is refused
-/// before they are read.
+/// before they are read. One whose compressed data has far more blocks than its length lets
+/// expect, each of which takes time however little it holds, is refused once they are more
+/// than are left.
 ///
 /// Parts cut out of the images take work and room of their own, which an image that is only
 /// shown whole needs none of. A part that needs more than is left is not cut.
@@ -479,6 +486,9 @@ pub struct ImageAllowance {
     /// The pixels that may still be taken apart over
     /// [`PIXELS_PER_BYTE`](Self::PIXELS_PER_BYTE) of the files.
     pixels: u64,
+    /// The blocks of compressed data that PNG files may still have over one for each
+    /// [`BYTES_PER_BLOCK`](Self::BYTES_PER_BLOCK) of theirs.
+    blocks: usize,
     /// What cutting parts out of the images may still take.
     parts: CutAllowance,
 }
@@ -503,11 +513,23 @@ impl ImageAllowance {
     /// allowance is touched: a screenshot has 10 to 50.
     const PIXELS_PER_BYTE: u64 = 64;
 
+    /// The blocks of a document. Each has tables of its own to set up, which takes two to four
+    /// microseconds, and an empty one can be ten bits long (RFC 1951): a file of a megabyte
+    /// would take two seconds. Of the PNG files in the corpora none has a thousand more than
+    /// its length allows.
+    const BLOCKS: usize = 1 << 18;
+
+    /// How many bytes of its file's data an image may have for each block before the allowance
+    /// is touched. Programs write blocks of kilobytes, and shorter ones only where they end one
+    /// after each row or so.
+    const BYTES_PER_BLOCK: usize = 64;
+
     /// An allowance of `bytes` over four times the data of the files.
     pub fn new(bytes: usize) -> Self {
         Self {
             left: bytes,
             pixels: Self::PIXELS,
+            blocks: Self::BLOCKS,
             parts: CutAllowance::default(),
         }
     }
@@ -1947,7 +1969,7 @@ fn read_png(
         }
         allowance.work(header.work(), compressed.len())?;
     }
-    let rows = inflate(&compressed, size)?;
+    let rows = inflate(&compressed, size, allowance)?;
     check_filters(header, &rows)?;
     let (width, height) = (header.width, header.height);
     let mut cuts = Cuts::new(parts(width, height), width, height);
@@ -2203,25 +2225,57 @@ thread_local! {
 }
 
 /// Decompresses the zlib stream `compressed` and checks that it holds at least `size`
-/// bytes; data after them is ignored, as decoders ignore it.
-fn inflate(compressed: &[u8], size: usize) -> std::result::Result<Vec<u8>, Problem> {
+/// bytes; data after them is ignored, as decoders ignore it. Its blocks are counted, and those
+/// that are more than its length lets expect are taken off `allowance`.
+fn inflate(
+    compressed: &[u8],
+    size: usize,
+    allowance: &mut ImageAllowance,
+) -> std::result::Result<Vec<u8>, Problem> {
     #[cfg(test)]
     INFLATED.with(|times| times.set(times.get() + 1));
-    match decompress_to_vec_zlib_with_limit(compressed, size) {
-        Ok(data) if data.len() == size => Ok(data),
-        Ok(data) => Err(malformed(format!(
-            "the PNG image data decompresses to {} bytes, not {size}",
-            data.len()
-        ))),
-        // The output is full: the stream holds more than `size` bytes.
-        Err(err) if err.status == TINFLStatus::HasMoreOutput => {
-            let mut data = err.output;
-            data.truncate(size);
-            Ok(data)
+    let flags = TINFL_FLAG_PARSE_ZLIB_HEADER
+        | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF
+        | TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY;
+    let expected = compressed.len() / ImageAllowance::BYTES_PER_BLOCK;
+    let most = expected.saturating_add(allowance.blocks);
+    let mut blocks = 0;
+    let mut decompressor = Box::<DecompressorOxide>::default();
+    let mut data = vec![0; compressed.len().saturating_mul(2).min(size)];
+    let (mut read, mut written) = (0, 0);
+    let result = loop {
+        let rest = compressed.get(read..).unwrap_or_default();
+        let (status, from, to) = decompress(&mut decompressor, rest, &mut data, written, flags);
+        read += from;
+        written += to;
+        match status {
+            TINFLStatus::BlockBoundary => {
+                if blocks == most {
+                    allowance.blocks = 0;
+                    return Err(Problem::AllowanceUsedUp);
+                }
+                blocks += 1;
+            }
+            TINFLStatus::HasMoreOutput if data.len() < size => {
+                data.resize(data.len().saturating_mul(2).min(size), 0);
+            }
+            // The output is full: the stream holds more than `size` bytes, or as many.
+            TINFLStatus::HasMoreOutput => break Ok(data),
+            TINFLStatus::Done if written == size => break Ok(data),
+            TINFLStatus::Done => {
+                break Err(malformed(format!(
+                    "the PNG image data decompresses to {written} bytes, not {size}"
+                )));
+            }
+            status => {
+                let output = Vec::new();
+                let error = DecompressError { status, output };
+                break Err(malformed(format!("the PNG image data is damaged: {error}")));
+            }
         }
-        // On other errors the output is not cut to what was decompressed.
-        Err(err) => Err(malformed(format!("the PNG image data is damaged: {err}"))),
-    }
+    };
+    allowance.blocks -= blocks.saturating_sub(expected).min(allowance.blocks);
+    result
 }
 
 /// Fails unless every row of every pass starts with one of the five filter types.
@@ -4428,6 +4482,76 @@ pub(crate) mod tests {
             "image a.png is too large: the document's images hold far more than the size of \
              their files lets expect"
         );
+    }
+
+    /// The zlib stream `stream` with `fours` times four empty blocks before those it has: ten
+    /// bits each, 0, 1 and 0 for one of fixed codes that is not the last, and the code of its
+    /// end, seven zeros (RFC 1951, 3.2.3 and 3.2.6).
+    fn padded(stream: &[u8], fours: usize) -> Vec<u8> {
+        let (header, blocks) = stream.split_at(2);
+        let empty = [0b10, 0b10_00, 0b10_0000, 0b1000_0000, 0].repeat(fours);
+        [header, &empty, blocks].concat()
+    }
+
+    #[test]
+    fn a_png_file_of_far_more_blocks_than_its_length_lets_expect_is_refused() {
+        // #931: a picture of 10 by 10 pixels whose data takes a second for each half megabyte.
+        let png = Png::new(10, 10, 2, 8);
+        let stream = compress_to_vec_zlib(&png.rows(), 6);
+        let file = |fours: usize| png.encode_with(&padded(&stream, fours));
+        assert!(Image::from_bytes(file(10_000)).is_ok());
+        assert!(matches!(
+            Image::from_bytes(file(100_000)),
+            Err(Error::DecodedImagesTooLarge { path: None })
+        ));
+        // Counted exactly: what is over one for 64 bytes is taken off what is left.
+        let over = 4 * 1000 - padded(&stream, 1000).len() / 64;
+        for (blocks, left) in [(over + 7, Some(7)), (over, Some(0)), (over - 1, None)] {
+            let mut allowance = ImageAllowance {
+                blocks,
+                ..ImageAllowance::default()
+            };
+            let image = Image::from_bytes_within(file(1000), &mut allowance);
+            assert_eq!(
+                (image.is_ok(), allowance.blocks),
+                (left.is_some(), left.unwrap_or(0))
+            );
+            // A file as programs write them needs nothing of it.
+            assert!(Image::from_bytes_within(file(0), &mut allowance).is_ok());
+            assert_eq!(allowance.blocks, left.unwrap_or(0));
+        }
+        // A damaged file has taken the time too.
+        let mut damaged = padded(&stream, 1000);
+        damaged.truncate(5000);
+        let mut allowance = ImageAllowance::default();
+        let error = Image::from_bytes_within(png.encode_with(&damaged), &mut allowance);
+        assert!(matches!(error, Err(Error::MalformedImage { .. })));
+        assert!(allowance.blocks < ImageAllowance::BLOCKS - 3000);
+    }
+
+    #[test]
+    fn a_png_file_may_end_a_block_after_each_row() {
+        // As encoders write that send each row as soon as they have it: 30,000 rows, each in a
+        // block of its own with an empty one after it (RFC 1951, 3.2.4).
+        let png = Png::new(3, 30_000, 0, 8);
+        let mut stream = vec![0x78, 0x01];
+        for row in png.rows().chunks(4) {
+            stream.extend([0, 4, 0, 0xFB, 0xFF]);
+            stream.extend(row);
+            stream.extend([0, 0, 0, 0xFF, 0xFF]);
+        }
+        stream.extend([1, 0, 0, 0xFF, 0xFF]);
+        let zlib = compress_to_vec_zlib(&png.rows(), 1);
+        stream.extend(&zlib[zlib.len() - 4..]);
+        let [one, other] = [&stream, &zlib].map(|z| Image::from_bytes(png.encode_with(z)));
+        let pixels = |image: Result<Image>| {
+            let image = image.unwrap();
+            let Encoding::Png { data, .. } = &image.inner.encoding else {
+                panic!("{image:?}");
+            };
+            decompress_to_vec_zlib(&image.inner.png_data(data)).unwrap()
+        };
+        assert!(pixels(one) == pixels(other));
     }
 
     #[test]
