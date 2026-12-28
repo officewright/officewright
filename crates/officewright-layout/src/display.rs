@@ -20,7 +20,7 @@ use crate::ir::{
     ShadingPattern, Shape, ShapeGeometry, Size, TabKind, TabLeader, TextBox, TextBoxAnchor,
     UnderlineKind, VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
 };
-use crate::itemize::{Item, Itemized, TextRun, drawn_size};
+use crate::itemize::{Item, Itemized, TextRun, drawn_size, script_offset};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
 use crate::metrics::{TypoRule, line_metrics};
 use crate::paragraph::{
@@ -1505,9 +1505,12 @@ impl Painting<'_, '_, '_> {
                 style.italic(),
             )
         };
-        let size = drawn_size(&style, formatted, false);
         let choice = self.fonts.choose(&family, bold, italic);
         let face = choice.face.and_then(|id| self.fonts.face(id));
+        let shaping = face.as_deref().map(ShapingFace::face);
+        // A leader another font draws, since the tab's own lacks its character, keeps the size
+        // the tab's font recommends: a hypothesis, no reference of Word shows one.
+        let size = drawn_size(&style, formatted, false, shaping);
         let raised = baseline - rise_at(&style, formatted, face.as_deref());
         let underline_at =
             self.underline_place(joins, &style, (formatted, size), (baseline, raised));
@@ -1578,7 +1581,6 @@ impl Painting<'_, '_, '_> {
             .run_style(*style_id)
             .cloned()
             .unwrap_or_default();
-        let size = drawn_size(&style, style.size(), false);
         let choice = self
             .fonts
             .choose(style.fonts().ascii(), style.bold(), style.italic());
@@ -1586,6 +1588,7 @@ impl Painting<'_, '_, '_> {
             return;
         };
         let face = face.face();
+        let size = drawn_size(&style, style.size(), false, Some(face));
         let scale = size.0 / f64::from(face.units_per_em().max(1));
         let (position, thickness) = decoration(face, Decoration::Strikeout, scale);
         push_lines(
@@ -2048,46 +2051,48 @@ fn rise(run: &TextRun, style: &RunStyle, face: Option<&ShapingFace>) -> f64 {
 }
 
 /// How far the baseline of text in `style` and `face` is raised, at `size`, the size its
-/// formatting gives: by its position, and a superscript up until its top meets the top
-/// of the text beside it, a subscript down until its bottom meets that text's bottom, so
-/// that neither makes its line taller.
+/// formatting gives: by its position, and a superscript up and a subscript down by the
+/// offset the face recommends in its `OS/2` table (`ySuperscriptYOffset`,
+/// `ySubscriptYOffset`, [`script_offset`]), but a superscript no further than its top
+/// meets the top of the text beside it, a subscript no further than its bottom meets that
+/// text's bottom, so that neither makes its line taller (#309, #586, #715).
 ///
-/// Word measures the face for this as GDI gives it at the 600 dpi of its printer, each
-/// length in whole dots, then to the nearest half point ([`Reach`]). A superscript rises
-/// by the top of the face at `size`, its ascent with its leading, less its ascent at the
-/// size the superscript is drawn at, 65 % of `size` to the nearest half point; a
-/// subscript drops by the descent at `size` less the descent at that size. A superscript
-/// in Calibri at 11 pt rises 10.5 − 6.5 = 4 pt and a subscript drops 3 − 2 = 1 pt; the
-/// leading of Liberation Sans, 67 units of 2048, lifts most of its superscripts half a
-/// point higher than its ascent alone would (4 pt at 11 pt, not 3.5).
+/// Word measures the face for the second as GDI gives it at the 600 dpi of its printer,
+/// each length in whole dots, then to the nearest half point ([`Reach`]). A superscript
+/// rises by the top of the face at `size`, its ascent with its leading, less its ascent at
+/// the size the superscript is drawn at ([`drawn_size`]); a subscript drops by the descent
+/// at `size` less the descent at that size. A superscript in Calibri at 11 pt rises
+/// 10.5 − 6.5 = 4 pt and a subscript drops 3 − 2 = 1 pt; the leading of Liberation Sans,
+/// 67 units of 2048, lifts most of its superscripts half a point higher than its ascent
+/// alone would (4 pt at 11 pt, not 3.5). The offset is taken at `size` to the nearest half
+/// point: Noto Sans, whose subscript offset is 75 units of 1000, drops subscripts 3.5 pt at
+/// 48 pt and 5.5 at 72.
 ///
 /// This gives every shift of Word's references: superscripts and subscripts in Calibri
 /// at every half point from 8 to 14 pt and at 16, 20, 24, 36 and 48 pt, and in Liberation
 /// Sans from 8 to 14 pt (`tests/corpus/word-rules/E-superscript.docx`,
 /// `E-superscript-sizes.docx`, `E-superscript-steps.docx`), and subscripts at 12 pt,
-/// every point from 20 to 48 pt and 72 pt in Calibri and Liberation Sans
-/// (`E-subscript-drop.docx`). In Noto Sans, Libre Barcode 128 and the two fonts derived
-/// from Noto Sans, Word applies the rule at the size it draws them, their own OS/2 script
-/// size (0.60), which the layout does not read yet (#722): their drops can be off either
-/// way until then. Word writes its PDFs on its grid of dots, so a
-/// shift of 4.5 pt shows there as 4.56.
-///
-/// Word drops a subscript no further than the face's OS/2 `ySubscriptYOffset` at `size`,
-/// to the nearest half point (#586), which the layout does not read: in Noto Sans and
-/// Libre Barcode 128, whose offset is the smaller at every size the references have,
-/// Word's subscripts drop less than the layout's. No reference shows whether
-/// `ySuperscriptYOffset` holds a superscript down likewise: in Calibri and Liberation
-/// Sans it is larger than every rise.
+/// every point from 20 to 48 pt and 72 pt in Calibri, Liberation Sans, Noto Sans and Libre
+/// Barcode 128 (`E-subscript-drop.docx`) and in the two fonts derived from Noto Sans
+/// (`E-subscript-drop-derived.docx`): one with a descent 0.3 em deeper, which drops
+/// subscripts as Noto Sans does, and one with a subscript offset of 0.3 em, which the
+/// descent holds. Word writes its PDFs on its grid of dots, so a shift of 4.5 pt shows
+/// there as 4.56. That a superscript's offset holds it down likewise is a hypothesis: in
+/// Calibri and Liberation Sans it is larger than every rise.
 pub(crate) fn rise_at(style: &RunStyle, size: Pt, face: Option<&ShapingFace>) -> f64 {
     let vertical = style.vertical();
     let shift = match vertical {
         VerticalPosition::Superscript | VerticalPosition::Subscript => {
-            let drawn = Pt(half_point(drawn_size(style, size, false).0));
+            let shaping = face.map(ShapingFace::face);
+            let drawn = Pt(half_point(drawn_size(style, size, false, shaping).0));
             let (beside, script) = (Reach::of(face, size), Reach::of(face, drawn));
+            let offset = shaping
+                .and_then(|face| script_offset(vertical, face, size.0))
+                .map_or(f64::INFINITY, half_point);
             if vertical == VerticalPosition::Superscript {
-                beside.top - script.ascent
+                offset.min(beside.top - script.ascent)
             } else {
-                script.descent - beside.descent
+                -offset.min(beside.descent - script.descent)
             }
         }
         _ => 0.0,
@@ -3276,10 +3281,10 @@ mod tests {
         });
         let runs = glyph_runs(&items);
         let (text, leader) = (runs.first().expect("the text"), dots_of(&items));
-        // At 65 % of 10 pt, and 3 pt above the baseline, the rise of the test font's
-        // superscripts at 10 pt.
-        assert_eq!(leader.size, Pt(6.5));
-        assert!((text.origin.y.0 - leader.origin.y.0 - 3.0).abs() < 1e-9);
+        // At 60 % of 10 pt, the size the test font recommends, and 3.5 pt above the
+        // baseline, the rise of its superscripts at 10 pt.
+        assert_eq!(leader.size, Pt(6.0));
+        assert!((text.origin.y.0 - leader.origin.y.0 - 3.5).abs() < 1e-9);
     }
 
     #[test]
@@ -3402,6 +3407,70 @@ mod tests {
     }
 
     #[test]
+    fn a_superscript_rises_no_further_than_its_font_recommends() {
+        // The test font with superscripts of 0.6 of the size, raised by 0.35 and by 0.1 of
+        // it, and subscripts of 0.6 of the size, lowered by 0.05. At 10 pt the text beside
+        // them leaves room for 3.5 pt up and 1 pt down: the first takes it all, the others
+        // keep to the font's 1 and 0.5 pt (a hypothesis for superscripts).
+        use crate::testing::patched;
+        let shift = |raised: i16, vertical: VerticalPosition| {
+            let font = patched(minimal(), b"OS/2", 24, &raised.to_be_bytes());
+            let font = patched(font, b"OS/2", 16, &50i16.to_be_bytes());
+            let plain = RunStyle::default();
+            let moved = plain.clone().with_vertical(vertical);
+            let (items, _) = painted_with(vec![font], &[plain, moved], |ids, _| {
+                let style = |index: usize| ids.get(index).copied().expect("a style");
+                (
+                    ParagraphProps::default(),
+                    vec![Inline::text("A", style(0)), Inline::text("A", style(1))],
+                )
+            });
+            let runs = glyph_runs(&items);
+            let (Some(plain), Some(moved)) = (runs.first(), runs.get(1)) else {
+                panic!("{items:?}");
+            };
+            assert_eq!(moved.size, Pt(6.0));
+            plain.origin.y.0 - moved.origin.y.0
+        };
+        for (raised, vertical, expected) in [
+            (350, VerticalPosition::Superscript, 3.5),
+            (100, VerticalPosition::Superscript, 1.0),
+            (100, VerticalPosition::Subscript, -0.5),
+        ] {
+            let found = shift(raised, vertical);
+            assert!(
+                (found - expected).abs() < 1e-9,
+                "{raised} {vertical:?}: {found}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_superscript_separator_is_as_thick_as_its_font_s_superscript_size_makes_it() {
+        // As thick as the stroke through text at the size it is drawn at, 0.6 of the run's
+        // in the test font.
+        let width = |vertical: VerticalPosition| {
+            let style = RunStyle::default().with_vertical(vertical);
+            let (items, _) = painted(&[style], |ids, _| {
+                let style = ids.first().copied().expect("a style");
+                (ParagraphProps::default(), vec![Inline::separator(style)])
+            });
+            match items.as_slice() {
+                [DisplayItem::Line(line)] => line.width.0,
+                _ => panic!("{items:?}"),
+            }
+        };
+        let (plain, raised) = (
+            width(VerticalPosition::Baseline),
+            width(VerticalPosition::Superscript),
+        );
+        assert!(
+            plain > 0.0 && (raised - 0.6 * plain).abs() < 1e-9,
+            "{plain}, {raised}"
+        );
+    }
+
+    #[test]
     fn a_highlight_covers_the_line_beside_a_raised_run() {
         // E-highlight-spacing, cases 23 and 24 (#818): the box of a run beside one raised by
         // its position is as high as the line the raised one makes taller, and so is the
@@ -3435,8 +3504,8 @@ mod tests {
             panic!("runs");
         };
         assert!((low.origin.y.0 - 31.0).abs() < 1e-9, "{runs:?}");
-        // Raised 2 pt by its position and 3 pt as a superscript.
-        assert!((low.origin.y.0 - high.origin.y.0 - 5.0).abs() < 1e-9);
+        // Raised 2 pt by its position and 3.5 pt as a superscript.
+        assert!((low.origin.y.0 - high.origin.y.0 - 5.5).abs() < 1e-9);
     }
 
     #[test]
@@ -3603,8 +3672,8 @@ mod tests {
             panic!("{items:?}");
         };
         // A subscript drops by the test font's descent at 10 pt less its descent at the
-        // 6.5 pt it is drawn at, as Word measures them: 21 dots, 2.5 pt, and 14 dots,
-        // 1.5 pt.
+        // 6 pt it is drawn at, as Word measures them: 21 dots, 2.5 pt, and 13 dots, 1.5 pt.
+        // The offset the font recommends, 0.75 pt, is 1 pt too, to the nearest half point.
         assert!((lowered.origin.y.0 - plain.origin.y.0 - 1.0).abs() < 1e-9);
         assert_eq!((plain.h_scale, narrow.h_scale), (1.0, 0.5));
         // The picture's frame, 8 by 5, inside the room its effects take: 3 to its left,
@@ -4320,13 +4389,14 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // The superscript is 3 pt higher, at 6.5 pt: the test font's ascent at 10 pt less
-        // its ascent at 6.5 pt, as Word measures them (75 dots, 9 pt, and 49 dots, 6 pt).
+        // The superscript is 3.5 pt higher, at 6 pt: the test font's ascent at 10 pt less
+        // its ascent at 6 pt, as Word measures them (75 dots, 9 pt, and 45 dots, 5.5 pt),
+        // and as high as the offset the font recommends, 350 units of 1000.
         let (Some(first), Some(raised)) = (glyph_runs.first(), glyph_runs.get(1)) else {
             panic!("{items:?}");
         };
-        assert!((first.origin.y.0 - raised.origin.y.0 - 3.0).abs() < 1e-9);
-        assert_eq!(raised.size, Pt(6.5));
+        assert!((first.origin.y.0 - raised.origin.y.0 - 3.5).abs() < 1e-9);
+        assert_eq!(raised.size, Pt(6.0));
         // The test font has no period: no leader is drawn.
         assert_eq!(glyph_runs.len(), 2);
         // The picture: its bottom on the baseline, at the tab's stop.

@@ -1044,11 +1044,11 @@
       "text_score": 0.4971
     },
     "tests/corpus/business/report-hhs-usability-test-report.docx": {
-      "line_agreement": 0.899,
+      "line_agreement": 0.9408,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.751,
       "ssim_min": 0.5945,
-      "text_score": 0.9814
+      "text_score": 0.9915
     },
     "tests/corpus/business/report-usds-tech-challenge-playbook.docx": {
       "line_agreement": 0.569,
@@ -2528,10 +2528,10 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-subscript-drop-derived.docx": {
-      "line_agreement": 0.9778,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9719,
-      "ssim_min": 0.9633,
+      "ssim_mean": 0.9891,
+      "ssim_min": 0.9809,
       "text_score": 0.9952
     },
     "tests/corpus/word-rules/E-subscript-drop.docx": {
@@ -2912,8 +2912,8 @@
     },
     "tests/corpus/word-rules/E-table-style-header-rows-format.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.7986,
-      "ssim_min": 0.7986,
+      "ssim_mean": 0.9764,
+      "ssim_min": 0.9764,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-style-header-rows-off.docx": {

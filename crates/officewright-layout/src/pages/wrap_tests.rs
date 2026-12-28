@@ -1838,17 +1838,17 @@ fn a_raised_line_whose_glyphs_end_on_the_page_goes_below_the_object() {
     assert_eq!(raised(160.0), (189.0, false));
     assert_eq!(raised(168.0), (197.0, false));
     assert_eq!(raised(170.0), (29.0, true));
-    // Superscripts, drawn at 6.5 pt and 3 pt higher, with exact spacing of 20 pt: below a
-    // picture of 165 pt their glyphs, 1.625 pt deep, end at 199.625, on the page; of 166 pt
-    // past it.
+    // Superscripts, drawn at 6 pt, the size the test font recommends, and 3.5 pt higher, with
+    // exact spacing of 20 pt: below a picture of 165.5 pt their glyphs, 1.5 pt deep, end at
+    // 199.5, on the page; of 166.5 pt past it.
     let superscript = |height| {
         let run = run().with_vertical(crate::ir::VerticalPosition::Superscript);
         styled_below_a_picture(height, LineSpacing::Exact(Pt(20.0)), run, |_, _, _| {
             (None, Vec::new())
         })
     };
-    assert_eq!(superscript(165.0), (198.0, false));
-    assert_eq!(superscript(166.0), (33.0, true));
+    assert_eq!(superscript(165.5), (198.0, false));
+    assert_eq!(superscript(166.5), (32.5, true));
 }
 
 #[test]

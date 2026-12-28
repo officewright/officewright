@@ -252,6 +252,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "officewright-metafile"
+version = "0.1.0"
+dependencies = [
+ "officewright-core",
+ "officewright-opc",
+]
+
+[[package]]
 name = "officewright-opc"
 version = "0.1.0"
 dependencies = [

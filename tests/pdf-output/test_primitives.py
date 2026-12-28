@@ -36,6 +36,7 @@ TEXT = [
     "Café au lait…",
     "Highlighted text",
     "E = mc2",
+    "Turned label",
 ]
 
 WHITE = (255, 255, 255)
@@ -159,6 +160,27 @@ class PrimitivesTest(unittest.TestCase):
                 self.assertEqual(stderr, "")
                 for (x, y), colour in PIXELS:
                     self.assertEqual(pixel(image, x, y), colour, f"at ({x}, {y})")
+
+    def test_a_turned_run_reads_upwards_from_its_origin(self):
+        """The label's baseline is the line x = 560 from y = 640 up: its letters are to the
+        left of that line, and nothing is to the right of it but descenders, of which the
+        label has none."""
+        for font, _ in CASES:
+            with self.subTest(font=font.name), tempfile.TemporaryDirectory() as directory:
+                pdf, _ = draw(directory, font)
+                image, _ = render(pdf)
+                dark = [
+                    (x, y)
+                    for x in range(530, 595)
+                    for y in range(620, 740)
+                    if max(pixel(image, x, y)) < 128
+                ]
+                self.assertTrue(dark)
+                self.assertGreaterEqual(min(x for x, _ in dark), 549)
+                self.assertLessEqual(max(x for x, _ in dark), 560)
+                self.assertGreaterEqual(min(y for _, y in dark), 639)
+                # Twelve characters at 12 pt are about 65 pt long.
+                self.assertGreater(max(y for _, y in dark), 690)
 
     def test_a_run_colour_stays_with_its_run(self):
         """The blue run is drawn in blue, and the next run, black, has no blue in it."""

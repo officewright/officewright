@@ -968,7 +968,8 @@ struct Repeats {
 }
 
 /// Header rows laid out: each band, the height of all with the border below the last,
-/// and what drawing them costs by [`drawn`].
+/// and what drawing them costs by [`drawn`], with the line below them
+/// ([`Prepared::header_line_cells`]).
 struct LaidHeader {
     bands: Vec<Drawn>,
     height: f64,
@@ -2536,6 +2537,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     };
                     laid.get_or_insert_with(|| prepared.lay_out(band, &mut context))
                 };
+                let above = if closing.is_some() {
+                    band.checked_sub(1)
+                } else {
+                    header.checked_sub(1).filter(|_| repeated)
+                };
+                prepared.put_under(current, above.and_then(|above| prepared.last_row(above)));
                 // The footnotes its cells reference take room from the piece.
                 let mut piece_room = room;
                 if cell_notes {
@@ -2691,7 +2698,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .iter()
             .flat_map(|band| &band.items)
             .map(drawn)
-            .fold(0, usize::saturating_add);
+            .fold(prepared.header_line_cells(), usize::saturating_add);
         repeats.laid = Some(LaidHeader {
             bands,
             height,
@@ -2732,6 +2739,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             repeats.too_tall = true;
             return Ok(false);
         }
+        // Past what table rows may draw again, the row is not measured under them either.
+        if repeats
+            .laid
+            .as_ref()
+            .is_some_and(|laid| laid.drawn > self.table_budget)
+        {
+            self.table_budget = 0;
+            self.report_header_rows_left_out();
+            return Ok(false);
+        }
         let values = self.field_values(section);
         let mut measured = tables::Measured::new();
         let mut context = Context {
@@ -2747,14 +2764,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // that stays on one page, and fits a page alone, is kept whole: below the header
         // rows, or on the page without them (a hypothesis until a Word render).
         let above = height - prepared.header_below();
-        let whole = (prepared.cant_split(band) && !next.started())
-            .then(|| prepared.whole_height(next))
-            .filter(|&whole| whole <= room);
-        let least = match whole {
-            Some(whole) => whole,
-            None => prepared.least(next),
+        prepared.put_under(next, None);
+        let whole =
+            prepared.cant_split(band) && !next.started() && prepared.whole_height(next) <= room;
+        prepared.put_under(next, prepared.last_row(header - 1));
+        let least = if whole {
+            prepared.whole_height(next)
+        } else {
+            prepared.least(next)
         };
         if above + least > room {
+            // The line below the header rows was found through their cells all the same.
+            self.table_budget = self
+                .table_budget
+                .saturating_sub(prepared.header_line_cells());
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
                 prepared.location(),
@@ -2765,7 +2788,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok(false);
         }
         let Some(bands) = self.copy_header(repeats) else {
-            self.report_header_rows_left_out();
             return Ok(false);
         };
         if repeats.page_field {
@@ -2788,11 +2810,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// still draw again; `None` past it.
     fn copy_header(&mut self, repeats: &Repeats) -> Option<Vec<Drawn>> {
         let laid = repeats.laid.as_ref()?;
-        if laid.drawn > self.table_budget {
-            self.table_budget = 0;
-            return None;
-        }
-        self.table_budget -= laid.drawn;
+        self.table_budget = self.table_budget.checked_sub(laid.drawn)?;
         self.headers_copied += 1;
         Some(laid.bands.clone())
     }
@@ -5332,6 +5350,571 @@ mod tests {
         });
         let counts: Vec<usize> = pages(&tall).iter().map(Vec::len).collect();
         assert_eq!(counts, [1, 1, 4, 8]);
+    }
+
+    #[test]
+    fn the_borders_below_repeated_header_rows_are_those_below_the_header_rows() {
+        // Double borders below a header row, all round the cells or only round the table:
+        // on page 2 they meet the borders of the header row repeated above them as on page 1
+        // they meet those of the header row, also where only the header row's cells have them,
+        // and at the top of a page without header rows they are the frame of what the page
+        // shows.
+        use crate::ir::{Border, BorderSide, BorderStyle, CellBorders, TableBorders};
+        let side =
+            |style| BorderSide::Line(Border::default().with_style(style).with_width(Pt(1.0)));
+        let (single, double) = (side(BorderStyle::Single), side(BorderStyle::Double));
+        let borders = |lines: &Page, below: f64| -> Vec<[f64; 4]> {
+            let mut lines: Vec<_> = lines
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Line(line) => {
+                        Some([line.from.x.0, line.from.y.0, line.to.x.0, line.to.y.0])
+                    }
+                    _ => None,
+                })
+                .filter(|[_, _, _, to]| *to < below)
+                .collect();
+            lines.sort_by(|a, b| a.partial_cmp(b).expect("numbers"));
+            lines
+        };
+        for (inside, own) in [(single, false), (double, false), (single, true)] {
+            let on_pages = |header: bool| {
+                let document = document(|style| {
+                    let framed = CellBorders::default()
+                        .with_top(double)
+                        .with_start(double)
+                        .with_bottom(double)
+                        .with_end(double);
+                    let row = |header| {
+                        let row = row_of(style, &[1, 1], false).with_header(header);
+                        let cells = row.cells().iter().map(|cell| {
+                            let borders = if own && header {
+                                framed
+                            } else {
+                                CellBorders::default()
+                            };
+                            cell.clone().with_borders(borders)
+                        });
+                        let cells: Vec<_> = cells.collect();
+                        row.with_cells(cells)
+                    };
+                    let rows = (0..12).map(|index| row(header && index == 0)).collect();
+                    let table = table_with(rows, 0.0);
+                    let outside = if own { single } else { double };
+                    let props = table.props().clone().with_borders(
+                        TableBorders::default()
+                            .with_top(outside)
+                            .with_start(outside)
+                            .with_bottom(outside)
+                            .with_end(outside)
+                            .with_inside_horizontal(inside)
+                            .with_inside_vertical(inside),
+                    );
+                    one_section(vec![table.with_props(props).into()])
+                });
+                laid(&document, 100).0.expect("pages").pages
+            };
+            // The header row and the row after it, on each page.
+            let pages = on_pages(true);
+            let first = borders(&pages[0], 60.0);
+            assert!(first.len() > 6, "{first:?}");
+            assert_eq!(borders(&pages[1], 60.0), first);
+            // Without header rows double borders at the top of page 2 are the frame's at the
+            // top of page 1.
+            if inside == double {
+                let pages = on_pages(false);
+                let first = borders(&pages[0], 60.0);
+                assert!(first.len() > 6, "{first:?}");
+                assert_eq!(borders(&pages[1], 60.0), first);
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_under_repeated_header_rows_is_the_page_under_the_header_rows() {
+        // A header row with a border below it 9 pt thick over shaded rows with none between
+        // them: page 2, with the header row repeated, is page 1 again before Word 2013,
+        // borders, shading, text and all, for rows of a line, whether pages may cut them or
+        // not, and for one row of many lines that two pages cut. So it is where every line of
+        // the rows has a footnote, but for the notes' numbers.
+        use crate::ir::{
+            Border, BorderSide, BorderStyle, CellBorders, ColorValue, NotePosition, Shading,
+        };
+        let below = Border::default()
+            .with_style(BorderStyle::Double)
+            .with_width(Pt(3.0));
+        let grey = ColorValue::Rgb(officewright_core::Color::rgb(200, 200, 200));
+        let shaded = |blocks: Vec<Block>| {
+            Cell::default()
+                .with_shading(Some(Shading::default().with_fill(grey)))
+                .with_blocks(blocks)
+        };
+        for (rows, count, whole) in [(30, 1, false), (30, 1, true), (1, 30, false)] {
+            for noted in [false, true] {
+                let document = with_notes_in(
+                    CompatMode::Word2010,
+                    setup(),
+                    NotePosition::PageBottom,
+                    Inline::separator,
+                    |document, style, mark| {
+                        // With notes, the room left on each page takes no line more.
+                        let after = if noted { 14.0 } else { 0.0 };
+                        let header = shaded(vec![lines(style, 1, spacing(0.0, after))])
+                            .with_borders(
+                                CellBorders::default().with_bottom(BorderSide::Line(below)),
+                            );
+                        let mut all = vec![Row::default().with_header(true).with_cells([header])];
+                        for _ in 0..rows {
+                            let line = |_| {
+                                let note = noted.then(|| {
+                                    footnote(document, (style, mark), 1, spacing(0.0, 0.0))
+                                });
+                                referencing(style, (0, 0), note.as_slice(), spacing(0.0, 0.0))
+                            };
+                            let text = (0..count).map(line).collect();
+                            all.push(
+                                Row::default()
+                                    .with_cant_split(whole)
+                                    .with_cells([shaded(text)]),
+                            );
+                        }
+                        vec![table_with(all, 0.0).into()]
+                    },
+                );
+                let pages = laid(&document, 100).0.expect("pages").pages;
+                assert!(pages.len() > 2, "{rows} {count} {noted}");
+                let drawn = |page: &Page| -> Vec<String> {
+                    let of = |item: &DisplayItem| match item {
+                        DisplayItem::Glyphs(run) if noted => format!("text at {:?}", run.origin),
+                        item => format!("{item:?}"),
+                    };
+                    page.items.iter().map(of).collect()
+                };
+                assert_eq!(drawn(&pages[1]), drawn(&pages[0]), "{rows} {count} {noted}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_word_2013_the_line_below_repeated_header_rows_takes_the_room_of_the_row_s_own() {
+        // Word's renders of `E-table-style-header-rows-3-on`, `-off` and `-14`: on page 2 the
+        // line of 3 pt below the header rows stands under them again, but in mode 15 the row
+        // after them starts where it would below a line of its own, here of 1 pt, and before
+        // it where it does on page 1.
+        use crate::ir::{Border, BorderSide, CellBorders};
+        let drawn = |mode: CompatMode| {
+            let document = with_notes_in(
+                mode,
+                setup(),
+                crate::ir::NotePosition::PageBottom,
+                Inline::separator,
+                |_, style, _| {
+                    let thick = BorderSide::Line(Border::default().with_width(Pt(3.0)));
+                    let header = Cell::default()
+                        .with_borders(CellBorders::default().with_bottom(thick))
+                        .with_blocks([lines(style, 1, spacing(0.0, 0.0))]);
+                    let mut rows = vec![Row::default().with_header(true).with_cells([header])];
+                    rows.extend((0..12).map(|_| row_of(style, &[1], false)));
+                    vec![table_with(rows, 1.0).into()]
+                },
+            );
+            let pages = laid(&document, 10).0.expect("pages").pages;
+            // The baselines of the first three rows, and the lines across between them.
+            [0, 1].map(|page: usize| {
+                let mut texts = Vec::new();
+                let mut across = Vec::new();
+                for item in &pages[page].items {
+                    match item {
+                        DisplayItem::Glyphs(run) => texts.push(run.origin.y.0),
+                        DisplayItem::Line(line) if line.from.y == line.to.y => {
+                            across.push((line.from.y.0, line.width.0));
+                        }
+                        _ => {}
+                    }
+                }
+                texts.truncate(3);
+                across.truncate(3);
+                (texts, across)
+            })
+        };
+        // From the body's top at 20: a line of 1 pt, a row of 20, the line of 3 pt, ...
+        let first = (
+            vec![37.0, 60.0, 81.0],
+            vec![(20.5, 1.0), (42.5, 3.0), (64.5, 1.0)],
+        );
+        assert_eq!(drawn(CompatMode::Word2010), [first.clone(), first.clone()]);
+        let second = (
+            vec![37.0, 58.0, 79.0],
+            vec![(20.5, 1.0), (42.5, 3.0), (62.5, 1.0)],
+        );
+        assert_eq!(drawn(CompatMode::Word2013), [first, second]);
+    }
+
+    /// The lines across at the top of page 2 of a table of one column in `mode`, each with its
+    /// middle and width: a header row over `row(index)` for 12 rows, `below` the header row's
+    /// bottom border.
+    fn lines_under_repeated_header(
+        mode: CompatMode,
+        below: crate::ir::BorderSide,
+        row: impl Fn(RunStyleId, usize) -> Row,
+    ) -> Vec<(f64, f64)> {
+        use crate::ir::CellBorders;
+        let document = with_notes_in(
+            mode,
+            setup(),
+            crate::ir::NotePosition::PageBottom,
+            Inline::separator,
+            |_, style, _| {
+                let header = Cell::default()
+                    .with_borders(CellBorders::default().with_bottom(below))
+                    .with_blocks([lines(style, 1, spacing(0.0, 0.0))]);
+                let mut rows = vec![Row::default().with_header(true).with_cells([header])];
+                rows.extend((0..12).map(|index| row(style, index)));
+                vec![table_with(rows, 0.0).into()]
+            },
+        );
+        let pages = laid(&document, 10).0.expect("pages").pages;
+        let across = pages[1].items.iter().filter_map(|item| match item {
+            DisplayItem::Line(line) if line.from.y == line.to.y => {
+                Some((line.from.y.0, line.width.0))
+            }
+            _ => None,
+        });
+        across.collect()
+    }
+
+    #[test]
+    fn a_row_keeps_its_own_border_under_repeated_header_rows_that_have_none() {
+        // Rows with a line of 1 pt above them, but for the first after the header row: below
+        // the header row, which has no border, page 1 shows no line, but page 2 the one of the
+        // row there. Of two lines the thicker stands there, as between any two rows.
+        use crate::ir::{Border, BorderSide, CellBorders};
+        let line = |width| BorderSide::Line(Border::default().with_width(Pt(width)));
+        let row =
+            |style, index| {
+                let borders = if index == 0 {
+                    CellBorders::default()
+                } else {
+                    CellBorders::default().with_top(line(1.0))
+                };
+                Row::default().with_cells([Cell::default()
+                    .with_borders(borders)
+                    .with_blocks([lines(style, 1, spacing(0.0, 0.0))])])
+            };
+        for mode in [CompatMode::Word2010, CompatMode::Word2013] {
+            for (below, width) in [
+                (BorderSide::Inherit, 1.0),
+                (line(0.5), 1.0),
+                (line(3.0), 3.0),
+            ] {
+                // The header row, of a line, is from 20 to 40.
+                let first = lines_under_repeated_header(mode, below, row)[0];
+                assert_eq!(first, (40.0 + width / 2.0, width), "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_of_exact_height_keeps_it_under_repeated_header_rows() {
+        // Rows of exactly 20 pt with lines of 1 pt between them, below a header row with one
+        // of 3 pt: the height runs from the top of the line above a row to the top of the next
+        // line, also where the line above it is the header row's.
+        use crate::ir::{Border, BorderSide, CellBorders, RowHeight};
+        let line = |width| BorderSide::Line(Border::default().with_width(Pt(width)));
+        let row = |style, _| {
+            Row::default()
+                .with_height(RowHeight::Exact(Pt(20.0)))
+                .with_cells([Cell::default()
+                    .with_borders(CellBorders::default().with_top(line(1.0)))
+                    .with_blocks([lines(style, 1, spacing(0.0, 0.0))])])
+        };
+        for mode in [CompatMode::Word2010, CompatMode::Word2013] {
+            let across = lines_under_repeated_header(mode, line(3.0), row);
+            assert_eq!(
+                across[..3],
+                [(41.5, 3.0), (60.5, 1.0), (80.5, 1.0)],
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cut_row_under_repeated_header_rows_is_drawn_as_one_right_below_them_in_the_table() {
+        // A shaded row cut over pages, below header rows with a double border of 3 pt, its
+        // own of 1 pt. Page 2 has the same lines and shading whether the row is right below
+        // the header row in the table, where the double border is its own, or below another
+        // row: also where it is drawn down to the page's bottom to fill its least height.
+        use crate::ir::{Border, BorderSide, BorderStyle, CellBorders, ColorValue, Shading};
+        let double = Border::default()
+            .with_style(BorderStyle::Double)
+            .with_width(Pt(3.0));
+        let single = Border::default().with_width(Pt(1.0));
+        let grey = ColorValue::Rgb(officewright_core::Color::rgb(200, 200, 200));
+        let cell = |style, count, borders| {
+            Cell::default()
+                .with_shading(Some(Shading::default().with_fill(grey)))
+                .with_borders(borders)
+                .with_blocks([lines(style, count, spacing(0.0, 0.0))])
+        };
+        for (count, height) in [(30, RowHeight::Auto), (10, RowHeight::AtLeast(Pt(400.0)))] {
+            let drawn = |between: bool| {
+                let document = with_notes_in(
+                    CompatMode::Word2010,
+                    setup(),
+                    crate::ir::NotePosition::PageBottom,
+                    Inline::separator,
+                    |_, style, _| {
+                        let below = CellBorders::default().with_bottom(BorderSide::Line(double));
+                        let own = CellBorders::default().with_top(BorderSide::Line(single));
+                        let header = Row::default().with_header(true);
+                        let mut rows = vec![header.with_cells([cell(style, 1, below)])];
+                        if between {
+                            rows.push(Row::default().with_cells([cell(style, 1, own)]));
+                        }
+                        let cut = Row::default().with_height(height);
+                        rows.push(cut.with_cells([cell(style, count, own)]));
+                        vec![table_with(rows, 0.0).into()]
+                    },
+                );
+                let pages = laid(&document, 10).0.expect("pages").pages;
+                let shapes = pages[1]
+                    .items
+                    .iter()
+                    .filter(|item| matches!(item, DisplayItem::Line(_) | DisplayItem::Rect { .. }));
+                shapes.map(|item| format!("{item:?}")).collect::<Vec<_>>()
+            };
+            let right_below = drawn(false);
+            assert!(right_below.len() > 3, "{right_below:?}");
+            assert_eq!(drawn(true), right_below, "{count}");
+        }
+    }
+
+    #[test]
+    fn the_line_below_header_rows_counts_in_the_room_they_leave_the_row_after_them() {
+        // Rows that stay on one page, each 138 pt high between lines of 1 pt, below a header
+        // row of 20 pt: on a page of 160 pt the header row stands above each with a line of
+        // 1 pt below it, but with one of 3 pt they leave the row no room.
+        use crate::ir::{Border, BorderSide, CellBorders};
+        let line = |width| BorderSide::Line(Border::default().with_width(Pt(width)));
+        for (width, copied) in [(1.0, 2), (3.0, 0)] {
+            let document = with_notes_in(
+                CompatMode::Word2010,
+                setup(),
+                crate::ir::NotePosition::PageBottom,
+                Inline::separator,
+                |_, style, _| {
+                    let header = Cell::default()
+                        .with_borders(CellBorders::default().with_bottom(line(width)))
+                        .with_blocks([lines(style, 1, spacing(0.0, 0.0))]);
+                    let own = CellBorders::default()
+                        .with_top(line(1.0))
+                        .with_bottom(line(1.0));
+                    let row =
+                        |_| {
+                            Row::default()
+                                .with_cant_split(true)
+                                .with_cells([Cell::default()
+                                    .with_borders(own)
+                                    .with_blocks([lines(style, 6, spacing(0.0, 18.0))])])
+                        };
+                    let mut rows = vec![Row::default().with_header(true).with_cells([header])];
+                    rows.extend((0..3).map(row));
+                    vec![table_with(rows, 0.0).into()]
+                },
+            );
+            let book = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let laid = paginate_with(
+                &document,
+                &mut fonts,
+                &mut shaper,
+                100,
+                (MAX_FRAME_DRAWN, MAX_FRAME_LAID, tables::MAX_TABLE_REDRAWN),
+                Vec::new,
+            )
+            .expect("pages");
+            let noted = messages(&fonts.into_report())
+                .iter()
+                .any(|message| message.starts_with("table header rows are not repeated on a page"));
+            assert_eq!(
+                (laid.headers_copied, noted),
+                (copied, copied == 0),
+                "{width}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_line_below_repeated_header_rows_is_worked_out_once_a_page_within_the_budget() {
+        // Header rows of ten empty cells, which draw nothing. Finding the line below them
+        // goes through their cells, so that is done once for each page that repeats them,
+        // also where the row below has many cells and is cut, and their cells count in what
+        // table rows may draw again: past it nothing is worked out any more.
+        let laid = |cut: bool, budget: usize| {
+            let document = document(|style| {
+                let mut rows = vec![row_of(style, &[0; 10], false).with_header(true)];
+                rows.push(row_of(style, &[1], false));
+                if cut {
+                    rows.push(row_of(style, &[30; 10], false));
+                } else {
+                    rows.extend((0..30).map(|_| row_of(style, &[1], false)));
+                }
+                one_section(vec![table_with(rows, 0.0).into()])
+            });
+            let book = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            tables::HEADER_LINES.with(|lines| lines.set(0));
+            let laid = paginate_with(
+                &document,
+                &mut fonts,
+                &mut shaper,
+                100,
+                (MAX_FRAME_DRAWN, MAX_FRAME_LAID, budget),
+                Vec::new,
+            )
+            .expect("pages");
+            let noted = messages(&fonts.into_report())
+                .iter()
+                .any(|message| message.starts_with("table header rows are not repeated past"));
+            let found = tables::HEADER_LINES.with(std::cell::Cell::get);
+            (laid.sink.len(), laid.headers_copied, found, noted)
+        };
+        for cut in [false, true] {
+            assert_eq!(
+                laid(cut, tables::MAX_TABLE_REDRAWN),
+                (5, 4, 4, false),
+                "{cut}"
+            );
+        }
+        // Two pages of ten cells each, also where the budget holds them exactly.
+        for budget in [20, 29] {
+            let (_, copied, found, noted) = laid(false, budget);
+            assert_eq!((copied, found, noted), (2, 2, true), "{budget}");
+        }
+    }
+
+    #[test]
+    fn header_rows_that_leave_the_next_row_no_room_count_in_the_budget_too() {
+        use crate::ir::RowHeight;
+        // A header row of ten empty cells, 120 pt high, fits a page of 160 alone but not
+        // with a row of 60 pt: it is repeated nowhere. Finding that goes through its cells
+        // on every page, so they count in what table rows may draw again.
+        let laid = |budget: usize| {
+            let document = document(|style| {
+                let header = row_of(style, &[0; 10], false)
+                    .with_header(true)
+                    .with_height(RowHeight::Exact(Pt(120.0)));
+                let row = |_| row_of(style, &[1], false).with_height(RowHeight::Exact(Pt(60.0)));
+                let mut rows = vec![header];
+                rows.extend((0..12).map(row));
+                one_section(vec![table_with(rows, 0.0).into()])
+            });
+            let book = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            tables::HEADER_LINES.with(|lines| lines.set(0));
+            let laid = paginate_with(
+                &document,
+                &mut fonts,
+                &mut shaper,
+                100,
+                (MAX_FRAME_DRAWN, MAX_FRAME_LAID, budget),
+                Vec::new,
+            )
+            .expect("pages");
+            let messages = messages(&fonts.into_report());
+            let past = messages
+                .iter()
+                .any(|message| message.starts_with("table header rows are not repeated past"));
+            let found = tables::HEADER_LINES.with(std::cell::Cell::get);
+            (laid.sink.len(), laid.headers_copied, found, past)
+        };
+        assert_eq!(laid(tables::MAX_TABLE_REDRAWN), (7, 0, 5, false));
+        // Two pages of ten cells each; on the first of them the row is the one under the
+        // header row in the table, whose line is that of the two rows as they are.
+        assert_eq!(laid(29), (7, 0, 1, true));
+    }
+
+    #[test]
+    fn past_the_budget_no_later_table_repeats_its_header_rows() {
+        // A table with a header row of ten cells, then one with a header row of one, which
+        // what is left of a budget of 15 would still draw. Once a header row is left out,
+        // nothing of the budget is left.
+        let document = document(|style| {
+            let table = |cells: usize| -> Block {
+                let header = row_of(style, &vec![0; cells], false).with_header(true);
+                let mut rows = vec![header];
+                rows.extend((0..30).map(|_| row_of(style, &[1], false)));
+                table_with(rows, 0.0).into()
+            };
+            one_section(vec![table(10), table(1)])
+        });
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let laid = paginate_with(
+            &document,
+            &mut fonts,
+            &mut shaper,
+            100,
+            (MAX_FRAME_DRAWN, MAX_FRAME_LAID, 15),
+            Vec::new,
+        )
+        .expect("pages");
+        assert_eq!(laid.headers_copied, 1);
+    }
+
+    #[test]
+    fn the_room_below_two_header_rows_is_that_below_the_last() {
+        // Header rows of 20 pt, the first with a line of 1 pt below it, over rows that stay
+        // on one page and leave room for a line of 1 pt below the last header row, not for
+        // one of 3 pt.
+        use crate::ir::{Border, BorderSide, CellBorders};
+        let line = |width| BorderSide::Line(Border::default().with_width(Pt(width)));
+        for (width, copied) in [(1.0, 2), (3.0, 0)] {
+            let document = document_in(CompatMode::Word2010, |style| {
+                let cell = |borders, count, after| {
+                    Cell::default().with_borders(borders).with_blocks([lines(
+                        style,
+                        count,
+                        spacing(0.0, after),
+                    )])
+                };
+                let below = |width| CellBorders::default().with_bottom(line(width));
+                let own = CellBorders::default()
+                    .with_top(line(1.0))
+                    .with_bottom(line(1.0));
+                let header = |width| {
+                    Row::default()
+                        .with_header(true)
+                        .with_cells([cell(below(width), 1, 0.0)])
+                };
+                let row = |_| {
+                    Row::default()
+                        .with_cant_split(true)
+                        .with_cells([cell(own, 5, 16.0)])
+                };
+                let mut rows = vec![header(1.0), header(width)];
+                rows.extend((0..3).map(row));
+                one_section(vec![table_with(rows, 0.0).into()])
+            });
+            let book = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let laid = paginate_with(
+                &document,
+                &mut fonts,
+                &mut shaper,
+                100,
+                (MAX_FRAME_DRAWN, MAX_FRAME_LAID, tables::MAX_TABLE_REDRAWN),
+                Vec::new,
+            )
+            .expect("pages");
+            assert_eq!(laid.headers_copied, copied, "{width}");
+        }
     }
 
     #[test]
@@ -8680,8 +9263,14 @@ mod tests {
                 .map(|run| (run.origin.x.0, run.clusters.len()))
                 .collect::<Vec<_>>()
         };
-        for nested in [false, true] {
-            for (start, expected) in [(0.0, (24.0, 6)), (7.0, (30.0, 7))] {
+        // The text of a nested table's cell starts a cell margin, 5.4 pt, farther in, since no
+        // mode pulls a nested table out by that margin: six cells from 30, and from 36.
+        let cases = [
+            (false, [(0.0, (24.0, 6)), (7.0, (30.0, 7))]),
+            (true, [(0.0, (30.0, 6)), (7.0, (36.0, 6))]),
+        ];
+        for (nested, places) in cases {
+            for (start, expected) in places {
                 assert_eq!(leaders(start, nested, true), [expected], "nested: {nested}");
                 // In a header row, which is drawn again on each page the table goes on to.
                 let repeated = leaders(start, nested, false);
@@ -13796,6 +14385,27 @@ mod tests {
                 "line 150 40 150 100 1",
             ]
         );
+        // A double outline is as wide as all its strokes together, and drawn as one line.
+        let doubled = document(|style| {
+            let outline = Border::default()
+                .with_style(crate::ir::BorderStyle::Double)
+                .with_width(Pt(6.0));
+            let text_box = text_box(Vec::new()).with_outline(Some(outline));
+            one_section(vec![holding(
+                style,
+                vec![floating_box(text_box, (100.0, 60.0), (50.0, 40.0))],
+            )])
+        });
+        let (pages, _) = laid(&doubled, 10);
+        assert_eq!(
+            drawing(&pages.expect("pages").pages[0]),
+            [
+                "line 47 40 153 40 6",
+                "line 47 100 153 100 6",
+                "line 50 40 50 100 6",
+                "line 150 40 150 100 6",
+            ]
+        );
         // Automatic text is white on a dark fill, as on dark shading.
         let dark = document(|style| {
             let text_box = text_box(vec![text_paragraph(style, "Á", spacing(0.0, 0.0))])
@@ -14511,8 +15121,8 @@ mod tests {
             [
                 "text A1 20 36".to_owned(),
                 format!("line 20 153.75 {end} 153.75 0.5"),
-                "text 1 20 173".to_owned(),
-                "text N 23.25 176".to_owned(),
+                "text 1 20 172.5".to_owned(),
+                "text N 23 176".to_owned(),
             ]
         };
         let newer = CompatMode::Word2013;
@@ -14764,7 +15374,6 @@ mod tests {
             .map(separators_and_texts)
             .collect();
         let text = |text: &str, y: f64| (text.to_owned(), y);
-        let raised = |line: f64| line - 3.0;
         assert_eq!(
             pages,
             [
@@ -14806,10 +15415,10 @@ mod tests {
         (text.to_owned(), y)
     }
 
-    /// The baseline of a note's number in a line whose baseline is at `line`: 3 pt above
+    /// The baseline of a note's number in a line whose baseline is at `line`: 3.5 pt above
     /// it, the rise of a superscript of the test font at 10 pt (`display::rise_at`).
     fn raised(line: f64) -> f64 {
-        line - 3.0
+        line - 3.5
     }
 
     #[test]

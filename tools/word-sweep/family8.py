@@ -11,6 +11,7 @@ Series (params["series"]):
 Every length in params is in twips (1/20 pt) unless its name says otherwise.
 """
 
+import sweep
 from sweep import Group, Page, case, rules
 
 NUMBER = 8
@@ -769,3 +770,25 @@ def measure(params: dict, pages: list[Page]) -> dict:
         out["first_left"] = first["left"] or []
         out["first_right"] = first["right"] or []
     return out
+
+
+def _parted(measured: dict) -> tuple[dict, list]:
+    """What was measured without the right ends of the lines of text, and those ends."""
+    ends = []
+
+    def without_ends(line: list) -> list:
+        ends.append(line[2::2])
+        return line[:1] + line[1::2]
+
+    rest = dict(measured, lines=[[without_ends(line) for line in page]
+                                 for page in measured["lines"]])
+    for side in ("first_left", "first_right"):
+        if side in rest:
+            rest[side] = without_ends(rest[side])
+    return rest, ends
+
+
+def agree(a: dict, b: dict) -> bool:
+    """Whether two copies measured the same: the right ends of lines drift in the PDF."""
+    (rest_a, ends_a), (rest_b, ends_b) = _parted(a), _parted(b)
+    return sweep.agree(rest_a, rest_b) and sweep.agree(ends_a, ends_b, sweep.ALONG_LINE)
