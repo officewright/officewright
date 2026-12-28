@@ -5314,6 +5314,11 @@ mod tests {
         }]
     }
 
+    /// How far down each line of `layout` goes to get below what floats there.
+    fn ways_down(layout: &ParagraphLayout) -> Vec<f64> {
+        layout.lines.iter().map(|line| line.above.0).collect()
+    }
+
     /// Where each part of `line` starts and ends: its first piece's start and its last
     /// piece's end that does not hang.
     fn part_extents(line: &Line) -> Vec<(f64, f64)> {
@@ -5453,6 +5458,7 @@ mod tests {
         let (layout, messages) = lay_around(make, &object, Vec::new());
         let extents: Vec<_> = layout.lines.iter().map(part_extents).collect();
         assert_eq!(extents, [vec![(0.0, 120.0)]]);
+        assert_eq!(ways_down(&layout), [100.0]);
         assert!(messages.is_empty(), "{messages:?}");
         // Two objects, from 100 to 120 and from 140 to 160, leave a part of 20 pt between
         // them: after 3 words in the left part, the fourth does not fit there, and goes
@@ -5589,6 +5595,7 @@ mod tests {
         assert_eq!(part_extents(first), [(0.0, 24.0)]);
         let second = layout.lines.get(1).expect("a second line");
         assert_eq!(part_extents(second), [(0.0, 146.5)]);
+        assert_eq!(ways_down(&layout), [0.0, 100.0 - first.height.0]);
         assert!(!first.overflow);
         assert!(messages.is_empty(), "{messages:?}");
     }
@@ -6294,6 +6301,7 @@ mod tests {
         let (layout, _) = lay_around(make, &object_in_the_middle(), Vec::new());
         let parts: Vec<_> = layout.lines.iter().map(part_extents).collect();
         assert_eq!(parts, [vec![(0.0, 120.0)]]);
+        assert_eq!(ways_down(&layout), [100.0]);
     }
 
     #[test]

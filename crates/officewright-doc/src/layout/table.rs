@@ -920,10 +920,6 @@ fn position(position: &TablePosition, overlap: Option<TableOverlap>) -> ir::Tabl
             }),
         ),
     };
-    // Without a distance at a side Word still keeps text 10 twips from the table (the
-    // Word sweep, floating tables, rule b.6). Whether that is the width of the border is
-    // open: every case there has a border of 10 twips.
-    let beside = |distance: Option<Pt>| distance.filter(|at| at.0 > 0.0).unwrap_or(Pt(0.5));
     ir::TablePosition::default()
         .with_horizontal(across)
         .with_vertical(
@@ -933,11 +929,15 @@ fn position(position: &TablePosition, overlap: Option<TableOverlap>) -> ir::Tabl
         )
         .with_distances(
             ir::Insets::default()
-                .with_left(beside(position.left_from_text()))
+                .with_left(position.left_from_text().unwrap_or_default())
                 .with_top(position.top_from_text().unwrap_or_default())
-                .with_right(beside(position.right_from_text()))
+                .with_right(position.right_from_text().unwrap_or_default())
                 .with_bottom(position.bottom_from_text().unwrap_or_default()),
         )
+        // Without a distance at a side Word still keeps text 10 twips from the table (the
+        // Word sweep, floating tables, rule b.6). Whether that is the width of the border is
+        // open: every case there has a border of 10 twips.
+        .with_text_gap(Pt(0.5))
         .with_allow_overlap(overlap != Some(TableOverlap::Never))
 }
 

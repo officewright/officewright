@@ -84,7 +84,7 @@ use officewright_core::Pt;
 
 use std::sync::Arc;
 
-use crate::ir::{AnchoredObject, Insets, Wrap, WrapSide};
+use crate::ir::{AnchoredObject, TablePosition, Wrap, WrapSide};
 
 /// Lengths closer than this are equal: a line that reaches a band only by rounding does
 /// not meet it.
@@ -330,16 +330,29 @@ impl Exclusion {
     }
 
     /// What a floating table keeps text out of, across the page from `left` to `right` and
-    /// down it from `top` to `bottom`, with its `distances` from the text at each side: text
-    /// goes on at both its sides, as beside an object wrapped square (Word's render of
+    /// down it from `top` to `bottom`, with the distances from the text that its `position`
+    /// gives, at a side without one its [`text_gap`](TablePosition::text_gap): text goes on at
+    /// both its sides, as beside an object wrapped square (Word's render of
     /// `E-table-float-center-margins`).
     pub(crate) fn around_table(
         (left, right): (f64, f64),
         (top, bottom): (f64, f64),
-        distances: Insets,
+        position: &TablePosition,
     ) -> Self {
+        let distances = position.distances();
+        let beside = |distance: Pt| {
+            if distance.0 > 0.0 {
+                distance.0
+            } else {
+                position.text_gap().0
+            }
+        };
         let (top, bottom) = band(top - distances.top().0, bottom + distances.bottom().0, top);
-        let (left, right) = band(left - distances.left().0, right + distances.right().0, left);
+        let (left, right) = (
+            left - beside(distances.left()),
+            right + beside(distances.right()),
+        );
+        let (left, right) = band(left, right, left);
         Self {
             top,
             bottom,

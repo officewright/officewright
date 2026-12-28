@@ -874,6 +874,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // Endnotes may go lower than the body without footnotes under them (`bottom_of`).
         let lowest = self.body_bottom()? - self.notice_room();
         let bottom = self.notes_bottom()?;
+        let beside = self.cut_tables_end();
         let Some(held) = self.area_notes() else {
             return Ok((0, false));
         };
@@ -929,7 +930,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     defer: false,
                     force: false,
                 };
-                let room = bottom - y - below;
+                let room = bottom - (y + below).max(beside);
                 match self.plan(tail.clone(), waiting, room, section, rules)? {
                     Some(plan) if plan.notes.iter().all(PageNote::ends) => tail = plan.tail,
                     Some(_) => return Ok((last - first, breaks)),
@@ -1446,7 +1447,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             }));
         }
         let bottom = self.notes_bottom()? - top;
-        let Some(plan) = self.notes_plan(notes.clone(), bottom - trial.room(), section)? else {
+        let under = trial.room().max(self.cut_tables_end() - top);
+        let Some(plan) = self.notes_plan(notes.clone(), bottom - under, section)? else {
             return Ok(None);
         };
         // The first note that does not end on the page is cut, and those after it go
@@ -1522,8 +1524,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 
     /// Puts on the current page `notes`, footnotes of section `section` that no page
-    /// holds yet, referenced by what ends at `end`: whole where they fit, else cut or
-    /// wholly on the next page.
+    /// holds yet, referenced by what ends at `end`: whole where they fit below it and the
+    /// last rows of a cut table it is beside, else cut or wholly on the next page.
     pub(super) fn put_footnotes(
         &mut self,
         notes: Vec<NoteId>,
@@ -1534,7 +1536,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok(());
         }
         let waiting = self.waiting(notes, section)?;
-        let room = self.notes_bottom()? - end;
+        let room = self.notes_bottom()? - end.max(self.cut_tables_end());
         let tail = self.area_notes().and_then(AreaNotes::tail);
         let rules = Rules {
             defer: true,

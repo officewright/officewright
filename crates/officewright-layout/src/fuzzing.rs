@@ -1437,6 +1437,19 @@ pub fn paginate(
     })
 }
 
+/// Whether `flowed` is a table whose position is measured down from its paragraph.
+fn down_from_text(flowed: &crate::pages::Flowed<'_>) -> bool {
+    use crate::ir::{VerticalPlacement, VerticalReference};
+    let position = flowed
+        .table()
+        .and_then(|(table, _)| table.props().position());
+    position.is_some_and(|position| {
+        let down = position.vertical();
+        down.relative_to() == VerticalReference::Paragraph
+            && matches!(down.placement(), VerticalPlacement::Offset(y) if y.0 >= 0.0)
+    })
+}
+
 /// Lays out `document` on pages, at most `max_pages`, and checks what the rest of the
 /// layout relies on:
 /// - there is a page, and no more than one a line, besides a blank page and a page
@@ -1599,9 +1612,12 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
             if !top.is_finite() || !end.is_finite() {
                 return Err(format!("page {number}: a fragment at {top}"));
             }
-            // A cut floating table starts at its position, and the paragraph after it goes
+            // A cut floating table starts at its position, which may be over the text above
+            // unless it is measured down from its paragraph, and the paragraph after it goes
             // beside its last piece.
-            if top < bottom - 1e-6 && !fragment.beside {
+            let below_text = fragment.lines.start == 0
+                && flow.get(fragment.paragraph).is_some_and(down_from_text);
+            if top < bottom - 1e-6 && (!fragment.beside || below_text) {
                 return Err(format!(
                     "page {number}: a fragment at {top} overlaps the one above"
                 ));
