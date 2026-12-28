@@ -422,10 +422,12 @@ impl Resolution {
     }
 
     /// Whether the lines of [`line_height`](Self::line_height) are those of a font for East
-    /// Asian text. Such a font has the East Asian characters of its text itself, so a caller
-    /// that sets lines puts all the text of the family on these. Word draws the East Asian
-    /// characters of text in any other font, such as Georgia, in another one, whose lines they
-    /// are on. `false` where there is no line height.
+    /// Asian text. Such a font has the East Asian characters of its language itself, so a
+    /// caller that sets lines puts all the text of the family on these; that a character the
+    /// font lacks, which Word draws in another one, such as Hangul in Microsoft YaHei, is on
+    /// them too is a hypothesis. The East Asian characters of text in any other font, such as
+    /// Georgia, Word draws in another one, whose lines they are on. `false` where there is no
+    /// line height.
     ///
     /// ```
     /// use officewright_font::{FontBook, FontOrigin, FontRequest};
@@ -812,7 +814,8 @@ const LINE_HEIGHTS: [MeasuredLine; 32] = [
     // numbers of the row seven are a dot off and the others on it. The last four lines are
     // 18.0 pt apart each, 1.714 em.
     MeasuredLine::new("microsoft yahei", "Microsoft YaHei", 17150, 12560).also("微软雅黑"),
-    // 1.3614 to 1.3625 em.
+    // 1.3614 to 1.3625 em, in the TrueType build, which the sweep had. Word sets the lines of
+    // the CFF build further apart, 1.519 em (`E-line-fonts`).
     MeasuredLine::new("noto sans", "Noto Sans", 13620, 10687),
     // 1.3490 to 1.3496 em.
     MeasuredLine::new("palatino linotype", "Palatino Linotype", 13493, 10499),

@@ -69,7 +69,8 @@ impl Choice {
     /// This choice for text of the font of `asked`, which this one draws in `cell`: on the
     /// lines of that font where it is an East Asian one the layout lacks, and on the common
     /// line of such fonts where it is another, whose East Asian text Word draws in a font of
-    /// its own choice.
+    /// its own choice. That a character the East Asian font lacks in Word is on that font's
+    /// lines too is a hypothesis.
     pub(crate) fn in_cell(self, cell: Option<Cell>, asked: Self) -> Self {
         let line_height = match cell {
             None => self.line_height,
