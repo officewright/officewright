@@ -92,9 +92,13 @@ crates/
                         officewright-pdf allows; past that the rest of a picture stays in the
                         PDF, hidden, and is reported (not yet: what a crop cuts off a JPEG image
                         that is damaged or of a rare kind stays in the PDF, hidden, and is
-                        reported, turned and mirrored EMF and WMF pictures are drawn upright, and
-                        text leaves a picture turned by a quarter the room of its upright
-                        frame, each reported), EMF and
+                        reported, and turned and mirrored EMF and WMF pictures are drawn upright,
+                        in the room of that frame, each reported), a picture turned by about a
+                        quarter taking the room of its turned frame in its line and from the text
+                        around it, as Word gives it in the modes of Word 2010 and later (from
+                        which angle on, and that it takes that of its upright frame in older
+                        modes, are hypotheses, the second reported where the turned frame reaches
+                        past that room), EMF and
                         WMF pictures as the vector graphics officewright-metafile reads in them,
                         their lines and shapes cut at the edge of what shows, and of their text
                         only the letters whose ink shows in part, so that of what the crop, the
@@ -114,7 +118,8 @@ crates/
                         and floating pictures where they are anchored (stacked behind or in
                         front of the text, the body's lines from the anchor paragraph on going
                         around those of the body that wrap text: square around the frame,
-                        tight around the wrap polygon from its leftmost to its rightmost point
+                        tight around the wrap polygon, turned with its picture, from its
+                        leftmost to its rightmost point
                         and through into its openings too (around the frame without a
                         polygon, for lines, and past 1024 outline points on a page), on
                         each side the object allows that leaves them room, a
@@ -124,7 +129,10 @@ crates/
                         footnotes, and the objects of headers, footers and footnotes, their
                         floating tables included) and text boxes,
                         inline or floating, with their paragraphs (insets, anchoring down the box,
-                        fill and outline), lines across their frames, inline or floating, in
+                        fill and outline, the frame as tall as its text where the document fits
+                        it, and text taller than any other cut off, as Word does both, at the
+                        bottom inset, but not in a box whose text is laid out in another way than
+                        Word's, such as vertical text), lines across their frames, inline or floating, in
                         DrawingML's preset dashes, and horizontal rules with bevelled edges, the
                         check boxes of legacy forms, each in its line as a character of its
                         size, the numbers of the references of footnotes and

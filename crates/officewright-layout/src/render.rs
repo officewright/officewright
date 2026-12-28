@@ -16,6 +16,7 @@ use self::images::{Cropped, Images};
 use self::turn::Turn;
 use crate::display::{
     DisplayItem, DrawnGlyph, GlyphItem, ImageItem, LineItem, LineStyle, Point, UnderlineDashes,
+    drawn_upright,
 };
 use crate::error::{Error, Result};
 use crate::fonts::Fonts;
@@ -903,9 +904,8 @@ impl Painter<'_, '_, '_> {
             .document
             .image(item.image)
             .filter(|data| matches!(data.format(), ImageFormat::Emf | ImageFormat::Wmf));
-        // Vector graphics are drawn upright.
         let asked = Turn::of(item, frame);
-        let turn = asked.filter(|_| metafile.is_none());
+        let turn = asked.filter(|_| !drawn_upright(self.document, item.image));
         // The part of the upright frame on the page, and that of the frame as it is drawn:
         // `None` also for one that only touches the page.
         let visible = page.clip(left, bottom, width, height);
@@ -3233,6 +3233,21 @@ mod tests {
             ..picture(emf, -45.0, 90.0, 40.0, 60.0)
         };
         assert_eq!(turned(&document, past), (vec![], vec![]));
+        // The grey box of one that cannot be read is upright too.
+        let broken = document.add_image(crate::ir::ImageData::new(ImageFormat::Wmf, vec![1, 2, 3]));
+        let boxed = |rotation: f64| {
+            let item = ImageItem {
+                rotation,
+                ..picture(broken, 10.0, 20.0, 40.0, 20.0)
+            };
+            let items = [DisplayItem::Image(item)];
+            let (drawn, report) = painted(&document, crate::testing::minimal(), &items);
+            let said = messages(&report).iter().any(|it| it == said);
+            (format!("{:?}", fills(&drawn)), drawn.len(), said)
+        };
+        let (upright, count, _) = boxed(0.0);
+        assert_eq!(count, 1);
+        assert_eq!(boxed(90.0), (upright, 1, true));
     }
 
     #[test]

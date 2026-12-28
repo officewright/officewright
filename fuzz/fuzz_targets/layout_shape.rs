@@ -46,7 +46,7 @@ use officewright_layout::ir::{
     PositionTab, PositionTabAlignment, PositionTabBase, Row, RowHeight, RunFonts, RunStyle,
     RunStyleId, Section, SectionStart, Shape, ShapeGeometry, ShapeLine, Size, Spacing, Suffix,
     TabKind, TabStop, Table, TableBorders, TablePosition, TableProps, TextBox, TextBoxAnchor,
-    VerticalAnchor, VerticalPlacement, VerticalReference, Wrap, WrapSide,
+    TextBoxFit, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap, WrapSide,
 };
 
 const FAMILIES: [&str; 8] = [
@@ -159,7 +159,8 @@ fn floating_table(bytes: &[u8], style: RunStyleId) -> Table {
 }
 
 /// A floating picture of `image`, or a text box of a paragraph in `style`, whose place,
-/// size, layer and wrapping `bytes` give, and for a box its insets, its anchor and its text.
+/// size, layer and wrapping `bytes` give, for a picture how it is turned, and for a box its
+/// insets, its anchor and its text.
 /// An object text wraps around takes 9 bytes more, after its first 12: the wrapping and its
 /// side, the distances, and the effects, from -64 to 63.5 pt, at the left, top, right and
 /// bottom; a box's text follows them.
@@ -214,6 +215,10 @@ fn floating(image: ImageId, bytes: &[u8], style: RunStyleId) -> Inline {
                         TextBoxAnchor::Center,
                         TextBoxAnchor::Bottom,
                     ][usize::from(byte(6) >> 5) % 3],
+                )
+                .with_fit(
+                    [TextBoxFit::Cut, TextBoxFit::ToText, TextBoxFit::RunsOn]
+                        [usize::from(byte(10)) % 3],
                 ),
         )
     } else if byte(6) & 32 != 0 {
@@ -243,7 +248,8 @@ fn floating(image: ImageId, bytes: &[u8], style: RunStyleId) -> Inline {
                 .with_line(Some(line)),
         )
     } else {
-        ObjectContent::Picture(Picture::new(image))
+        // Turned by up to a turn and a little more, by a quarter at 60 and 180.
+        ObjectContent::Picture(Picture::new(image).with_rotation(f64::from(byte(10)) * 1.5))
     };
     Inline::anchored(
         AnchoredObject::new(

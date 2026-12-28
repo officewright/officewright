@@ -134,7 +134,7 @@ pub const MESSAGES: [(&str, Option<&str>); 159] = [
     // Basic text boxes (decision 15): their paragraphs, inside the box.
     ("a vml picture's text", Some("text boxes")),
     (
-        "text taller than a text box that cuts it off",
+        "text taller than a text box that ends it in an ellipsis",
         Some("text boxes"),
     ),
     // Not required: what the plan leaves for later, or for after the first release.
@@ -444,7 +444,7 @@ mod tests {
             ),
             (
                 "text leaves pictures turned by about 90 or 270 degrees the room of their upright \
-                 frame, not of the turned one: they may cover text",
+                 frame in the compatibility modes of Word 2007 and older: they may cover text",
                 Class::Required("pictures"),
             ),
             (
