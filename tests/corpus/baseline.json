@@ -1406,8 +1406,8 @@
     "tests/corpus/word-rules/E-anchor-paragraph-align.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9693,
-      "ssim_min": 0.9687,
+      "ssim_mean": 0.9868,
+      "ssim_min": 0.9851,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-anchor-paragraph-header-note.docx": {
@@ -1465,8 +1465,8 @@
     },
     "tests/corpus/word-rules/E-autospacing.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9096,
-      "ssim_min": 0.9096,
+      "ssim_mean": 0.989,
+      "ssim_min": 0.989,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-bar-tab.docx": {
@@ -2323,8 +2323,8 @@
     },
     "tests/corpus/word-rules/E-paragraph-units.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9788,
-      "ssim_min": 0.9788,
+      "ssim_mean": 0.9948,
+      "ssim_min": 0.9948,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-row-break-fields.docx": {
