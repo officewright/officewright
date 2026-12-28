@@ -748,6 +748,30 @@ mod translated {
     }
 
     #[test]
+    fn frames_the_cells_of_a_joined_table_s_row_that_stand_apart_with_the_row_s_borders() {
+        // The second table is like the first; its last row has borders of its own, and its
+        // right and bottom ones lie beside the outline, which is the first table's.
+        let own = borders([24, 8, 24, 16, 4, 12]);
+        let apart = r#"<w:tblCellSpacing w:w="100" w:type="dxa"/>"#;
+        let properties = format!("{apart}{}", borders([8; 6]));
+        let first = table(&properties, &[row("", "", 2)]);
+        let second = table(&properties, &[row("", "", 2), row(&own, "", 2)]);
+        let translation = translated("", &format!("{first}{second}"));
+        assert_eq!(row_sides(&translation, 0), [INHERIT; 2]);
+        assert_eq!(row_sides(&translation, 1), [INHERIT; 2]);
+        assert_eq!(
+            row_sides(&translation, 2),
+            [["0.5", "1.5", "0.5", "1.5"]; 2]
+        );
+        assert_eq!(
+            left_out(&translation),
+            [
+                ".rows[2]: the row's table property exceptions (outer borders) are not applied; the table's are used"
+            ]
+        );
+    }
+
+    #[test]
     fn compares_the_exceptions_of_a_joined_table_s_row_with_the_first_table_s() {
         // The IR's table is aligned as the first; the second is centred.
         let [start, center] = ["left", "center"].map(|jc| format!(r#"<w:jc w:val="{jc}"/>"#));
