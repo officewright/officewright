@@ -1648,6 +1648,53 @@ fn an_override_of_a_level_does_not_change_the_level_for_other_instances() {
 }
 
 #[test]
+fn a_level_whose_template_shows_a_deeper_one_gives_a_paragraph_nothing() {
+    // `word-rules/E-list-template-deeper.docx`: Word starts the items of such a level at the
+    // margin. What the paragraph itself gives stays: a hypothesis until a Word render.
+    let indents = |format: &str, template: &str, own: &str| {
+        let level = |number: usize, template: &str, format: &str| {
+            format!(
+                r#"<w:lvl w:ilvl="{number}"><w:start w:val="1"/><w:numFmt w:val="{format}"/><w:lvlText w:val="{template}"/><w:pPr><w:tabs><w:tab w:val="num" w:pos="1080"/></w:tabs><w:ind w:left="1440" w:hanging="720"/><w:jc w:val="right"/></w:pPr></w:lvl>"#
+            )
+        };
+        let numbering = format!(
+            r#"<w:abstractNum w:abstractNumId="10">{}{}</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="10"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="10"/><w:lvlOverride w:ilvl="0">{}</w:lvlOverride></w:num>"#,
+            level(0, "%1.", "decimal"),
+            level(1, template, format),
+            level(0, template, format),
+        );
+        let item = |level: usize, instance: usize| {
+            paragraph(
+                "Body",
+                &format!(
+                    r#"<w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{instance}"/></w:numPr>{own}"#
+                ),
+            )
+        };
+        let styles = [defaults(""), style("paragraph", "Body", None, "")].concat();
+        // An item at level 1, and one at level 0 of an instance that replaces its level 0.
+        let body = [item(1, 1), item(0, 2)].concat();
+        let document = build(&body, &styles, Some(&numbering));
+        let given = |format: &ParagraphFormat| {
+            let (start, first) = (format.start_indent().0, format.first_line_indent().0);
+            (start, first, tabs(format).len(), format.justification())
+        };
+        formats(&document).iter().map(given).collect::<Vec<_>>()
+    };
+    let level = (72.0, -36.0, 1, Justification::Right);
+    let nothing = (0.0, 0.0, 0, Justification::Start);
+    assert_eq!(indents("decimal", "%1.%2", ""), [level, nothing]);
+    assert_eq!(indents("decimal", "%1.%3", ""), [nothing, nothing]);
+    assert_eq!(indents("lowerLetter", "Part %9", ""), [nothing, nothing]);
+    // A bullet's text, a level 0 and a percent sign alone stand for no level.
+    assert_eq!(indents("bullet", "%3", ""), [level, level]);
+    assert_eq!(indents("decimal", "%1 %0 5% %", ""), [level, level]);
+    let own = r#"<w:ind w:left="400"/>"#;
+    let kept = (20.0, 0.0, 0, Justification::Start);
+    assert_eq!(indents("decimal", "%3", own), [kept, kept]);
+}
+
+#[test]
 fn a_style_on_a_based_on_cycle_still_lies_over_the_defaults() {
     // A and B are based on each other, which Word does not allow: each is taken with
     // its own properties, over the document defaults.

@@ -412,7 +412,7 @@ impl Formats<'_> {
                 {
                     self.work.replacements += 1;
                 }
-                let layer = ListLayer::of(replacement).map(|layer| SourcedLayer {
+                let layer = ListLayer::of(replacement, number).map(|layer| SourcedLayer {
                     source: LayerSource::Override(instance, number),
                     layer,
                 });
@@ -465,7 +465,9 @@ impl Formats<'_> {
             .definition(definition)
             .and_then(|definition| definition.level(number));
         let gives = LevelGives {
-            layer: level.as_ref().and_then(ListLayer::of),
+            layer: level
+                .as_ref()
+                .and_then(|level| ListLayer::of(level, number)),
             label: level
                 .as_ref()
                 .and_then(|level| CharacterLevel::of_label(level.run_properties())),
@@ -564,8 +566,14 @@ pub(super) struct ListLayer {
 }
 
 impl ListLayer {
-    /// What `level` gives; none when it gives nothing.
-    fn of(level: &ListLevel) -> Option<Arc<Self>> {
+    /// What `level`, the level `number` of its list, gives; none when it gives nothing.
+    /// Word ignores the paragraph properties of a level whose template shows the number of
+    /// a deeper one, as it ignores the template, and saves the level without them
+    /// (`word-rules/E-list-template-deeper.docx`, #900).
+    fn of(level: &ListLevel, number: usize) -> Option<Arc<Self>> {
+        if level.shows_deeper_than(number) {
+            return None;
+        }
         let properties = level.paragraph_properties();
         let layer = Self {
             justification: properties.justification,
