@@ -854,6 +854,24 @@ fn lists_what_sections_paragraphs_and_runs_have_that_the_ir_leaves_out() {
 }
 
 #[test]
+fn takes_as_many_columns_of_their_own_widths_as_the_section_says() {
+    // `E-columns-shape-more.docx` and `E-columns-shape-fewer.docx`.
+    let widths = |number: &str| -> Vec<f64> {
+        let columns = format!(
+            r#"<w:sectPr><w:cols {number} w:equalWidth="0"><w:col w:w="1600" w:space="600"/><w:col w:w="2400" w:space="600"/><w:col w:w="3000"/></w:cols></w:sectPr>"#
+        );
+        let translation = translate(&open(&format!("<w:p/>{columns}")));
+        let columns = translation.document().sections()[0].columns();
+        columns.widths().iter().map(|c| c.width().0).collect()
+    };
+    assert_eq!(widths(r#"w:num="2""#), [80.0, 120.0]);
+    assert_eq!(widths(r#"w:num="1""#), [80.0]);
+    for all in ["", r#"w:num="0""#, r#"w:num="3""#, r#"w:num="4""#] {
+        assert_eq!(widths(all), [80.0, 120.0, 150.0], "{all}");
+    }
+}
+
+#[test]
 fn lists_the_columns_of_a_right_to_left_section() {
     // The IR's columns run from the left; those of a section with w:bidi from the right.
     let entries = |sections: [&str; 2]| -> Vec<String> {
