@@ -3119,6 +3119,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::UncutPart;
+    use crate::document::LOOKED_AT;
 
     /// A PNG file made from pixels, to test the reader with: every colour type, bit depth,
     /// filter and interlacing.
@@ -3818,6 +3819,39 @@ pub(crate) mod tests {
             let (some, times) = write(3000);
             assert!((2..=6).contains(&times), "{what}: {times}");
             assert_eq!(some, at_once, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_readings_of_a_file_look_at_each_of_its_parts_only_some_times() {
+        // An alpha, of which a reading cuts a few parts, and none, of which it cuts all.
+        for (color_type, fewest) in [(6, 50), (2, 1)] {
+            let png = Png::new(20, 20, color_type, 8);
+            let file = png.encode();
+            let parts: Vec<[u32; 4]> = (0..3000)
+                .map(|n| [n % 10, n / 10 % 10, 10 - n / 100 % 10, 10 - n / 1000])
+                .collect();
+            let images = parts_to_cut(&file, &parts);
+            let doc = |work: u64| {
+                let mut doc = document_with(&images.iter().collect::<Vec<_>>());
+                doc.set_image_allowance(ImageAllowance::default().with_cutting(work, usize::MAX));
+                let (before, looked_at) = (readings(), LOOKED_AT.with(std::cell::Cell::get));
+                let uncut = doc.write_naming_uncut(io::sink()).unwrap().len();
+                let looked_at = LOOKED_AT.with(std::cell::Cell::get) - looked_at;
+                (uncut, readings() - before, looked_at)
+            };
+            let (uncut, read, looked_at) = doc(u64::MAX);
+            assert_eq!(uncut, 0);
+            assert!(
+                read >= fewest && looked_at <= 3000 + 64 * read,
+                "{read} {looked_at}"
+            );
+            // Those there is no work for are refused without a reading each.
+            let mut some = ImageAllowance::default().with_cutting(u64::MAX, usize::MAX);
+            jpeg_parts(&file, &parts[..20], &mut some);
+            let (uncut, read, looked_at) = doc(u64::MAX - some.parts.work);
+            assert!(uncut >= 2980 && read <= 20, "{uncut} {read}");
+            assert!(looked_at <= 3000 + 1024 + 64 * read, "{looked_at}");
         }
     }
 

@@ -1,5 +1,5 @@
 use std::borrow::Borrow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -36,6 +36,11 @@ pub(crate) const MAX_POSITION: f64 = 32767.0;
 /// The smallest side of an image on a page: smaller ones would round to 0 in the four
 /// decimals the file stores, and an image of no size cannot be drawn.
 const MIN_IMAGE_SIDE: f64 = 0.01;
+
+/// How many of the parts to cut out of one image file its first reading looks at, and how many
+/// a later one does at least ([`Document::write_images`]).
+const PARTS_LOOKED_AT: usize = 1024;
+const FEWEST_LOOKED_AT: usize = 64;
 
 /// The largest byte offset the 10-digit fields of a cross-reference table can hold.
 const MAX_XREF_OFFSET: u64 = 9_999_999_999;
@@ -81,6 +86,10 @@ thread_local! {
     /// How many link targets the writer has hashed on this thread to find their actions,
     /// for the tests that bound that work.
     static TARGETS_HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// How many parts of image files the readings of the files looked at on this thread, each
+    /// counted for every reading.
+    pub(crate) static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The identity of the next document made or cloned.
@@ -680,19 +689,25 @@ impl Document {
                 (parts.iter().skip(1))
                     .filter_map(|&part| images.get_mut(part).and_then(Option::take)),
             );
-            let mut waiting: Vec<(usize, &Image)> = parts
+            let mut waiting: VecDeque<(usize, &Image)> = parts
                 .into_iter()
                 .zip(due.iter().map(Borrow::borrow))
                 .collect();
             let mut again = false;
+            let mut most = PARTS_LOOKED_AT;
             // Each reading of the file cuts some of the parts, the first that waits at least,
-            // and they are gone before the next.
+            // and they are gone before the next. It looks at so many of them as twice those that
+            // the one before was the last for, so that all readings together look at each part
+            // some times, however many there are.
             while !waiting.is_empty() {
-                let of_file: Vec<&Image> = waiting.iter().map(|&(_, part)| part).collect();
+                let now: Vec<(usize, &Image)> = waiting.drain(..most.min(waiting.len())).collect();
+                let of_file: Vec<&Image> = now.iter().map(|&(_, part)| part).collect();
+                #[cfg(test)]
+                LOOKED_AT.with(|parts| parts.set(parts.get() + of_file.len()));
                 let cut = Image::cut(&of_file, again, &mut allowance);
                 again = true;
                 let mut later = Vec::new();
-                for ((index, part), cut) in waiting.into_iter().zip(cut) {
+                for ((index, part), cut) in now.into_iter().zip(cut) {
                     let first = first_objects.get(index);
                     let written = match cut {
                         None => {
@@ -712,7 +727,10 @@ impl Document {
                         }
                     }
                 }
-                waiting = later;
+                most = (2 * (of_file.len() - later.len())).max(FEWEST_LOOKED_AT);
+                for part in later.into_iter().rev() {
+                    waiting.push_front(part);
+                }
             }
         }
         Ok(uncut)
