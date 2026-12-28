@@ -5,6 +5,7 @@
 // the `fuzzing` module do.
 #![cfg_attr(not(any(test, feature = "fuzzing")), allow(dead_code))]
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -610,6 +611,7 @@ fn drawn(item: &DisplayItem) -> usize {
             .iter()
             .map(|cluster| cluster.glyphs.len().max(cluster.text.chars().count()))
             .fold(1, usize::saturating_add),
+        DisplayItem::Leader(leader) => leader.most().saturating_add(1),
         _ => 1,
     }
 }
@@ -815,7 +817,7 @@ struct Frame<'d> {
 /// A paragraph of a header or footer laid out, with the pieces painting it walks (one for
 /// each line that has none), or a table of it drawn, with where each of its bands ends.
 enum FramePart {
-    Paragraph(ParagraphLayout, usize),
+    Paragraph(Box<ParagraphLayout>, usize),
     Table(Drawn, Vec<BandEnd>),
 }
 
@@ -834,7 +836,7 @@ impl FramePart {
     /// A paragraph's part of `layout`.
     fn paragraph(layout: ParagraphLayout) -> Self {
         let walked = walked(&layout);
-        Self::Paragraph(layout, walked)
+        Self::Paragraph(Box::new(layout), walked)
     }
 
     /// Its height.
@@ -1750,7 +1752,29 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // its own below a table; at the top of a page only at the start of the
             // document, or of a section in mode 15 (`keeps_space`). Word's render of
             // `E-space-before-top.docx`: dropped after flowing and after page breaks alike.
-            let gap = if first > 0 {
+            // The space above a paragraph that begins with a page or column break goes with its
+            // text, to the top of the next page: from Word 2013 on it is dropped there, as after
+            // any page break, and before it is kept, as that of a paragraph with a page break
+            // before it is (`Pager::run`). Word's references: `business/form-gsa-pacs-series-form`,
+            // mode 15, whose heading with 24 pt above it leaves its break on a page with 26.5 pt
+            // to go and starts the next at its top; `business/report-hhs-usability-test-plan` and
+            // `-report`, mode 12, whose headings are 4 and 10 pt below it (#791). Modes 11 and 14
+            // as mode 12: a hypothesis until a Word render.
+            let at_text = beside_text(layout, first);
+            let gap = if at_text.is_some_and(Ordering::is_le) {
+                let above = self.above.filter(|_| !empty);
+                match above.and_then(|i| flow.get(i)).and_then(Flowed::paragraph) {
+                    Some(above) => {
+                        paragraph::own_space_after(self.document, above.props(), Some(props)).0
+                    }
+                    None if at_text == Some(Ordering::Equal)
+                        && self.document.settings().compat_mode() < CompatMode::Word2013 =>
+                    {
+                        paragraph::space_before(self.document, props).0
+                    }
+                    None => 0.0,
+                }
+            } else if first > 0 {
                 0.0
             } else if let Some(above) = self.above.filter(|_| !empty).and_then(|i| flow.get(i)) {
                 match above.paragraph() {
@@ -2794,6 +2818,40 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         self.add_page(section, setup, false)
     }
 
+    /// Reports, once, the margins of page `number` of section `section` with `setup` that
+    /// the layout does not lay out: every page takes the left and right margins of an odd
+    /// page, with the gutter on its left (#376). So mirrored margins are reported on an
+    /// even page whose margins they would move, and a gutter at the top where there is a
+    /// gutter and the margins are not mirrored, which leaves `w:gutterAtTop` out (ECMA-376
+    /// Part 1, §17.15.1.49).
+    fn report_margins(&mut self, section: usize, setup: &PageSetup, number: u32) {
+        let settings = self.document.settings();
+        let margins = setup.margins();
+        let gutter = margins.gutter().0;
+        let mut location = Location::default();
+        location.push(Step::Field("sections"));
+        location.push(Step::Index(section));
+        if settings.mirror_margins()
+            && number % 2 == 0
+            && margins.left().0 + gutter != margins.right().0
+        {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &location,
+                "mirrored margins are not laid out: even pages take the left and right \
+                 margins of odd pages"
+                    .to_owned(),
+            );
+        }
+        if settings.gutter_at_top() && !settings.mirror_margins() && gutter != 0.0 {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &location,
+                "a gutter at the top of the page is laid out on its left".to_owned(),
+            );
+        }
+    }
+
     /// Adds a page of section `section` with `setup`, `blank` or with the header and
     /// footer it has, and moves the cursor to the top of its body: below the header and
     /// above the footer where they reach past the margins, unless a margin is negative,
@@ -2810,6 +2868,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut body = body(setup);
         let mut items = Vec::new();
         let mut floats = Vec::new();
+        if !blank {
+            self.report_margins(section, setup, number);
+        }
         if let Some(ir) = self.document.sections().get(section).filter(|_| !blank) {
             // The section's first page is the one it starts on, also when it is continuous
             // and starts on a page that keeps the header of the section before: Word's
@@ -3788,6 +3849,30 @@ fn beyond(layout: &ParagraphLayout, first: usize, top: f64, bottom: f64) -> Opti
     None
 }
 
+/// Whether line `line` of `layout` is before, at or after the one its paragraph's text starts
+/// on, where the paragraph begins with page or column breaks (`Itemized::leading`); `None`
+/// where it begins with none. The line and the one before it tell, so that a paragraph of many
+/// breaks, each of which starts a page, does not walk all of them for every page.
+pub(crate) fn beside_text(layout: &ParagraphLayout, line: usize) -> Option<Ordering> {
+    let leading = layout.itemized.leading;
+    if leading == 0 {
+        return None;
+    }
+    // A line that holds nothing is that of the paragraph mark, after the text.
+    let of_text = |line: usize| {
+        count_walked();
+        let first = layout.lines.get(line).and_then(|line| line.pieces.first());
+        first.is_none_or(|piece| item_of(piece) >= leading)
+    };
+    Some(if !of_text(line) {
+        Ordering::Less
+    } else if line.checked_sub(1).is_some_and(of_text) {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    })
+}
+
 /// Whether `line` ends in a page or column break, after which the next line starts the
 /// next page.
 fn ends_page(line: &crate::lines::Line) -> bool {
@@ -3946,7 +4031,13 @@ mod tests {
 
     /// A document of the test font at 10 pt with the sections `make` gives.
     fn document(make: impl Fn(RunStyleId) -> Vec<Section>) -> Document {
-        let mut document = Document::default();
+        document_in(crate::ir::DocumentSettings::default().compat_mode(), make)
+    }
+
+    /// [`document`] in compatibility mode `mode`.
+    fn document_in(mode: CompatMode, make: impl Fn(RunStyleId) -> Vec<Section>) -> Document {
+        let mut document =
+            Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode));
         let style = document.add_run_style(
             RunStyle::default()
                 .with_fonts(RunFonts::new("Officewright Test"))
@@ -5508,6 +5599,107 @@ mod tests {
             ["sections[0].blocks[1]"]
         );
         assert_eq!(laid_with(false, [(wraps, false); 3]), [""; 0]);
+    }
+
+    #[test]
+    fn mirrored_margins_and_a_gutter_at_the_top_are_reported_where_they_move_a_page() {
+        use crate::ir::DocumentSettings;
+
+        // Issue #376: every page takes an odd page's margins with the gutter on its left.
+        // Mirrored margins are reported for an even page whose margins they would move,
+        // and a gutter at the top where there is one, at the section's location.
+        let mirrored = "mirrored margins are not laid out";
+        let at_top = "a gutter at the top of the page";
+        let reported = |settings: DocumentSettings, margins: Margins, pages: usize| {
+            let mut document = Document::new(settings);
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let mut inlines = vec![Inline::text("A", style)];
+            for _ in 1..pages {
+                inlines.push(Inline::page_break(style));
+                inlines.push(Inline::text("A", style));
+            }
+            document.add_section(
+                Section::new(setup().with_margins(margins))
+                    .with_blocks(vec![Paragraph::new(style).with_inlines(inlines).into()]),
+            );
+            let (laid, report) = laid(&document, 100);
+            assert_eq!(laid.expect("pages").pages.len(), pages);
+            (
+                entries_at(&report, ReportKind::FeatureUnsupported, mirrored),
+                entries_at(&report, ReportKind::FeatureUnsupported, at_top),
+            )
+        };
+        let mirror = DocumentSettings::default().with_mirror_margins(true);
+        let top = DocumentSettings::default().with_gutter_at_top(true);
+        let margins = setup().margins();
+        let wide = margins.with_left(Pt(40.0));
+        let gutter = margins.with_gutter(Pt(5.0));
+        let none: Vec<String> = Vec::new();
+        let section = vec!["sections[0]".to_owned()];
+        // Margins that mirroring moves, on an even page: reported, by a margin or a gutter.
+        assert_eq!(
+            reported(mirror.clone(), wide, 2),
+            (section.clone(), none.clone())
+        );
+        assert_eq!(
+            reported(mirror.clone(), gutter, 2),
+            (section.clone(), none.clone())
+        );
+        // No even page, or margins that mirror into themselves: nothing moves.
+        assert_eq!(
+            reported(mirror.clone(), wide, 1),
+            (none.clone(), none.clone())
+        );
+        assert_eq!(reported(mirror, margins, 2), (none.clone(), none.clone()));
+        // A gutter at the top, on any page; none without a gutter, nor with mirrored margins,
+        // which put it at the side: on an odd page the left, as laid out.
+        assert_eq!(
+            reported(top.clone(), gutter, 1),
+            (none.clone(), section.clone())
+        );
+        let both = top.clone().with_mirror_margins(true);
+        assert_eq!(
+            reported(both.clone(), gutter, 1),
+            (none.clone(), none.clone())
+        );
+        assert_eq!(reported(both, gutter, 2), (section, none.clone()));
+        assert_eq!(reported(top, margins, 1), (none.clone(), none.clone()));
+        // Neither setting: nothing.
+        assert_eq!(
+            reported(DocumentSettings::default(), gutter, 2),
+            (none.clone(), none.clone())
+        );
+        // A blank even page, which an odd start puts before the section's first page, shows
+        // nothing that mirroring would move: nothing.
+        let mut document = Document::new(DocumentSettings::default().with_mirror_margins(true));
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        for start in [SectionStart::NextPage, SectionStart::OddPage] {
+            document.add_section(
+                Section::new(setup().with_margins(wide))
+                    .with_start(start)
+                    .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),
+            );
+        }
+        let (laid, report) = laid(&document, 100);
+        let numbers: Vec<u32> = laid
+            .expect("pages")
+            .pages
+            .iter()
+            .map(|p| p.number)
+            .collect();
+        assert_eq!(numbers, [1, 2, 3]);
+        assert_eq!(
+            entries_at(&report, ReportKind::FeatureUnsupported, mirrored),
+            none
+        );
     }
 
     #[test]
@@ -7794,6 +7986,89 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_leader_stands_on_the_page_s_grid_wherever_a_table_puts_it() {
+        use crate::ir::{Indent, TabKind, TabLeader, TabStop};
+        use crate::testing::{renamed, with_period};
+
+        // Word's references of generated/contract-ru, -uk and -de: the glyphs of a leader in
+        // a table cell stand at whole multiples of their pitch from the page's left edge
+        // (#789). The cell starts at 20 pt and the period is 6 pt wide at 10 pt. A tab 45 pt
+        // wide at the cell's start holds the six cells of the page's grid from 24 to 60, where
+        // a grid from the cell's edge has seven from 20. One 7 pt into the cell holds seven
+        // from 30, where a grid from the cell's edge has six from 32.
+        let leaders = |start: f64, nested: bool, in_header: bool| {
+            let document = document(|style| {
+                let line = || {
+                    let stop = TabStop::default()
+                        .with_position(Pt(start + 45.0))
+                        .with_kind(TabKind::Start)
+                        .with_leader(TabLeader::Dot);
+                    let props = spacing(0.0, 0.0)
+                        .with_indent(Indent::default().with_start(Pt(start)))
+                        .with_tabs([stop]);
+                    Block::from(
+                        Paragraph::new(style)
+                            .with_props(props)
+                            .with_inlines([Inline::tab(style), Inline::text("A", style)]),
+                    )
+                };
+                let table = |block: Block, header: bool| {
+                    let cell =
+                        Cell::default().with_blocks([block, lines(style, 1, spacing(0.0, 0.0))]);
+                    let mut rows = vec![Row::default().with_header(header).with_cells(vec![cell])];
+                    if header {
+                        // They take the table over the pages after.
+                        rows.extend((0..30).map(|_| row_of(style, &[1], false)));
+                    }
+                    table_with(rows, 0.0)
+                };
+                let inner = if nested {
+                    let row =
+                        Row::default().with_cells(vec![Cell::default().with_blocks([line()])]);
+                    table_with(vec![row], 0.0).into()
+                } else {
+                    line()
+                };
+                let table = table(inner, !in_header);
+                if in_header {
+                    vec![
+                        Section::new(setup())
+                            .with_headers(HeaderFooterSet::default().with_primary([table.into()]))
+                            .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),
+                    ]
+                } else {
+                    one_section(vec![table.into()])
+                }
+            });
+            let book = book(vec![
+                minimal(),
+                renamed(with_period(minimal()), "Officewright Dots"),
+            ]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let laid = paginate(&document, &mut fonts, &mut shaper, 100).expect("pages");
+            laid.pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .filter_map(|item| match item {
+                    DisplayItem::Leader(leader) => leader.glyphs(),
+                    _ => None,
+                })
+                .map(|run| (run.origin.x.0, run.clusters.len()))
+                .collect::<Vec<_>>()
+        };
+        for nested in [false, true] {
+            for (start, expected) in [(0.0, (24.0, 6)), (7.0, (30.0, 7))] {
+                assert_eq!(leaders(start, nested, true), [expected], "nested: {nested}");
+                // In a header row, which is drawn again on each page the table goes on to.
+                let repeated = leaders(start, nested, false);
+                assert!(repeated.len() > 2, "{repeated:?}");
+                assert!(repeated.iter().all(|at| *at == expected), "{repeated:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_floating_picture_in_a_link_takes_the_link_over_its_frame() {
         use crate::ir::{HorizontalPlacement, HorizontalReference, LinkTarget};
         use crate::ir::{VerticalPlacement, VerticalReference};
@@ -8394,16 +8669,37 @@ mod tests {
         assert_eq!((first.0.len() - 6, first.1.len()), (2, 1));
         assert_eq!((second.0.len(), second.1.len()), (3, 0));
         assert!(messages(&report).is_empty(), "{report:?}");
-        // Widow control keeps two lines on each side of the page's end, as in the body
-        // (Word moves a row of two lines whole, `E-table-autofit-15.docx` case 11): a
-        // cell of three lines with two lines of room goes whole to page 2.
-        let kept = document(|style| {
-            let mut blocks: Vec<Block> =
-                (0..6).map(|_| lines(style, 1, spacing(0.0, 0.0))).collect();
-            blocks.push(table_with(vec![row_of(style, &[3], true)], 0.0).into());
-            one_section(blocks)
-        });
-        assert_eq!(pages(&kept)[1], [(6, 0..1, 20.0)]);
+        // Widow control keeps two lines on each side of the page's end in Word 2013's mode,
+        // as in the body (Word moves a row of two lines whole, `E-table-autofit-15.docx`
+        // case 11): a cell of three lines with two lines of room goes whole to page 2, and so
+        // does one of two lines with one line of room. In earlier modes Word cuts both: its
+        // reference of `business/contract-hhs-teaming-agreement`, in mode 14, has the first
+        // line of a cell's paragraph of two at the foot of page 3 and the second on page 4.
+        let kept = |mode: CompatMode, above: usize, count: usize| {
+            let document = document_in(mode, |style| {
+                let mut blocks: Vec<Block> = (0..above)
+                    .map(|_| lines(style, 1, spacing(0.0, 0.0)))
+                    .collect();
+                blocks.push(table_with(vec![row_of(style, &[count], true)], 0.0).into());
+                one_section(blocks)
+            });
+            let (on_pages, _) = laid(&document, 100);
+            let on_pages = on_pages.expect("pages").pages;
+            on_pages
+                .iter()
+                .map(|page| baselines(page, 300.0).0.len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(CompatMode::Word2013, 6, 3), [6, 3]);
+        assert_eq!(kept(CompatMode::Word2013, 7, 2), [7, 2]);
+        for mode in [
+            CompatMode::Word2003,
+            CompatMode::Word2007,
+            CompatMode::Word2010,
+        ] {
+            assert_eq!(kept(mode, 6, 3), [8, 1], "{mode:?}");
+            assert_eq!(kept(mode, 7, 2), [8, 1], "{mode:?}");
+        }
         // A row taller than a page is cut on every page it reaches, without a report;
         // its least height is filled by its last piece.
         let tall = document(|style| {
@@ -8676,6 +8972,154 @@ mod tests {
                 vec![(0, 2..3, 20.0)]
             ]
         );
+    }
+
+    #[test]
+    fn a_paragraph_that_begins_with_a_page_break_starts_with_the_text_after_it() {
+        use crate::ir::{Indent, Level, LevelTextPart, ListDefinition, ListInstance, ListItem};
+        // Six lines and 10 pt below them leave 30 pt of the page: room for the break's
+        // line, but not with the 24 pt above the paragraph.
+        let texts_after = |after: f64, mode: CompatMode, inlines: fn(RunStyleId) -> Vec<Inline>| {
+            let mut document =
+                Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode));
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let level = Level::default().with_text([LevelTextPart::Literal("Á".into())]);
+            let list = document.add_list(ListDefinition::default().with_levels([level]));
+            let instance = document.add_list_instance(ListInstance::new(list));
+            let heading = Paragraph::new(style)
+                .with_props(
+                    spacing(24.0, 0.0).with_indent(Indent::default().with_first_line(Pt(30.0))),
+                )
+                .with_list(Some(ListItem::new(instance, 0, style)))
+                .with_inlines(inlines(style));
+            document.add_section(
+                Section::new(setup())
+                    .with_blocks(vec![lines(style, 6, spacing(0.0, after)), heading.into()]),
+            );
+            let (laid, _) = laid(&document, 10);
+            laid.expect("pages")
+                .pages
+                .iter()
+                .map(|page| {
+                    let tops = page.fragments.iter().map(|f| f.top.0).collect();
+                    let mut texts = drawing(page);
+                    // The six lines of the paragraph above.
+                    if page.number == 1 {
+                        texts.drain(..6);
+                    }
+                    (tops, texts)
+                })
+                .collect::<Vec<(Vec<f64>, Vec<String>)>>()
+        };
+        let texts = |mode, inlines| texts_after(10.0, mode, inlines);
+        let heading = |style| {
+            vec![
+                Inline::page_break(style),
+                Inline::text("A", style),
+                Inline::line_break(BreakClear::None, style),
+                Inline::text("A", style),
+            ]
+        };
+        // The break stays on the first page, which shows no label; the label, the tab after
+        // it and the first-line indent are on the next, at its top from Word 2013 on, and 24
+        // pt below it before.
+        for (mode, down) in [
+            (CompatMode::Word2013, 0.0),
+            (CompatMode::Word2010, 24.0),
+            (CompatMode::Word2007, 24.0),
+            (CompatMode::Word2003, 24.0),
+        ] {
+            // The baseline of a line of exactly 20 pt is 16 pt below its top.
+            let (first, second) = (36.0 + down, 56.0 + down);
+            assert_eq!(
+                texts(mode, heading),
+                [
+                    (vec![20.0, 150.0], vec![]),
+                    (
+                        vec![20.0 + down],
+                        vec![
+                            format!("text Á 50 {first}"),
+                            format!("text A 92 {first}"),
+                            format!("text A 20 {second}"),
+                        ]
+                    )
+                ],
+                "{mode:?}"
+            );
+        }
+        // Two breaks: an empty page, and the text on the one after it.
+        let twice = texts(CompatMode::Word2010, |style| {
+            vec![
+                Inline::page_break(style),
+                Inline::page_break(style),
+                Inline::text("A", style),
+            ]
+        });
+        assert_eq!(
+            twice,
+            [
+                (vec![20.0, 150.0], vec![]),
+                (vec![20.0], vec![]),
+                (
+                    vec![44.0],
+                    vec!["text Á 50 60".to_owned(), "text A 92 60".to_owned()]
+                )
+            ]
+        );
+        // At the top of a page the break's line has nothing above it: the six lines leave it
+        // no room on the first page once the space of the paragraph above, 100 pt, is there.
+        // That the break then takes a page of its own is a hypothesis until a Word render.
+        let top = texts_after(100.0, CompatMode::Word2013, |style| {
+            vec![Inline::page_break(style), Inline::text("A", style)]
+        });
+        let tops: Vec<&[f64]> = top.iter().map(|(tops, _)| tops.as_slice()).collect();
+        assert_eq!(tops, [&[20.0][..], &[20.0], &[20.0]]);
+        // A break alone keeps the space above it, which leaves it no room on the first page,
+        // where that of a paragraph with text after it stays: a hypothesis too. It shows no
+        // label from Word 2013 on, and before it shows it on the line of the break.
+        let alone = |mode| texts(mode, |style| vec![Inline::page_break(style)]);
+        assert_eq!(
+            alone(CompatMode::Word2013),
+            [(vec![20.0], vec![]), (vec![20.0], vec![])]
+        );
+        for mode in [
+            CompatMode::Word2010,
+            CompatMode::Word2007,
+            CompatMode::Word2003,
+        ] {
+            assert_eq!(
+                alone(mode),
+                [
+                    (vec![20.0], vec![]),
+                    (vec![20.0], vec!["text Á 50 36".to_owned()])
+                ],
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_break_a_paragraph_begins_with_walks_its_own_page_only() {
+        // Twice the breaks start twice the pages and walk about twice the lines: each page
+        // looks at its own line and the one before it, not at those of all pages before.
+        let walked = |breaks: usize| {
+            let document = document(|style| {
+                let mut inlines = vec![Inline::page_break(style); breaks];
+                inlines.push(Inline::text("A", style));
+                let paragraph = Paragraph::new(style).with_inlines(inlines);
+                vec![Section::new(setup()).with_blocks(vec![paragraph.into()])]
+            });
+            WRAP_WALKED.with(|walked| walked.set(0));
+            let (laid, _) = laid(&document, 1000);
+            assert_eq!(laid.expect("pages").pages.len(), breaks + 1);
+            WRAP_WALKED.with(std::cell::Cell::get)
+        };
+        let (short, long) = (walked(200), walked(400));
+        assert!(long <= short * 5 / 2, "{short} {long}");
     }
 
     #[test]
@@ -11681,35 +12125,43 @@ mod tests {
             .next()
             .map(|(id, _)| id)
             .expect("the test font");
-        let run = |text: String, glyphs: usize| {
-            DisplayItem::Glyphs(crate::display::GlyphItem {
-                face,
-                size: Pt(10.0),
-                color: officewright_core::Color::BLACK,
-                h_scale: 1.0,
-                synthetic_bold: false,
-                synthetic_italic: false,
-                typographic_ascent: false,
-                origin: Point {
-                    x: Pt(0.0),
-                    y: Pt(0.0),
-                },
-                clusters: vec![crate::display::Cluster {
-                    text,
-                    glyphs: vec![
-                        crate::display::DrawnGlyph {
-                            glyph: officewright_font::GlyphId::new(1),
-                            x: Pt(0.0),
-                            y: Pt(0.0),
-                        };
-                        glyphs
-                    ],
-                }],
-            })
+        let glyphs = |text: String, glyphs: usize| crate::display::GlyphItem {
+            face,
+            size: Pt(10.0),
+            color: officewright_core::Color::BLACK,
+            h_scale: 1.0,
+            synthetic_bold: false,
+            synthetic_italic: false,
+            typographic_ascent: false,
+            origin: Point {
+                x: Pt(0.0),
+                y: Pt(0.0),
+            },
+            clusters: vec![crate::display::Cluster {
+                text,
+                glyphs: vec![
+                    crate::display::DrawnGlyph {
+                        glyph: officewright_font::GlyphId::new(1),
+                        x: Pt(0.0),
+                        y: Pt(0.0),
+                    };
+                    glyphs
+                ],
+            }],
         };
+        let run = |text: String, count: usize| DisplayItem::Glyphs(glyphs(text, count));
         assert_eq!(drawn(&run("\u{200b}".repeat(1000), 1)), 1001);
         assert_eq!(drawn(&run("fi".to_owned(), 1)), 3);
         assert_eq!(drawn(&run("A".to_owned(), 3)), 4);
+        // A leader costs its glyphs, each of which stands for one character.
+        let leader = DisplayItem::Leader(crate::display::LeaderItem {
+            run: glyphs(String::new(), 0),
+            width: Pt(40.0),
+            character: '.',
+            glyph: officewright_font::GlyphId::new(1),
+            pitch: 6.0,
+        });
+        assert_eq!(drawn(&leader), 7);
     }
 
     #[test]
@@ -12271,6 +12723,10 @@ mod tests {
                 DisplayItem::Glyphs(run) => {
                     let text: String = run.clusters.iter().map(|c| c.text.as_str()).collect();
                     format!("text {text} {} {}", run.origin.x.0, run.origin.y.0)
+                }
+                DisplayItem::Leader(leader) => {
+                    let at = leader.run.origin;
+                    format!("leader {} {} {}", at.x.0, at.y.0, leader.width.0)
                 }
                 DisplayItem::Line(line) => format!(
                     "line {} {} {} {} {}",
@@ -15383,6 +15839,8 @@ mod tests {
         // referencing a note of one line and line 2 one of four: the note of line 1 counts
         // under line 2, though widow control lets no page end there, and page 1 takes
         // everything with two lines of the second note. 18: case 17 without the line.
+        // Before Word 2013's mode a cell does not follow widow control, so there cases 13,
+        // 14 and 16 to 18 put what the same blocks without it put in the body.
         let lay = |mode: CompatMode, case: usize, cell: bool| {
             let document = with_notes_in(
                 mode,
@@ -15405,6 +15863,7 @@ mod tests {
                     // One paragraph of `count` lines, with widow control where `widow`
                     // says so, `notes` giving the line of each note it references.
                     let lines_with = |count: usize, notes: &[(usize, NoteId)], widow: bool| {
+                        let widow = widow && (cell || mode == CompatMode::Word2013);
                         let mut inlines = Vec::new();
                         for at in 1..=count {
                             if at > 1 {
@@ -15513,10 +15972,12 @@ mod tests {
         assert_eq!(lines(CompatMode::Word2013, 11, 0), 3);
         assert_eq!(lines(CompatMode::Word2013, 12, 0), 3);
         assert_eq!(lines(CompatMode::Word2010, 12, 0), 5);
-        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
-            assert_eq!(lines(mode, 13, 0), 1, "{mode:?}");
-            assert_eq!(lines(mode, 14, 0), 1, "{mode:?}");
-        }
+        assert_eq!(lines(CompatMode::Word2013, 13, 0), 1);
+        assert_eq!(lines(CompatMode::Word2013, 14, 0), 1);
+        // The separator takes a line's room: beside a note of five lines the page has room
+        // for two, beside one of four for three.
+        assert_eq!(lines(CompatMode::Word2010, 13, 0), 2);
+        assert_eq!(lines(CompatMode::Word2010, 14, 0), 3);
     }
 
     #[test]
@@ -15771,6 +16232,9 @@ mod tests {
         // the second cell's line 2 takes nothing of it, and leaves the second note room to
         // fit whole: page 1 takes the second cell's lines 1 and 2 and the second note
         // whole, page 2 the rest and the first note. So with widow control in both cells.
+        // Before Word 2013's mode only lines kept together hold a cell's lines: with widow
+        // control page 1 takes four lines of each cell, the first note and two lines of the
+        // second, as in the test below.
         let off = || spacing(0.0, 0.0).with_widow_control(false);
         let cases = [
             ("widow control", spacing(0.0, 0.0), off()),
@@ -15810,16 +16274,14 @@ mod tests {
                 );
                 let (pages, _) = noted_pages(&document);
                 assert_eq!(pages.len(), 2, "{case}, {mode:?}: {pages:?}");
-                assert_eq!(
-                    texts_and_notes(&pages, 0),
-                    (2, 5),
-                    "{case}, {mode:?}: {pages:?}"
-                );
-                assert_eq!(
-                    texts_and_notes(&pages, 1),
-                    (6, 1),
-                    "{case}, {mode:?}: {pages:?}"
-                );
+                let held = mode == CompatMode::Word2013 || first.keep_lines();
+                let taken = [texts_and_notes(&pages, 0), texts_and_notes(&pages, 1)];
+                let expected = if held {
+                    [(2, 5), (6, 1)]
+                } else {
+                    [(7, 3), (1, 3)]
+                };
+                assert_eq!(taken, expected, "{case}, {mode:?}: {pages:?}");
             }
         }
     }
