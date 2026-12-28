@@ -1,5 +1,5 @@
 //! Fonts for the unit tests: officewright-font's own test font, and copies of it with a
-//! table changed.
+//! table changed; and EMF pictures.
 
 use officewright_font::{FontBook, FontFace, FontOrigin};
 
@@ -685,4 +685,22 @@ pub(crate) fn collection(fonts: &[Vec<u8>]) -> Vec<u8> {
     }
     out.extend_from_slice(&body);
     out
+}
+
+/// An EMF picture of `width` by `height` units that holds `records`: the type of each and
+/// its numbers.
+pub(crate) fn emf(width: i32, height: i32, records: &[(u32, &[i32])]) -> Vec<u8> {
+    // The bounds in units and the frame in hundredths of a millimetre, on a device of 10
+    // units a millimetre ([MS-EMF] 2.3.4.2).
+    let mut header = vec![0, 0, width - 1, height - 1, 0, 0, width * 10, height * 10];
+    header.extend([0x464D_4520, 0x1_0000, 0, 0, 0, 0, 0, 0]);
+    header.extend([1000, 2000, 100, 200]);
+    let end: (u32, &[i32]) = (14, &[0, 0, 0]);
+    let mut file = Vec::new();
+    for (kind, numbers) in [(1, &header[..])].iter().chain(records).chain([&end]) {
+        file.extend(kind.to_le_bytes());
+        file.extend((numbers.len() as u32 * 4 + 8).to_le_bytes());
+        file.extend(numbers.iter().flat_map(|number| number.to_le_bytes()));
+    }
+    file
 }

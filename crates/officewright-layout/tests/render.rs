@@ -93,7 +93,7 @@ fn shading_underlines_leaders_and_pictures_are_painted() -> TestResult {
                 .with_underline(Some(Underline::default().with_kind(UnderlineKind::Wave))),
         );
         let image = document.add_image(ImageData::new(ImageFormat::Png, png.clone()));
-        let emf = document.add_image(ImageData::new(ImageFormat::Other("emf".into()), vec![1, 2]));
+        let gif = document.add_image(ImageData::new(ImageFormat::Other("gif".into()), vec![1, 2]));
         let picture = |image| {
             Inline::Object(InlineObject::new(
                 ObjectContent::Picture(Picture::new(image)),
@@ -113,12 +113,12 @@ fn shading_underlines_leaders_and_pictures_are_painted() -> TestResult {
                 Inline::tab(style),
                 Inline::text("12", style),
             ]),
-            Paragraph::new(style).with_inlines([picture(image), picture(emf)]),
+            Paragraph::new(style).with_inlines([picture(image), picture(gif)]),
         ]
     });
     let rendered = render_pdf(&document, &book, &plain())?;
     let pdf = text(rendered.pdf())?;
-    // The paragraph's shading and the placeholder of the EMF picture: filled rectangles.
+    // The paragraph's shading and the placeholder of the GIF picture: filled rectangles.
     assert!(
         pdf.matches(" re\nf").count() + pdf.matches(" re f").count() >= 2,
         "no filled box"
@@ -140,7 +140,7 @@ fn shading_underlines_leaders_and_pictures_are_painted() -> TestResult {
             .entries()
             .iter()
             .any(|entry| entry.kind() == ReportKind::FeatureUnsupported
-                && entry.message().contains("emf")),
+                && entry.message().contains("gif")),
         "{:?}",
         rendered.report()
     );
@@ -388,11 +388,11 @@ fn content_beyond_what_a_pdf_holds_still_renders() -> TestResult {
             "pictures of 40,000 pt",
             document(|document, style| {
                 let image = document.add_image(ImageData::new(ImageFormat::Png, png.clone()));
-                let emf =
-                    document.add_image(ImageData::new(ImageFormat::Other("emf".into()), vec![1]));
+                let gif =
+                    document.add_image(ImageData::new(ImageFormat::Other("gif".into()), vec![1]));
                 vec![Paragraph::new(style).with_inlines([
                     picture(image, 40_000.0, 40_000.0),
-                    picture(emf, 40_000.0, 40_000.0),
+                    picture(gif, 40_000.0, 40_000.0),
                 ])]
             }),
         ),

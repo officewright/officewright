@@ -40,7 +40,13 @@ pub enum ImageFormat {
     Png,
     /// JPEG.
     Jpeg,
-    /// Any other, by a short name such as `emf` or `svg`. Shown as a placeholder of the
+    /// EMF, an enhanced metafile of Windows. Drawn as vector graphics; what it holds and the
+    /// layout does not draw is reported.
+    Emf,
+    /// WMF, the older metafile of Windows, with or without the header that places it. Drawn
+    /// like EMF.
+    Wmf,
+    /// Any other, by a short name such as `gif` or `svg`. Shown as a placeholder of the
     /// same size, and reported.
     Other(String),
 }
