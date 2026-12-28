@@ -627,7 +627,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     pub(super) fn text_bottom(&self) -> Result<f64> {
         let notes = self.footnotes.last();
         let notice = self.notice_room();
-        let bottom = self.body()?.bottom.0 - notes.map_or(0.0, PageNotes::room) - notice;
+        let bottom = self.body_bottom()? - notes.map_or(0.0, PageNotes::room) - notice;
         Ok(if notes.is_some_and(PageNotes::closed) {
             bottom.min(self.cursor)
         } else {
@@ -712,7 +712,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         first: usize,
         top: f64,
     ) -> Result<(usize, bool)> {
-        let bottom = self.body()?.bottom.0 - self.notice_room();
+        let bottom = self.body_bottom()? - self.notice_room();
         let Some(page) = self.footnotes.last() else {
             return Ok((0, false));
         };
@@ -1412,7 +1412,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         location.push(Step::Field("notes"));
         location.push(Step::Index(note.index()));
         location.push(Step::Field("blocks"));
-        let laid = Rc::new(self.lay_out_note(blocks, location, section, Some(note))?);
+        let laid = Rc::new(self.lay_out_note(blocks, location, section, (Some(note), false))?);
         self.note_layouts
             .entry(note)
             .or_default()
@@ -1452,7 +1452,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         location.push(Step::Field(field));
         let laid = Rc::new(NoteLayout {
             special: Some((kind, special)),
-            ..self.lay_out_note(blocks, location, section, None)?
+            ..self.lay_out_note(blocks, location, section, (None, kind == NoteKind::Endnote))?
         });
         self.specials.laid.insert(key, Rc::clone(&laid));
         Ok(laid)
@@ -1460,14 +1460,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
 
     /// `blocks` of a note laid out one under the other with the space between them, at
     /// the width of the current page's body, with the field values of section `section`
-    /// on it and the number of `note`. Their lists count from their start, as those of a
+    /// on it, the number of `note`, and whether they are a separator or the continuation
+    /// notice of endnotes. Their lists count from their start, as those of a
     /// header do: a hypothesis until a Word render.
     fn lay_out_note(
         &mut self,
         blocks: &'d [Block],
         mut location: Location,
         section: usize,
-        note: Option<NoteId>,
+        (note, of_endnotes): (Option<NoteId>, bool),
     ) -> Result<NoteLayout<'d>> {
         let width = self.body()?.width;
         let mut flowed = Vec::new();
@@ -1483,6 +1484,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         report_list_formats(&counters, self.fonts);
         let values = FieldValues {
             note,
+            of_endnotes,
             ..self.field_values(section)
         };
         let mut parts: Vec<(Flowed<'d>, FramePart, f64)> = Vec::new();

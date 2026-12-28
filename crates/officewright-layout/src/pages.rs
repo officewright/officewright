@@ -75,8 +75,9 @@ pub(crate) struct Page {
     /// Whether it is a blank page an odd- or even-page section start put in, which has
     /// no header or footer.
     pub(crate) blank: bool,
-    /// Whether the continuation separator of endnotes is at the top of its body.
-    pub(crate) under_separator: bool,
+    /// The room that the continuation separator of endnotes takes at the top of its body, if
+    /// it is there.
+    pub(crate) under_separator: Option<Pt>,
 }
 
 /// The area of a page the body text flows in, in points from the page's top left
@@ -1893,7 +1894,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // before, which may take more room than the page gives them laid out again: where
             // those laid out again for it hold an object left out so, the rounds start over
             // with no object left out, once.
-            let mut guess = beyond(layout, first, top, self.body()?.bottom.0);
+            let mut guess = beyond(layout, first, top, self.body_bottom()?);
             let mut limit = guess;
             // The item from which the objects are left out because going around them would
             // take the page's first line past its bottom edge, if any.
@@ -2157,6 +2158,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // the page, up to a page or column break, and the first that cannot, which a gap or
         // a room from where it was laid out before may keep off the page only until it is
         // laid out again for it. The lines after it are measured where they go.
+        let bottom = self.bottom_of(page);
         let mut y = top;
         let mut stale = false;
         let mut meets = false;
@@ -2164,7 +2166,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             count_walked();
             stale |= line.above.0 != 0.0 || !line.parts.is_empty() || !line.objects.is_empty();
             let line_top = y + line.above.0;
-            if line_top >= body.bottom.0 - EPSILON && y > top {
+            if line_top >= bottom - EPSILON && y > top {
                 break;
             }
             meets |= exclusions
@@ -2772,9 +2774,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         if header == 0 || band < header || repeats.cut {
             return Ok(false);
         }
-        let body = self.body()?;
         // From the top of the body, or from under the separator of endnotes going on.
-        let room = body.bottom.0 - self.cursor + EPSILON;
+        let room = self.body_bottom()? - self.cursor + EPSILON;
         let section = self.pages.last().map_or(0, |page| page.section);
         if repeats.laid.is_none() {
             self.lay_out_header(prepared, repeats, section);
@@ -3091,7 +3092,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             floats: Vec::new(),
             exclusions: Vec::new(),
             blank,
-            under_separator: false,
+            under_separator: None,
         });
         self.footnotes.push(PageNotes::default());
         if !blank {
@@ -3195,6 +3196,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             section_pages: self.totals.section(section),
             notes: Arc::clone(&self.notes),
             note: self.endnote.and_then(Endnote::note),
+            of_endnotes: false,
         }
     }
 

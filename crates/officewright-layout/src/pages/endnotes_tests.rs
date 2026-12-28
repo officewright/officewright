@@ -9,12 +9,13 @@ use super::{Endnote, Page, Paginated, flow, paginate};
 use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
-    AnchoredObject, Block, Border, BorderStyle, BreakClear, Cell, ColorValue, Document, Field,
-    FieldKind, HeaderFooterSet, HorizontalAnchor, ImageData, ImageFormat, Inline, InlineObject,
-    Level, LevelTextPart, LineSpacing, ListDefinition, ListInstance, ListItem, Margins, Note,
-    NoteId, NoteKind, NotePosition, NoteProps, NoteSeparators, ObjectContent, PageSetup, Paragraph,
-    ParagraphBorders, ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section,
-    SectionStart, Size, Spacing, Table, TextBox, VerticalAnchor, VerticalPosition, Wrap,
+    AnchoredObject, Block, Border, BorderStyle, BreakClear, Cell, ColorValue, CompatMode, Document,
+    DocumentSettings, Field, FieldKind, HeaderFooterSet, HorizontalAnchor, ImageData, ImageFormat,
+    Inline, InlineObject, Level, LevelTextPart, LineSpacing, ListDefinition, ListInstance,
+    ListItem, Margins, Note, NoteId, NoteKind, NotePosition, NoteProps, NoteSeparators,
+    NumberFormat, ObjectContent, PageSetup, Paragraph, ParagraphBorders, ParagraphProps, Picture,
+    Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Spacing, Table, TextBox,
+    VerticalAnchor, VerticalPlacement, VerticalPosition, Wrap,
 };
 use crate::report::{LayoutReport, ReportKind};
 use crate::shape::Shaper;
@@ -53,7 +54,11 @@ struct Notes {
 impl Notes {
     /// With the separator of endnotes a line of 20 pt.
     fn new() -> Self {
-        let mut document = Document::default();
+        Self::of(DocumentSettings::default())
+    }
+
+    fn of(settings: DocumentSettings) -> Self {
+        let mut document = Document::new(settings);
         let style = RunStyle::default()
             .with_fonts(RunFonts::new("Officewright Test"))
             .with_size(Pt(10.0));
@@ -79,7 +84,17 @@ impl Notes {
     /// With a line of 20 pt for each of the separators, `space` after them, and the
     /// continuation notice `C` in a line `notice` high, if it is given.
     fn going_on(space: f64, notice: Option<f64>) -> Self {
-        let mut notes = Self::new();
+        Self::new().continued(space, notice)
+    }
+
+    /// The same as Word 2013 and later lay it out.
+    fn going_on_2013(space: f64, notice: Option<f64>) -> Self {
+        let settings = DocumentSettings::default().with_compat_mode(CompatMode::Word2013);
+        Self::of(settings).continued(space, notice)
+    }
+
+    fn continued(self, space: f64, notice: Option<f64>) -> Self {
+        let mut notes = self;
         let line = |inline: Inline, height: f64, after: f64| -> Block {
             let spacing = Spacing::default()
                 .with_line(LineSpacing::Exact(Pt(height)))
@@ -608,6 +623,195 @@ fn endnotes_go_on_under_their_continuation_separator() {
 }
 
 #[test]
+fn the_continuation_separator_takes_no_room_from_endnotes_in_word_2013() {
+    // On the pages they go on to, eight lines of 20 pt go under the separator, as many as the
+    // body holds without it, the last on the bottom margin of 20 pt; the older modes' seven
+    // are in `endnotes_go_on_under_their_continuation_separator`.
+    let top = [vec![at("A", 36.0), at("---", 53.75)], run_of("E", 6, 76.0)].concat();
+    let under = |count: usize| [vec![at("---", 33.75)], run_of("E", count, 56.0)].concat();
+    let notes = || Notes::going_on_2013(0.0, None);
+    assert_eq!(going_on(notes(), &[14]), [top.clone(), under(8)]);
+    assert_eq!(
+        going_on(notes(), &[6, 10]),
+        [top.clone(), under(8), under(2)]
+    );
+    // The notice goes as low, where the notes go on once more.
+    let notes = || Notes::going_on_2013(0.0, Some(20.0));
+    let noticed = |lines: Vec<(String, f64)>, y: f64| [lines, vec![at("C", y)]].concat();
+    let first = noticed(top[..7].to_vec(), 176.0);
+    assert_eq!(going_on(notes(), &[5, 8]), [first.clone(), under(8)]);
+    assert_eq!(
+        going_on(notes(), &[5, 9]),
+        [first, noticed(under(7), 196.0), under(2)]
+    );
+    // A separator with 30 pt after it takes 50, and only 20 are left below the body: a line
+    // more would go past the edge of the page.
+    let pages = going_on(Notes::going_on_2013(30.0, None), &[4, 7]);
+    let last = |page: &Vec<(String, f64)>| page.last().cloned();
+    assert_eq!(last(&pages[1]), Some(at("E", 186.0)));
+    assert_eq!(pages[1].len(), 6 + 1);
+    // One of 10 pt with 10 after it takes 20 pt, the space included: eight lines again.
+    let mut notes = Notes::going_on_2013(0.0, None);
+    let spacing = Spacing::default()
+        .with_line(LineSpacing::Exact(Pt(10.0)))
+        .with_before(Pt(0.0))
+        .with_after(Pt(10.0));
+    let low = notes
+        .paragraph(vec![Inline::continuation_separator(notes.text)])
+        .with_props(exact().with_spacing(spacing));
+    let separators = notes
+        .document
+        .note_separators(NoteKind::Endnote)
+        .clone()
+        .with_continuation_separator([low.into()]);
+    notes
+        .document
+        .set_note_separators(NoteKind::Endnote, separators);
+    let pages = going_on(notes, &[14]);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[1][1..], run_of("E", 8, 56.0));
+    // Rows go as low, those repeated as header rows included.
+    let notes = Notes::going_on_2013(0.0, None);
+    let row = |text: &str, count: usize| {
+        let lines = notes.lines(Vec::new(), text, count).into();
+        Row::default().with_cells([Cell::default().with_blocks([lines])])
+    };
+    let table: Block = Table::default()
+        .with_grid([Pt(100.0)])
+        .with_rows([
+            row("N", 1).with_header(true),
+            row("E", 5),
+            row("E", 7).with_cant_split(true),
+        ])
+        .into();
+    let (pages, overflows) = referenced(notes, vec![vec![table]]);
+    assert_eq!(overflows, [""; 0]);
+    let rows = [vec![at("N", 56.0)], run_of("E", 7, 76.0)].concat();
+    assert_eq!(pages[1..], [[vec![at("---", 33.75)], rows].concat()]);
+}
+
+#[test]
+fn only_endnotes_go_below_the_body_under_their_continuation_separator() {
+    // In Word 2013 and later too, the text of the next section, right under the notes of the
+    // one before, ends at the bottom of the body, where a line more of them would fit.
+    let sections = |first: usize, inlines: &dyn Fn(&mut Notes) -> Vec<Inline>, text: usize| {
+        let mut notes = Notes::going_on_2013(0.0, None);
+        let content = notes.lines(Vec::new(), "E", first).into();
+        let note = notes
+            .document
+            .add_note(Note::new(NoteKind::Endnote, [content]));
+        let reference = Inline::note_reference(note, true, notes.text);
+        let block = notes.lines(vec![reference], "A", 1).into();
+        let end = NotePosition::SectionEnd;
+        notes.ending(vec![block], SectionStart::NextPage, end);
+        let inlines = inlines(&mut notes);
+        let block = notes.lines(inlines, "A", text).into();
+        notes.ending(vec![block], SectionStart::Continuous, end);
+        notes.pages()[1..].to_vec()
+    };
+    let top = |count: usize| [vec![at("---", 33.75)], run_of("E", count, 56.0)].concat();
+    assert_eq!(
+        sections(11, &|_| Vec::new(), 3),
+        [
+            [top(5), run_of("A", 2, 156.0)].concat(),
+            vec![at("A", 36.0)]
+        ]
+    );
+    // Nor do they go lower above a footnote, which is at the bottom of the body.
+    let noted = |notes: &mut Notes| {
+        [(NoteKind::Footnote, "N", 1), (NoteKind::Endnote, "E", 3)]
+            .map(|(kind, text, count)| {
+                let content = notes.lines(Vec::new(), text, count).into();
+                let note = notes.document.add_note(Note::new(kind, [content]));
+                Inline::note_reference(note, true, notes.text)
+            })
+            .to_vec()
+    };
+    let mut beside = [top(2), vec![at("A", 96.0), at("---", 113.75)]].concat();
+    beside.extend([at("E", 136.0), at("E", 156.0), at("N", 176.0)]);
+    assert_eq!(sections(8, &noted, 1), [beside, top(1)]);
+}
+
+#[test]
+fn the_text_of_endnotes_below_the_body_goes_around_their_objects() {
+    // In Word 2013 and later, the picture that the eighth line under the continuation
+    // separator holds, 140 pt below the first and so below the bottom of the body, moves the
+    // line's text 50 pt to the right.
+    let mut notes = Notes::going_on_2013(0.0, None);
+    let image = notes
+        .document
+        .add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+    let picture = Inline::anchored(
+        AnchoredObject::new(
+            ObjectContent::Picture(Picture::new(image)),
+            Size::new(Pt(50.0), Pt(20.0)),
+            HorizontalAnchor::default(),
+            VerticalAnchor::default().with_placement(VerticalPlacement::Offset(Pt(140.0))),
+        )
+        .with_wrap(Wrap::Square),
+    );
+    let text = notes.lines(Vec::new(), "E", 13);
+    let mut inlines = text.inlines().to_vec();
+    inlines.push(Inline::line_break(BreakClear::None, notes.text));
+    inlines.push(picture);
+    inlines.push(Inline::text("N", notes.text));
+    let note = notes.paragraph(inlines).into();
+    let note = notes
+        .document
+        .add_note(Note::new(NoteKind::Endnote, [note]));
+    let block = notes.referencing(&[note]);
+    notes.section(vec![block]);
+    let (laid, _) = notes.laid();
+    let last = laid.pages[1]
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            DisplayItem::Glyphs(run) => Some((run.origin.x.0, run.origin.y.0)),
+            _ => None,
+        });
+    assert_eq!((laid.pages.len(), last), (2, Some((70.0, 196.0))));
+}
+
+#[test]
+fn the_continuation_separator_of_endnotes_is_as_wide_as_the_body() {
+    // In every mode, unlike that of footnotes, which is as long as the separator from Word
+    // 2013 on.
+    for notes in [Notes::going_on(0.0, None), Notes::going_on_2013(0.0, None)] {
+        let content = vec![vec![notes.lines(Vec::new(), "E", 7).into()]];
+        let mut notes = notes;
+        let ids: Vec<NoteId> = content
+            .into_iter()
+            .map(|blocks| {
+                notes
+                    .document
+                    .add_note(Note::new(NoteKind::Endnote, blocks))
+            })
+            .collect();
+        let block = notes.referencing(&ids);
+        notes.section(vec![block]);
+        let (laid, _) = notes.laid();
+        assert_eq!(widths(&laid), [vec![144.0], vec![260.0]]);
+    }
+}
+
+/// The widths of the separators on each page.
+fn widths(laid: &Paginated) -> Vec<Vec<f64>> {
+    laid.pages
+        .iter()
+        .map(|page| {
+            page.items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Line(line) => Some(line.to.x.0 - line.from.x.0),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
 fn endnotes_none_of_which_fit_under_the_text_start_the_next_page_anew() {
     // The separator alone was on the page before: the one above them is that again.
     let mut notes = Notes::going_on(0.0, Some(20.0));
@@ -619,20 +823,7 @@ fn endnotes_none_of_which_fit_under_the_text_start_the_next_page_anew() {
     notes.section(blocks);
     // The continuation separator would span the body, and the separator a third of a line.
     let (laid, _) = notes.laid();
-    let widths: Vec<Vec<f64>> = laid
-        .pages
-        .iter()
-        .map(|page| {
-            page.items
-                .iter()
-                .filter_map(|item| match item {
-                    DisplayItem::Line(line) => Some(line.to.x.0 - line.from.x.0),
-                    _ => None,
-                })
-                .collect()
-        })
-        .collect();
-    assert_eq!(widths, [vec![], vec![144.0]]);
+    assert_eq!(widths(&laid), [vec![], vec![144.0]]);
     assert_eq!(
         drawn(&laid.pages[1]),
         [at("---", 33.75), at("i", 53.0), at("E", 56.0)]
@@ -1026,6 +1217,11 @@ const LEFT_OUT: &str = "separators and continuation notices of endnotes are left
 
 /// `text` in characters of 0.01 pt and lines of 1 pt.
 fn tiny(notes: &mut Notes, text: String) -> Block {
+    tiny_of(notes, |small| vec![Inline::text(text, small)])
+}
+
+/// What `inlines` makes of the style of such characters, in such lines.
+fn tiny_of(notes: &mut Notes, inlines: impl FnOnce(RunStyleId) -> Vec<Inline>) -> Block {
     let small = notes.document.add_run_style(
         RunStyle::default()
             .with_fonts(RunFonts::new("Officewright Test"))
@@ -1036,7 +1232,7 @@ fn tiny(notes: &mut Notes, text: String) -> Block {
         .with_before(Pt(0.0))
         .with_after(Pt(0.0));
     notes
-        .paragraph(vec![Inline::text(text, small)])
+        .paragraph(inlines(small))
         .with_props(exact().with_spacing(height))
         .into()
 }
@@ -1200,6 +1396,34 @@ fn separators_of_footnotes_leave_less_for_those_of_endnotes() {
     let (pages, overflows) = laid(900_000);
     assert_eq!(pages, [0; 0]);
     assert!(overflows.iter().any(|message| message == LEFT_OUT));
+}
+
+#[test]
+fn a_continuation_separator_that_draws_more_than_is_left_moves_no_endnotes() {
+    // One of a letter and 45,000 page numbers in words is laid out within what laying out a
+    // separator of footnotes of 900,000 bytes leaves of 2^20, but draws 135,000 letters, which
+    // is more: the page the notes go on to starts with them, at the top of its body.
+    let mut notes = Notes::new();
+    let long = tiny_of(&mut notes, |small| {
+        let words =
+            Field::new(FieldKind::Page, small).with_format(Some(NumberFormat::CardinalText));
+        let mut inlines = vec![Inline::text("B", small)];
+        inlines.extend(std::iter::repeat_n(Inline::Field(words), 45_000));
+        inlines
+    });
+    notes.document.set_note_separators(
+        NoteKind::Endnote,
+        NoteSeparators::default().with_continuation_separator([long]),
+    );
+    let footnote = with_footnote(&mut notes, 900_000);
+    let end = notes.lines(Vec::new(), "E", 9).into();
+    let end = notes.document.add_note(Note::new(NoteKind::Endnote, [end]));
+    let reference = Inline::note_reference(end, true, notes.text);
+    let block = notes.paragraph(vec![reference]).into();
+    notes.section(vec![footnote, block]);
+    let (laid, report) = notes.laid();
+    assert_eq!(drawn(&laid.pages[1])[0], at("E", 36.0));
+    assert!(report.entries().iter().any(|e| e.message() == LEFT_OUT));
 }
 
 #[test]

@@ -10,16 +10,15 @@
 //! right under the last note of the one before (`E-endnote-section-end.docx`, case 02).
 //!
 //! Notes that go on to another page do so under their continuation separator, at the top of
-//! its body, and with their continuation notice under what stays, if they have one.
-//!
-//! Hypotheses, which the documents of #837 ask Word, without a render yet:
+//! its body, and with their continuation notice under what stays, if they have one. Word's
+//! renders show how:
 //!
 //! - the keep rules and the widow control of the text cut the notes over pages, also one
-//!   longer than a page, and the continuation separator is above the rest, as long as that
-//!   of footnotes (`E-endnote-pages.docx`; cases of its own at the end of the document in
-//!   `-end` and `-end-off`);
-//! - the separator is kept on the page of the first lines under it, as that of footnotes is,
-//!   and is not followed by the continuation separator where it moves (case 08 there, and
+//!   longer than a page (`E-endnote-pages.docx`; `-end` and `-end-off` at the end of the
+//!   document). The continuation separator above the rest is as wide as the body in modes 14
+//!   and 15, and takes no room from the notes in Word 2013 and later ([`Pager::bottom_of`]);
+//! - the separator is on the page of the first lines under it, as that of footnotes is, and
+//!   is not followed by the continuation separator where it moves (case 08 there, and
 //!   `-room-end`);
 //! - the notice comes under the last line with its own space before, and takes its room from
 //!   the notes of the page (`E-endnote-pages-notice.docx`);
@@ -29,10 +28,12 @@
 //!   two paragraphs, and so does the separator's space after with the first note's before
 //!   (cases 03 to 06 there);
 //! - tables and pictures are laid out as in the text (cases 07 and 08 there);
-//! - a section's notes come at its end, in the width of its page, also where it has text in
-//!   columns (`E-endnote-section-columns.docx`);
-//! - the older modes place endnotes as mode 15 does, the only one a render shows
+//! - the older modes place endnotes as mode 15 does but for that room
 //!   (`E-endnote-pages-14.docx`, `E-endnote-beside-14.docx`).
+//!
+//! Not yet: where a section's text is in columns, Word sets its notes in columns too, as even
+//! as those of the text, under one separator above the first (`E-endnote-section-columns.docx`,
+//! cases 01 to 03). They take the width of the body here, as the text does.
 //!
 //! Hypotheses that no document asks yet: the continuation separator is there also where the
 //! page ends between two notes, and the space between it and what follows is that between two
@@ -51,14 +52,14 @@ use officewright_core::Pt;
 
 use super::footnotes::{At, MAX_SEPARATORS, NoteLayout, Special, report_separators_left_out};
 use super::{
-    EPSILON, Flowed, PageSink, Pager, Walk, layout_cost, page_box, report_list_formats,
+    EPSILON, Flowed, Page, PageSink, Pager, Walk, layout_cost, page_box, report_list_formats,
     space_laid_above, stack_space, trailing_space,
 };
 use crate::display::Point;
 use crate::error::Result;
 use crate::fonts::Fonts;
 use crate::ir::{
-    Block, Document, Inline, MAX_TABLE_DEPTH, NoteId, NoteKind, NotePosition, PageSetup,
+    Block, CompatMode, Document, Inline, MAX_TABLE_DEPTH, NoteId, NoteKind, NotePosition, PageSetup,
 };
 use crate::itemize::{FieldValues, computed, hidden};
 use crate::lines::Line;
@@ -412,9 +413,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok(());
         };
         if self.put_continuation(&separator, (self.cursor, 0.0)) {
-            self.cursor += separator.height + trailing_space(self.document, last);
+            let room = separator.height + trailing_space(self.document, last);
+            self.cursor += room;
             if let Some(page) = self.pages.last_mut() {
-                page.under_separator = true;
+                page.under_separator = Some(Pt(room));
             }
         }
         Ok(())
@@ -454,14 +456,46 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         true
     }
 
+    /// The bottom of the body of `page`, the current one, for what is placed on it. Word 2013
+    /// and later take the room of the continuation separator at the top of a page from no
+    /// endnote under it, so that they go lower by that room: Word's render of
+    /// `E-endnote-pages.docx` has 58 lines of 12 pt under it on page 14, all that the note of
+    /// case 07 fills, the last to 10 pt past the bottom margin, and that of
+    /// `E-endnote-pages-14.docx` has 57. Hypotheses: that tables and the continuation notice
+    /// go as low, and so do the endnotes of a later section on the page, but not the text
+    /// between them, nor endnotes above footnotes; and that nothing goes past the edge of the
+    /// page.
+    pub(super) fn bottom_of(&self, page: &Page) -> f64 {
+        let bottom = page.body.bottom.0;
+        let lower = matches!(self.endnote, Some(Endnote::Note { .. }))
+            && self.document.settings().compat_mode() >= CompatMode::Word2013
+            && self
+                .footnotes
+                .last()
+                .is_none_or(|notes| notes.room() == 0.0);
+        match page.under_separator {
+            Some(room) if lower => (bottom + room.0).min(page.height.0).max(bottom),
+            _ => bottom,
+        }
+    }
+
+    /// [`Self::bottom_of`] the current page.
+    pub(super) fn body_bottom(&self) -> Result<f64> {
+        let bottom = self.body()?.bottom.0;
+        Ok(self
+            .pages
+            .last()
+            .map_or(bottom, |page| self.bottom_of(page)))
+    }
+
     /// The space of `part`, the first on the current page, under the continuation separator
     /// above it beyond the separator's own, which the cursor is under already; `None` where
     /// there is none.
     pub(super) fn space_under_continuation(&self, part: &Flowed<'_>) -> Option<f64> {
-        let page = self.pages.last().filter(|page| page.under_separator)?;
-        if !self.page_is_empty() {
-            return None;
-        }
+        let page = self
+            .pages
+            .last()
+            .filter(|page| page.under_separator.is_some())?;
         let special = (NoteKind::Endnote, Special::ContinuationSeparator);
         let last = self.specials.laid(special, page.body.width)?.last()?;
         let space = stack_space(self.document, Some(last), part);
