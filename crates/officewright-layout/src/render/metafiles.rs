@@ -21,8 +21,8 @@ use cut::{Cutter, TooMany};
 /// The most that the EMF and WMF pictures of a document [`cost`] together, each counted every
 /// time it is drawn. A picture of a few kilobytes in a header could otherwise make a PDF of any
 /// size, and one shown many times on a page take any amount of memory, since all a page draws
-/// is held at once. This much takes up to about 100 MB and 3 seconds. What cutting a picture
-/// adds to it counts too ([`Cutter`]).
+/// is held at once. This much takes up to about 300 MB and 3 seconds, most of it for a line of
+/// a million corners that is cut. What cutting a picture adds to it counts too ([`Cutter`]).
 const MAX_COST: usize = 1 << 20;
 
 /// What a path costs besides its segments, and a text besides its characters: its settings and
