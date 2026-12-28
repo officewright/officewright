@@ -1173,7 +1173,9 @@ fn a_page_break_before_a_next_column_section_starts_a_page() {
 }
 
 #[test]
-fn a_next_column_section_goes_on_in_the_next_column_of_the_same_columns() {
+fn a_next_column_section_starts_a_page_whatever_the_columns() {
+    // Word's render of `E-columns-break.docx`, case 05: after a section of the same two
+    // columns that fills part of the first.
     let case = |first: usize, columns: Columns, page: PageSetup| {
         areas(&document(|style, _| {
             vec![
@@ -1187,12 +1189,8 @@ fn a_next_column_section_goes_on_in_the_next_column_of_the_same_columns() {
             ]
         }))
     };
-    // From the first column to the second, keeping the space above; from the second to the
-    // next page.
-    assert_eq!(
-        case(3, two(), setup()),
-        [vec![run_of(0, 3, 20.0), vec![(3, 0..1, 30.0)]]]
-    );
+    let on_a_new_page = [vec![run_of(0, 3, 20.0)], vec![vec![(3, 0..1, 30.0)]]];
+    assert_eq!(case(3, two(), setup()), on_a_new_page);
     assert_eq!(
         case(9, two(), setup()),
         [
@@ -1200,8 +1198,7 @@ fn a_next_column_section_goes_on_in_the_next_column_of_the_same_columns() {
             vec![vec![(9, 0..1, 30.0)]]
         ]
     );
-    // Other columns, or another page: on a new page.
-    let on_a_new_page = [vec![run_of(0, 3, 20.0)], vec![vec![(3, 0..1, 30.0)]]];
+    // After other columns, or another page.
     assert_eq!(case(3, wide(&[80.0, 160.0]), setup()), on_a_new_page);
     assert_eq!(case(3, Columns::default(), setup()), on_a_new_page);
     let other = setup().with_size(PageSize::new(Pt(400.0), Pt(200.0)));
@@ -1664,56 +1661,29 @@ fn columns_a_continuous_section_follows_are_reported_as_not_balanced() {
         blocks
     };
     assert!(report(two(), &broken_before, below, false));
-    // A line in each column, the second of a next-column section: neither has more to balance.
-    let document = document(|style, _| {
-        let section = |start| {
-            Section::new(setup())
-                .with_start(start)
-                .with_columns(two())
-                .with_blocks(one_line_each(style, 1))
-        };
-        vec![
-            section(SectionStart::NextPage),
-            section(SectionStart::NextColumn),
-            section(below),
-        ]
-    });
-    let (laid, messages) = lay(&document);
-    assert_eq!(laid.pages[0].areas.len(), 2);
-    assert!(
-        !messages.iter().any(|m| m.contains("not balanced")),
-        "{messages:?}"
-    );
 }
 
 #[test]
 fn footnotes_beneath_the_text_of_a_column_are_so_as_its_section_says() {
-    // A line in the first column, then a next-column section of the same columns with a line
-    // that references a note of one line: right below its line, or at the foot of its
-    // column, as its own section says, whatever that of the page does.
-    let case = |beneath: [bool; 2]| {
+    // A line and a column break in the first column, then a line that references a note of
+    // one line: right below its line, or at the foot of its column.
+    let case = |position: NotePosition| {
         let document = with_notes(&[1], |style, notes| {
-            let section = |beneath: bool, block: Block| {
-                let position = if beneath {
-                    NotePosition::BeneathText
-                } else {
-                    NotePosition::PageBottom
-                };
+            let broken = vec![Inline::text("A", style), Inline::column_break(style)];
+            vec![
                 Section::new(setup())
                     .with_columns(two())
                     .with_footnotes(NoteProps::footnotes().with_position(position))
-                    .with_blocks(vec![block])
-            };
-            vec![
-                section(beneath[0], lines(style, 1, exact())),
-                section(beneath[1], referencing(style, notes[0]))
-                    .with_start(SectionStart::NextColumn),
+                    .with_blocks(vec![
+                        paragraph(style, broken, exact()),
+                        referencing(style, notes[0]),
+                    ]),
             ]
         });
         drawn_lines(&lay(&document).0.pages[0])
     };
-    assert_eq!(case([false, true]), [(160.0, 280.0, 53.75)]);
-    assert_eq!(case([true, false]), [(160.0, 280.0, 153.75)]);
+    assert_eq!(case(NotePosition::BeneathText), [(160.0, 280.0, 53.75)]);
+    assert_eq!(case(NotePosition::PageBottom), [(160.0, 280.0, 153.75)]);
 }
 
 #[test]

@@ -1635,7 +1635,6 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
                 .unwrap_or_default();
             let at_top = match start {
                 SectionStart::Continuous => true,
-                SectionStart::NextColumn => starts_area,
                 // The columns before may hold the rest of a footnote alone.
                 _ => position == 0 && (fragment.area == 0 || document.has_notes()),
             };
@@ -1646,7 +1645,7 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
                     fragment.paragraph - 1
                 ));
             }
-            let next_page = !matches!(start, SectionStart::Continuous | SectionStart::NextColumn);
+            let next_page = start != SectionStart::Continuous;
             if starts_section && next_page && page.section != flowed.section {
                 return Err(format!(
                     "page {number} of section {} holds the start of section {}",

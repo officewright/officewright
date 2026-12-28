@@ -102,10 +102,6 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
             .fragments
             .iter()
             .rev()
-            .take_while(|fragment| {
-                let area = page.areas.get(fragment.area);
-                area.is_some_and(|area| area.section == section)
-            })
             .take(2)
             .map(|fragment| fragment.lines.len())
             .sum();

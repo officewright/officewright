@@ -1248,8 +1248,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     // The first paragraph of a section that starts a page keeps its space
                     // above there (`E-space-before-top.docx`, `-11`, `-12` and `-14`), before
                     // Word 2013 less the space below the paragraph before it
-                    // (`paragraph::space_at_page_start`). So does that of one that starts a
-                    // column, a hypothesis until a Word render (#785).
+                    // (`paragraph::space_at_page_start`).
                     kept_top = true;
                     broke_page = true;
                     pending_break = None;
@@ -1688,10 +1687,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
 
     /// Starts section `index`: on a new page, or, unless a page break (`after_break`) ended
     /// the paragraph before, on the current one for a continuous section of one column and
-    /// the same page setup, or in the next column. Returns whether it started a new
-    /// page or column. The current page keeps the section it started in: a continuous
-    /// section's headers and footers apply from its next page, as Word's renders of
-    /// `E-section-continuous-headers.docx` and `E-section-continuous-title.docx` show.
+    /// the same page setup. Returns whether it started a new page. The current page keeps
+    /// the section it started in: a continuous section's headers and footers apply from its
+    /// next page, as Word's renders of `E-section-continuous-headers.docx` and
+    /// `E-section-continuous-title.docx` show.
     fn start_section(
         &mut self,
         index: usize,
@@ -1778,20 +1777,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 self.new_page(index)?;
                 Ok(true)
             }
-            // A next-column start goes on in the next column where the section has the page
-            // setup and the columns of the one before, and keeps the space above its first
-            // paragraph there as at the top of a page: hypotheses until a Word render
-            // (#785). After a page break it starts on the next page, as the text would.
-            SectionStart::NextColumn
-                if !after_break
-                    && !goes_on
-                    && previous.is_some_and(|previous| previous.columns() == section.columns()) =>
-            {
-                self.next_area(index)?;
-                Ok(true)
-            }
-            // Else it is a next-page start: Word's render of `E-section-next-column.docx`
-            // shows it for sections of one column, and for others it is a hypothesis (#785).
+            // A next-column start is a next-page start, in one column as Word's render of
+            // `E-section-next-column.docx` shows, and after a section of the same two columns
+            // that fills part of the first, as `E-columns-break.docx` case 05 does. Between
+            // sections of other columns, and in modes before 15, it is a hypothesis.
             _ => {
                 self.new_page(index)?;
                 Ok(true)
