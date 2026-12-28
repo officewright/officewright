@@ -49,6 +49,12 @@
 //! together, case 02: six lines kept with six more, both beside the rest of a note of fifty
 //! lines, #728).
 //!
+//! The rests of notes take their room on a page before the header rows of a table that
+//! goes on there, as before any other text; these are repeated only where the rests leave
+//! them room with more of their table (`Pager::repeat_header`, #881). A hypothesis until a
+//! Word render, as no reference has a note going on past the page of a table with header
+//! rows.
+//!
 //! A line whose note cannot start on the page, where not even its first part fits, moves
 //! to the next page with its notes in Word 2013 and later (mode 15: `E-footnote-no-room.docx`
 //! cases 02 and 04). The older modes keep the line where it is here, and put the whole note
