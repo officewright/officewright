@@ -15346,6 +15346,12 @@ def documents() -> list[Doc]:
         cell_spacing_own_borders(),
         cell_spacing_joined(),
         cell_spacing_cut(),
+        columns_uneven(),
+        columns_uneven(14),
+        tab_past_object(12),
+        tab_past_object(14),
+        tab_past_object(),
+        style_list_properties(),
     ]
 
 
@@ -16518,6 +16524,208 @@ def cell_spacing_cut() -> Doc:
         "where the fill ends and starts, for a first, a last and an only row that is cut, for "
         "a break between two rows, and for a table in a cell of another",
         body + para(run("End of the document.")),
+    )
+
+
+# The last questions for the run of Word of 2026-12-29: columns of different widths that Word
+# balances (#1090), a tab whose stop lies past the end of its line, beside a picture (#741), and
+# styles that name a list (#1091).
+
+
+def uneven(*widths: int) -> str:
+    """Columns of these widths in points, 36 pt apart; with the gaps they fill the 468 pt of a
+    Letter page's text."""
+    last = len(widths) - 1
+    return columns(len(widths), equal_width=False, widths=tuple(
+        (twips(w), 720 if k < last else None) for k, w in enumerate(widths)))
+
+
+def short_words(prefix: str, count: int) -> str:
+    """The prefix and count words of 20 pt in Liberation Sans 11 pt, numbered."""
+    return " ".join([prefix, *(f"w{k:02d}" for k in range(1, count + 1))])
+
+
+def columns_uneven(mode: int = 15) -> Doc:
+    narrow_first, wide_first = uneven(144, 288), uneven(288, 144)
+    # What the paragraphs have, and the words of each: 8 take one line of 288 pt and two of 144,
+    # 15 take two and three, 20 take two and four; 5 take one line of 156 pt and two of 120.
+    kept, free = {"widow_control": True}, {"widow_control": False}
+    asked = [
+        ("144 and 288 pt, a paragraph of 2 or 1 lines, widow control", narrow_first, kept, [8]),
+        ("288 and 144 pt, a paragraph of 1 or 2 lines, widow control", wide_first, kept, [8]),
+        ("144 and 288 pt, a paragraph of 3 or 2 lines, no widow control", narrow_first, free,
+         [15]),
+        ("144 and 288 pt, 2 paragraphs of 2 or 1 lines, widow control", narrow_first, kept,
+         [8, 8]),
+        ("144 and 288 pt, a paragraph of 4 or 2 lines, w:keepLines", narrow_first,
+         {**free, "keep_lines": True}, [20]),
+        ("120, 120 and 156 pt, a paragraph of 2, 2 or 1 lines, widow control",
+         uneven(120, 120, 156), kept, [5]),
+    ]
+    cases = []
+    for n, (label, cols, props, counts) in enumerate(asked, 1):
+        inside = [(run(short_words(f"c{n:02d} p{k}", count)), {"space": EXACT_20, **props})
+                  for k, count in enumerate(counts, 1)]
+        sections = [{"paragraphs": [col_line(f"c{n:02d} above, one column")]},
+                    in_columns(inside, cols, "continuous"), one_column_after(f"c{n:02d}")]
+        cases.append((f"Case {n:02d}: {label}", [{**s, "size": LETTER} for s in sections]))
+    return columns_doc(
+        f"E-columns-uneven{'' if mode == 15 else f'-{mode}'}",
+        "Whether the first of balanced columns of different widths can stay empty: a paragraph "
+        "that takes fewer lines in a later, wider column than in the first and may not be cut, "
+        "for widow control or w:keepLines, the same with the wider column first, one that may "
+        "be cut, and two in a row, in columns of 144 and 288 pt and of 120, 120 and 156 pt, "
+        "between continuous breaks and a line across the page; Liberation Sans, exact 20 pt "
+        f"lines; each case on its own page, named in its header; compatibility mode {mode}",
+        cases, mode)
+
+
+# The stop of each case of E-tab-past-object, the end indent and the picture's place, in points
+# from the left margin of a Letter page (its text is 468 pt wide), None without a picture.
+PAST_OBJECT = [
+    ("the line ends at 348 pt, the picture from 360 pt, the stop at 380 pt, over it",
+     380, 120, 360),
+    ("as case 01, the stop at 355 pt, between the line's end and the picture", 355, 120, 360),
+    ("as case 01, the stop at 430 pt, past the picture", 430, 120, 360),
+    ("the line ends at the margin, 468 pt, the picture from 474 pt, the stop at 490 pt",
+     490, 0, 474),
+    ("the picture from 204 pt, in the line, the stop at 234 pt, over it", 234, 0, 204),
+    ("the picture from 100 pt, in the line, the stop at 200 pt, past it", 200, 0, 100),
+    ("as case 01, no picture (to compare)", 380, 120, None),
+]
+
+
+def tab_past_object(mode: int = 15) -> Doc:
+    # An empty line keeps each label clear of the picture below it.
+    body = ""
+    for n, (label, stop, indent, across) in enumerate(PAST_OBJECT, 1):
+        picture = part_picture(n, across) if across is not None else ""
+        body += (para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1) + para()
+                 + para(picture + run(f"c{n:02d} start") + tab_run()
+                        + run("AAAA " + part_text(n, 1, 5)),
+                        tabs=[("left", twips(stop))],
+                        **({"ind": {"right": twips(indent)}} if indent else {}))
+                 + para(run(f"C{n:02d} the paragraph after it")))
+    return exact_20_doc(
+        f"E-tab-past-object{'' if mode == 15 else f'-{mode}'}",
+        "Where Word puts the text after a tab whose one stop lies past the end of its line, when "
+        "a floating picture stands beside that end: a picture of 60 x 160 pt, wrapped square on "
+        "both sides with no distances, with the stop over it, before it and past it, in the "
+        "paragraph's end indent and in the page's margin; a picture inside the line with the "
+        f"stop over it and past it; and no picture; in compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        media=(WRAP_PICTURE,),
+        last_section=section(size=LETTER),
+    )
+
+
+def based_style(style_id: str, ppr_xml: str, based_on: str) -> str:
+    """para_style() of a style based on another than Normal."""
+    return para_style(style_id, ppr_xml).replace('<w:basedOn w:val="Normal"/>',
+                                                 f'<w:basedOn w:val="{based_on}"/>')
+
+
+# The label tells the level: "1.", "a." and "i.", each narrower than the hanging indent of 18 pt.
+LEVEL_FORMATS = ("decimal", "lowerLetter", "lowerRoman")
+
+
+def style_list_properties() -> Doc:
+    # Level 0 of list 1 starts its text at 36 pt, level 1 at 72 pt and level 2 at 108 pt; list 2
+    # has the same levels, each linked to a style.
+    def levels(styles: tuple[str | None, ...] = (None,) * 3) -> list[str]:
+        return [level(k, fmt, f"%{k + 1}.", left=720 * (k + 1), hanging=360, p_style=name)
+                for k, (fmt, name) in enumerate(zip(LEVEL_FORMATS, styles))]
+
+    def one_level(props: str) -> list[str]:
+        """Level 0 alone, with these further paragraph properties, as (before w:ind, after)."""
+        before, _, after = props.partition("|")
+        return [level(0, "decimal", "%1.", left=720, hanging=360)
+                .replace("<w:ind ", before + "<w:ind ").replace("</w:pPr>", after + "</w:pPr>")]
+
+    def names(num_id: int | None = None, ilvl: int | None = None) -> str:
+        """A w:numPr of either part or both."""
+        return ("<w:numPr>" + (f'<w:ilvl w:val="{ilvl}"/>' if ilvl is not None else "")
+                + (f'<w:numId w:val="{num_id}"/>' if num_id is not None else "") + "</w:numPr>")
+
+    def stop(position: int) -> str:
+        return f'<w:tabs><w:tab w:val="left" w:pos="{position}"/></w:tabs>'
+
+    ten, twenty = '<w:ind w:left="200"/>', '<w:ind w:left="400"/>'
+    right = '<w:jc w:val="right"/>'
+    numbering = (
+        abstract_num(1, "5C3A0E01", levels())
+        + abstract_num(2, "5C3A0E02", levels(("Linked1", "Linked2", "Linked3")))
+        + abstract_num(3, "5C3A0E03", one_level('|<w:jc w:val="center"/>'))
+        + abstract_num(4, "5C3A0E04", one_level(stop(2200) + "|"))
+        + "".join(num(k, k) for k in (1, 2, 3, 4)))
+    styles = "".join((
+        para_style("A", names(1) + ten),
+        based_style("Plain", "", "A"),
+        based_style("B", names(ilvl=1), "A"),
+        based_style("C", twenty, "A"),
+        based_style("D", names(ilvl=1) + twenty, "A"),
+        based_style("Again", names(1, 1), "A"),
+        para_style("Flush", names(1) + '<w:ind w:left="200" w:firstLine="0"/>'),
+        based_style("FlushB", names(ilvl=1), "Flush"),
+        para_style("Bare", names(1)),
+        based_style("BareB", names(ilvl=1), "Bare"),
+        para_style("Linked1", names(2)),
+        based_style("Linked2", names(ilvl=1) + ten, "Linked1"),
+        based_style("Linked3", names(ilvl=2), "Linked2"),
+        para_style("Right", names(3) + right),
+        para_style("NoJc", names(3)),
+        para_style("Stop", names(4) + stop(3400)),
+        para_style("NoStop", names(4)),
+    ))
+    # (what the case is, the paragraph's style, its own w:numPr)
+    cases: list[tuple[str, str, str | None]] = [
+        ("A names the list and gives w:left 10 pt", "A", None),
+        ("a style based on A that gives neither", "Plain", None),
+        ("B, based on A, gives w:ilvl 1 alone", "B", None),
+        ("A, and w:ilvl 1 alone in the paragraph's own w:numPr", "A", '<w:ilvl w:val="1"/>'),
+        ("A, and the same list and level 0 in the paragraph's own w:numPr", "A",
+         '<w:ilvl w:val="0"/><w:numId w:val="1"/>'),
+        ("C, based on A, gives w:left 20 pt alone", "C", None),
+        ("D, based on A, gives w:ilvl 1 and w:left 20 pt", "D", None),
+        ("a style based on A that names the list again, with w:ilvl 1", "Again", None),
+        ("a style that names the list and gives w:left 10 pt and w:firstLine 0", "Flush", None),
+        ("a style based on that of case 09 that gives w:ilvl 1 alone", "FlushB", None),
+        ("a style that gives w:ilvl 1, its base the list and no indent (to compare)", "BareB",
+         None),
+        ("linked to level 1, based on level 0's style, gives w:ilvl 1 and w:left 10 pt",
+         "Linked2", None),
+        ("linked to level 2, based on the style of case 12, gives w:ilvl 2 alone", "Linked3",
+         None),
+        ("the level centred, the style names the list and gives w:jc right", "Right", None),
+        ("the level centred, the style gives no w:jc (to compare)", "NoJc", None),
+        ("the level has a tab stop at 110 pt, the style gives one at 170 pt", "Stop", None),
+        ("the level has a tab stop at 110 pt, the style gives none (to compare)", "NoStop",
+         None),
+    ]
+
+    def sample(n: int, style_id: str, own: str | None) -> str:
+        if "tab stop" in cases[n - 1][0]:
+            words = run(f"C{n:02d}") + "".join(tab_run() + run(w) for w in ("one", "two", "three"))
+        else:
+            words = lines([f"C{n:02d} the paragraph", f"C{n:02d} its second line"])
+        return para(words, p_style=style_id, num_pr=own)
+
+    return exact_20_doc(
+        "E-style-list-properties",
+        "Which indents, alignment and tab stops a paragraph has whose style names a list, those "
+        "of the style or of the list's level (left 36, 72 and 108 pt, hanging 18): a style that "
+        "gives w:left 10 pt with the list, styles based on it that give nothing, another level, "
+        "another indent, both, or the list again, and another level or the same list in the "
+        "paragraph itself; the same with w:firstLine 0, without an indent, and with styles the "
+        "levels are linked to; and a style's w:jc and tab stop against the level's",
+        "".join(
+            para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1 and n % 9 == 1)
+            + sample(n, style_id, own)
+            for n, (label, style_id, own) in enumerate(cases, 1))
+        + para(run("End of the document.")),
+        styles=styles,
+        numbering=numbering,
     )
 
 
