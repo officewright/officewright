@@ -3422,8 +3422,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// on such a page starts the next one, though the table leaves room (`repeats.ends_page`).
     /// Measured in Word's renders of `E-table-header-repeat-tall.docx` for the first and of
     /// `E-table-header-repeat-off.docx` (case 02, #718) for the second, where that row is the
-    /// table's last; that more rows after it change nothing is a hypothesis, as they do not
-    /// after header rows that are too tall.
+    /// table's last, in compatibility mode 15 and without columns. Hypotheses until a Word
+    /// render: that more rows after it change nothing, as they do not after header rows that
+    /// are too tall, that the other modes do the same, and that in columns what follows
+    /// starts the next column.
     ///
     /// They are not repeated either where they leave no room for the least of a row that may
     /// split, or of one taller than the page, or where it is a floating table that leaves the
