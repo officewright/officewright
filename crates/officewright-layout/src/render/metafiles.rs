@@ -188,7 +188,8 @@ fn left_out_of_it(omission: Omission) -> String {
     let what = match omission {
         Omission::Text => "text in EMF and WMF pictures is not drawn",
         Omission::Clips => {
-            "clips joined out of several areas in EMF and WMF pictures cut off nothing"
+            "some clips in EMF and WMF pictures, such as those joined out of several areas, cut \
+             off nothing"
         }
         Omission::Mixing => {
             "drawing that mixes with the colours under it in EMF and WMF pictures covers them"

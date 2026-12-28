@@ -428,6 +428,11 @@ mod tests {
                 Class::NotRequired,
             ),
             (
+                "some clips in EMF and WMF pictures, such as those joined out of several areas, \
+                 cut off nothing",
+                Class::NotRequired,
+            ),
+            (
                 "pointed corners of lines in EMF and WMF pictures are cut off where they would be \
                  longer than 10 times the line's width, whatever other limit the picture sets",
                 Class::NotRequired,
