@@ -338,3 +338,48 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::NumberFormat;
+    use crate::tables::Drawn;
+
+    #[test]
+    fn a_place_in_a_note_is_as_far_after_or_in_the_same_page_number_with_another() {
+        // Two numbers ten bytes long, as in words, at bytes 5 and 30, and the same text with
+        // numbers of three bytes and of twelve.
+        let part = |fields: [Range<usize>; 2]| {
+            let number = PageNumber {
+                page: 1,
+                format: NumberFormat::Decimal,
+            };
+            LaidPart {
+                frame: FramePart::Floating(Drawn::default(), (0.0, 0.0)),
+                down: vec![0.0],
+                fields: fields.map(|field| (field, number.clone())).into(),
+                shown: Vec::new(),
+            }
+        };
+        let here = part([5..15, 30..40]);
+        let shorter = part([5..8, 23..26]);
+        let longer = part([5..17, 32..44]);
+        for (at, in_shorter, in_longer) in [
+            (0, 0, 0),
+            // Before the first number, in it, at its end and after it.
+            (5, 5, 5),
+            (7, 7, 7),
+            (12, 8, 12),
+            (15, 8, 17),
+            (20, 13, 22),
+            // The same of the second.
+            (30, 23, 32),
+            (32, 25, 34),
+            (38, 26, 40),
+            (45, 31, 49),
+        ] {
+            assert_eq!(here.byte_in(at, &shorter), in_shorter, "{at}");
+            assert_eq!(here.byte_in(at, &longer), in_longer, "{at}");
+        }
+    }
+}
