@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 148] = [
+pub const MESSAGES: [(&str, Option<&str>); 149] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -254,6 +254,12 @@ pub const MESSAGES: [(&str, Option<&str>); 148] = [
     ("is not installed: its symbols are drawn", None),
     // Not required: fields shown with their stored result, as phase 1 lays them out.
     ("fields other than page, numpages and sectionpages", None),
+    // Not required: phase 1 names page numbers and stored results; Word draws a check box of
+    // a legacy form from the field's data (#826).
+    (
+        "check boxes of legacy forms (formcheckbox) are not drawn",
+        None,
+    ),
 ];
 
 /// The class of a report entry.
@@ -285,6 +291,11 @@ mod tests {
             (
                 "endnotes are not laid out yet: their texts are left out",
                 Class::Required("notes"),
+            ),
+            (
+                "check boxes of legacy forms (FORMCHECKBOX) are not drawn, here and wherever else \
+                 the document has them",
+                Class::NotRequired,
             ),
             (
                 "notes that start their numbers again on each page but that no page lays out \

@@ -4646,6 +4646,8 @@ mod bookmarks;
 mod drawing;
 mod embedded_fonts;
 mod field;
+#[cfg(feature = "pdf")]
+mod form_fields;
 mod format;
 #[cfg(feature = "pdf")]
 mod hidden_layout;
