@@ -905,6 +905,9 @@ pub fn degradations(report: &Report) -> Degradations {
         };
         out.checked += 1;
         for entry in entries {
+            if file.broken_links.contains(&entry.message) {
+                continue;
+            }
             let feature = match features::classify(&entry.kind, &entry.message) {
                 features::Class::Required(feature) => feature.to_owned(),
                 features::Class::Unclassified => format!("{UNCLASSIFIED}{}", entry.message),
@@ -1214,6 +1217,7 @@ mod tests {
             content: None,
             content_error: None,
             stories_not_shown: None,
+            broken_links: Vec::new(),
         }
     }
 
@@ -2252,28 +2256,58 @@ mod tests {
         }
     }
 
-    /// The layout leaves out a link to a bookmark the document lacks, and says so: row 12
-    /// classes its entry as degrading no required feature. A link to a bookmark it has, by the
-    /// same name, has no entry.
+    /// Row 12 counts a link the PDF lacks unless it is broken in the document itself: one to a
+    /// bookmark no part of the document has. The layout's words are the same for both.
     #[test]
-    fn the_entry_about_a_link_to_a_missing_bookmark_is_classed() {
-        let document = |bookmark: &str| {
-            unsupported(&format!(
-                r#"<w:p><w:hyperlink w:anchor="Terms"><w:r><w:t>See</w:t></w:r></w:hyperlink></w:p>
-                   <w:p><w:bookmarkStart w:id="0" w:name="{bookmark}"/><w:r><w:t>Terms</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#
-            ))
+    fn a_link_left_out_counts_unless_the_document_lacks_its_bookmark() {
+        let counted = |anchor: &str, target: &str| {
+            let body = format!(
+                r#"<w:p><w:hyperlink w:anchor="{anchor}"><w:r><w:t>See</w:t></w:r></w:hyperlink></w:p><w:p>{target}</w:p>"#
+            );
+            let entries: Vec<_> = unsupported(&body)
+                .iter()
+                .map(|message| entry("feature-unsupported", message))
+                .collect();
+            let bookmarks = content::scan_bytes(noted_document(&body))
+                .unwrap()
+                .bookmarks;
+            let mut file = rendered("c/a.docx", &[], &["Carlito-Regular"], &[], &[]);
+            file.broken_links = features::broken_links(&entries, &bookmarks);
+            let (left_out, broken) = (entries.len(), file.broken_links.len());
+            file.layout_report = Some(entries);
+            let found = degradations(&Report::new(vec![file])).found;
+            assert!(
+                found.iter().all(|(_, feature)| feature == "links"),
+                "{found:?}"
+            );
+            (left_out, broken, found.len())
         };
-        let entries: Vec<String> = document("Other").into_iter().collect();
-        let [entry] = &entries[..] else {
-            panic!("{entries:?}");
+        let bookmark = |name: &str, content: &str| {
+            format!(
+                r#"<w:bookmarkStart w:id="0" w:name="{name}"/>{content}<w:bookmarkEnd w:id="0"/>"#
+            )
         };
-        assert!(entry.contains("\"Terms\""), "{entry}");
-        assert_eq!(
-            features::classify("feature-unsupported", entry),
-            features::Class::NotRequired,
-            "{entry}"
+        let text = "<w:r><w:t>A</w:t></w:r>";
+        let deleted = format!(
+            r#"<w:del w:id="1" w:author="A">{}</w:del>{text}"#,
+            bookmark("Terms", "<w:r><w:delText>B</w:delText></w:r>")
         );
-        assert_eq!(document("Terms"), BTreeSet::new());
+        let long = "n".repeat(70);
+        // The anchor, the document's bookmark, the links left out, those of them that are
+        // broken and the features that count.
+        for (anchor, target, expected) in [
+            ("Terms", bookmark("Terms", text), (0, 0, 0)),
+            ("Terms", bookmark("Other", text), (1, 1, 0)),
+            ("Terms", bookmark("Terms2", text), (1, 1, 0)),
+            ("Terms", deleted, (1, 0, 1)),
+            ("Terms", bookmark("TERMS", text), (1, 0, 1)),
+            ("_top", text.to_owned(), (1, 0, 1)),
+            ("_topic", text.to_owned(), (1, 1, 0)),
+            (&long, text.to_owned(), (1, 1, 0)),
+            (&long, bookmark(&long.to_uppercase(), text), (1, 0, 1)),
+        ] {
+            assert_eq!(counted(anchor, &target), expected, "{anchor}: {target}");
+        }
     }
 
     /// A finding counts as new only where main checked the same thing: fonts where main

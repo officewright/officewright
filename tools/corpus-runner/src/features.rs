@@ -13,6 +13,14 @@
 //! w:… is left out", "an inline … element is left out", "an element in a run is left out")
 //! and the note that more entries are not listed: text may be lost there, so they stay
 //! unclassed on purpose.
+//!
+//! A link to a bookmark the document itself lacks leads nowhere in Word either. Its entry has
+//! the words of one about a bookmark that is there and no page shows, so the run tells the two
+//! apart by the document's markup ([`broken_links`]), and row 12 leaves the first out.
+
+use std::collections::BTreeSet;
+
+use crate::child::LayoutEntry;
 
 /// What an entry of the layout's report does to the required features.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -28,7 +36,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 162] = [
+pub const MESSAGES: [(&str, Option<&str>); 161] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -246,13 +254,8 @@ pub const MESSAGES: [(&str, Option<&str>); 162] = [
     ("chapter numbers before page numbers", None),
     ("a page number (w:pgnum) inside a field", None),
     ("is laid out as justified", None),
-    // Links (phase 2, required): `_top`, which Word writes for the top of the document,
-    // needs no bookmark.
-    ("a link to the bookmark \"_top\"", Some("links")),
-    // Not required: a link to another bookmark the document lacks leads nowhere in Word
-    // either. The entry is the same for a bookmark the document has and no page shows, and
-    // such a link is not counted here (#1016).
-    ("a link to the bookmark", None),
+    // Links (phase 2, required), but for those `broken_links` finds.
+    (LINK_TO_BOOKMARK, Some("links")),
     // Not required: limits, and markup that is damaged or that Word does not make.
     ("bar tabs of a paragraph are drawn", None),
     ("a tab leader that would take more than", None),
@@ -300,6 +303,43 @@ pub const MESSAGES: [(&str, Option<&str>); 162] = [
         None,
     ),
 ];
+
+/// How the layout's entry about a link to a bookmark that no page shows starts; the name
+/// follows in quotes.
+const LINK_TO_BOOKMARK: &str = "a link to the bookmark";
+
+/// How much of a bookmark's name that entry quotes, as `render.rs` of the layout cuts it.
+const QUOTED_NAME: usize = 64;
+
+/// The messages of `entries` about links to bookmarks that are not among `bookmarks`, the names
+/// the document has: links that are broken in the document itself. Names are compared without
+/// case, so that a link that may work counts as one; `_top`, which Word writes for the top of
+/// the document, needs no bookmark.
+pub fn broken_links(entries: &[LayoutEntry], bookmarks: &BTreeSet<String>) -> Vec<String> {
+    let start = |name: &str| {
+        let mut quoted: String = name.chars().take(QUOTED_NAME).collect();
+        if quoted.len() < name.len() {
+            quoted.push('…');
+        }
+        format!("{LINK_TO_BOOKMARK} {quoted:?},").to_lowercase()
+    };
+    let there: Vec<String> = bookmarks
+        .iter()
+        .map(String::as_str)
+        .chain(["_top"])
+        .map(start)
+        .collect();
+    entries
+        .iter()
+        .map(|entry| &entry.message)
+        .filter(|message| {
+            let message = message.to_lowercase();
+            message.starts_with(LINK_TO_BOOKMARK)
+                && !there.iter().any(|start| message.starts_with(start))
+        })
+        .cloned()
+        .collect()
+}
 
 /// The class of a report entry.
 pub fn classify(kind: &str, message: &str) -> Class {
@@ -670,16 +710,8 @@ mod tests {
                 Class::NotRequired,
             ),
             (
-                "a link to the bookmark \"bookmark=id.3dy6vkm\", which no page shows, is left out",
-                Class::NotRequired,
-            ),
-            (
-                "a link to the bookmark \"_top\", which no page shows, is left out",
+                "a link to the bookmark \"Terms\", which no page shows, is left out",
                 Class::Required("links"),
-            ),
-            (
-                "a link to the bookmark \"_topic\", which no page shows, is left out",
-                Class::NotRequired,
             ),
             // Markup the translation does not know: possibly text that is lost.
             ("a block-level w:altChunk is left out", Class::Unclassified),

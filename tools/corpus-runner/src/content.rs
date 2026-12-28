@@ -151,6 +151,9 @@ pub struct Scanned {
     /// header of a one-page section with a title page, the even-page header of a one-page
     /// document.
     pub stories_not_shown: Vec<String>,
+    /// The names of the bookmarks of all its WordprocessingML parts, whether a page shows them
+    /// or not.
+    pub bookmarks: BTreeSet<String>,
 }
 
 /// What the Word document at `path` holds.
@@ -166,6 +169,9 @@ const MAIN: [&str; 4] = [
     "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
     "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
 ];
+
+/// How the content types of WordprocessingML's parts start.
+const WORDPROCESSING: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.";
 
 /// The content type of the endnotes part.
 const ENDNOTES: &str =
@@ -264,7 +270,33 @@ pub fn scan_bytes(bytes: Vec<u8>) -> Result<Scanned, String> {
             .filter(|(kind, which, _)| !shown_types.contains(&(*kind, *which)))
             .map(|(_, _, story)| (*story).to_owned())
             .collect(),
+        bookmarks: bookmarks(&package, &limits)?,
     })
+}
+
+/// The names of the bookmarks of the package's WordprocessingML parts, every alternative of
+/// Markup Compatibility included.
+fn bookmarks(package: &Package, limits: &Limits) -> Result<BTreeSet<String>, String> {
+    let mut found = BTreeSet::new();
+    let parts = package.parts().filter(|part| {
+        content_type(part)
+            .is_some_and(|kind| MAIN.contains(&kind) || kind.starts_with(WORDPROCESSING))
+    });
+    for part in parts {
+        let fail = |error: officewright_opc::Error| format!("{}: {error}", part.name());
+        let bytes = part.read().map_err(fail)?;
+        let input = Input::decode(&bytes).map_err(fail)?;
+        let mut reader = input.reader(limits);
+        let names = Names::new(&mut reader);
+        while let Some(event) = reader.read_event().map_err(fail)? {
+            if let Event::Start(tag) = event {
+                if names.is_w(&tag.name()) && tag.name().local() == "bookmarkStart" {
+                    found.extend(w_value(&tag, &names, "name").map(str::to_owned));
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The body's sections in order.
