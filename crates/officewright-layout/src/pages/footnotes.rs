@@ -740,14 +740,15 @@ fn in_first_block(lines: &[TrialLine<'_, '_>], line: &TrialLine<'_, '_>) -> bool
 }
 
 /// Whether `trial`, a table's piece, takes anything of the cell of `end`, the last line of a
-/// block, after that line: after its paragraph in a band no page cuts, which takes the
-/// paragraph whole.
+/// block, after that line, or a row below the one that line is beside: after its paragraph
+/// in a row no page cuts, which takes the paragraph whole.
 fn takes_after(trial: &Trial<'_, '_>, end: &TrialLine<'_, '_>) -> bool {
     let last = trial.last.get(end.cell).copied().flatten();
     let below = |other: &TrialLine<'_, '_>| {
         (other.cell, other.part) == (end.cell, end.part) && other.line > end.line
     };
-    last.is_some_and(|part| part > end.part)
+    trial.row > end.row
+        || last.is_some_and(|part| part > end.part)
         || (end.room.is_some() && trial.lines.iter().any(below))
 }
 
@@ -1267,7 +1268,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// after its paragraph.
     ///
     /// Where that leaves out a block whose note cannot start even right under it, the row is
-    /// cut above it. Before Word 2013, on a page that holds a note already, the first block of
+    /// cut above it. Before Word 2013, on a page that holds a note already, one of a row
+    /// above that a merged cell ties to the line's included, the first block of
     /// a paragraph stays, and so do the lines after it as far as they fit above the notes
     /// before, but nothing of its cell after it, and their notes go wholly to the next page.
     ///
@@ -1337,7 +1339,19 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
         let modern = self.document.settings().compat_mode() >= CompatMode::Word2013;
         let held = self.area_notes().and_then(AreaNotes::tail).is_some();
-        if modern || !held || best.cut {
+        // The notes of the rows above, which a merged cell ties to the line's, are on the
+        // page before it as those of a band above are.
+        let above_it = |pager: &Self| {
+            let trial = prepared.trial(laid, Some(room), flags)?;
+            let referenced = pager.lines_footnotes(&trial.lines);
+            let mut rows = referenced
+                .iter()
+                .filter_map(|&(note, at)| Some((note, trial.lines.get(at)?.row)));
+            let (_, row) = rows.clone().find(|(note, _)| !best.notes.contains(note))?;
+            rows.any(|(note, above)| above < row && best.notes.contains(&note))
+                .then_some(())
+        };
+        if modern || best.cut || !(held || above_it(self).is_some()) {
             return Ok((best.room.unwrap_or(low), best.notes));
         }
         // Before Word 2013, on a page that holds a note already, the lines after go on as

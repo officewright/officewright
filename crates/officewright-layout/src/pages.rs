@@ -49,6 +49,8 @@ mod float_table_tests;
 mod float_tables;
 mod footnotes;
 #[cfg(test)]
+mod tied_rows_tests;
+#[cfg(test)]
 mod wrap_tests;
 
 #[cfg(feature = "fuzzing")]
@@ -2924,8 +2926,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         Ok(())
     }
 
-    /// Places table `index` of the flow, `flowed`, piece by piece: each band whole, or a
-    /// row cut between the lines of its cells where it does not fit (`Prepared::piece`),
+    /// Places table `index` of the flow, `flowed`, piece by piece: each band whole, or one
+    /// that does not fit cut between rows a merged cell ties together, or in a row between
+    /// the lines of its cells (`Prepared::piece`),
     /// each laid out with the field values of the page it starts on. Where the table goes
     /// on to the next page, the page it leaves is closed by the line below its last piece
     /// there, and the next starts with its header rows again, unless they alone take more
@@ -3103,25 +3106,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .flatten()
             };
             let Some(piece) = piece else {
-                let uncut = if prepared.ties_rows(band) {
-                    Some(
-                        "rows that a vertically merged cell ties together are not split \
-                         across pages",
-                    )
-                } else if prepared.wide(band) {
-                    Some(
-                        "table rows of more than 63 cells, more than Word holds, or next to one, \
-                         are not split across pages",
-                    )
-                } else {
-                    None
-                };
-                if let Some(note) = uncut.filter(|_| block.is_none() && !keep) {
-                    self.fonts.report_once(
-                        ReportKind::FeatureUnsupported,
-                        &flowed.location,
-                        note.to_owned(),
-                    );
+                if block.is_none() && !keep {
+                    self.report_row_kept_whole((&prepared, laid.as_ref()), &flowed.location);
                 }
                 // Laid out again with the field values of the next page, unless a piece
                 // of it is on this one.
@@ -3207,6 +3193,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 band += 1;
                 laid = None;
             } else {
+                self.report_row_kept_whole((&prepared, laid.as_ref()), &flowed.location);
                 closing = None;
                 // The floating tables it started below are in an area before.
                 start = f64::NEG_INFINITY;
@@ -3227,6 +3214,24 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             pieces,
             repeats.too_tall,
         )))
+    }
+
+    /// Reports, once, that the first row left of `laid`, a band of `prepared`, the table at
+    /// `location`, goes to the next page whole where a page would cut one that Word could hold.
+    fn report_row_kept_whole(
+        &mut self,
+        (prepared, laid): (&Prepared<'d, '_>, Option<&tables::LaidBand<'d>>),
+        location: &Location,
+    ) {
+        if laid.is_some_and(|laid| prepared.wide(laid)) {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                location,
+                "table rows of more than 63 cells, more than Word holds, or next to one, are \
+                 not split across pages"
+                    .to_owned(),
+            );
+        }
     }
 
     /// Reports a table at `location` that goes on from the cursor in the current area where
@@ -3435,11 +3440,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // rows, or on the page without them (a hypothesis until a Word render).
         let above = height - prepared.header_below();
         prepared.put_under(next, None);
-        let whole =
-            prepared.cant_split(band) && !next.started() && prepared.whole_height(next) <= room;
+        let whole = prepared.keeps_next(next) && prepared.first_height(next) <= room;
         prepared.put_under(next, prepared.last_row(header - 1));
         let least = if whole {
-            prepared.whole_height(next)
+            prepared.first_height(next)
         } else {
             prepared.least(next)
         };
@@ -5845,31 +5849,6 @@ mod tests {
 
     #[test]
     fn what_is_not_cut_as_word_cuts_it_is_reported() {
-        // Rows that a vertically merged cell of two lines ties together go to the next page
-        // whole.
-        let merged = document(|style| {
-            let cell = |merge, count| {
-                Cell::default()
-                    .with_vertical_merge(merge)
-                    .with_blocks([lines(style, count, spacing(0.0, 0.0))])
-            };
-            let rows = vec![
-                Row::default().with_cells(vec![cell(VerticalMerge::Restart, 2)]),
-                Row::default().with_cells(vec![cell(VerticalMerge::Continue, 0)]),
-            ];
-            let mut blocks: Vec<Block> =
-                (0..7).map(|_| lines(style, 1, spacing(0.0, 0.0))).collect();
-            blocks.push(table_with(rows, 0.0).into());
-            blocks.push(table_with(vec![row_of(style, &[1], false)], 0.0).into());
-            one_section(blocks)
-        });
-        let (_, report) = laid(&merged, 100);
-        assert!(
-            messages(&report)
-                .iter()
-                .any(|message| message.starts_with("rows that a vertically merged cell ties")),
-            "{report:?}"
-        );
         // A nested table with a header row, cut over two pages, does not repeat it.
         let nested = document(|style| {
             let mut rows = vec![row_of(style, &[1], false).with_header(true)];
@@ -20004,17 +19983,18 @@ mod tests {
     }
 
     #[test]
-    fn a_band_no_page_cuts_goes_whole_with_its_note_cut() {
+    fn a_row_no_page_cuts_goes_whole_with_its_note_cut() {
         use crate::ir::{NotePosition, RowHeight, VerticalMerge};
-        // Bands no page cuts under a line, whose note is cut where it does not fit under
-        // the band (re-check of #577). A line, then a row of an exact 80 pt of four lines,
+        // Rows no page cuts under a line, whose note is cut where it does not fit under
+        // the row (re-check of #577). A line, then a row of an exact 80 pt of four lines,
         // the first referencing a note of five lines: page 1 takes the row whole and two
         // lines of the note, page 2 the rest of the note. Under three lines the note cannot
         // start under the row, which goes to page 2 with it; before Word 2013, under a line
         // that references a note of one line, the row stays, its note going wholly to page
         // 2. And a line, then two rows tied by a merged cell, the first's other
         // cell referencing a note of four lines, the second's holding two lines: page 1
-        // takes the band whole and two lines of the note.
+        // takes the first row with the note whole, page 2 the second, as of rows that no
+        // merged cell ties.
         let exact = |mode: CompatMode, above: usize, held: bool| {
             with_notes_in(
                 mode,
@@ -20083,8 +20063,9 @@ mod tests {
             },
         );
         let (pages, _) = noted_pages(&document);
-        assert_eq!(texts_and_notes(&pages, 0).1, 2, "{pages:?}");
+        assert_eq!(texts_and_notes(&pages, 0), (3, 4), "{pages:?}");
         assert!(pages[0].1.contains(&at("A1", 56.0)), "{pages:?}");
+        assert_eq!(texts_and_notes(&pages, 1), (2, 0), "{pages:?}");
     }
 
     #[test]

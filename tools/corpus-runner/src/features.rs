@@ -66,10 +66,6 @@ pub const MESSAGES: [(&str, Option<&str>); 160] = [
         Some("pictures"),
     ),
     // Tables (phase 1).
-    (
-        "rows that a vertically merged cell ties together",
-        Some("tables"),
-    ),
     ("the row's table property exceptions", Some("tables")),
     ("the row's own alignment", Some("tables")),
     ("the row's own cell spacing", Some("tables")),
@@ -84,6 +80,10 @@ pub const MESSAGES: [(&str, Option<&str>); 160] = [
     ("table header rows are not repeated", Some("tables")),
     ("a page field in table header rows", Some("tables")),
     ("a page field in a table row cut over pages", Some("tables")),
+    (
+        "a page field in table rows a merged cell ties together",
+        Some("tables"),
+    ),
     (
         "header rows of a table in a table cell are not repeated",
         Some("tables"),
@@ -420,7 +420,8 @@ mod tests {
                 Class::Required("pictures"),
             ),
             (
-                "rows that a vertically merged cell ties together are not split across pages",
+                "a PAGE field in table rows a merged cell ties together shows the number of the \
+                 page the first of them starts on",
                 Class::Required("tables"),
             ),
             (

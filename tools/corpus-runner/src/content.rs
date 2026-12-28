@@ -3270,7 +3270,7 @@ pub(crate) mod tests {
         let others = [
             (
                 "vertical text",
-                "rows that a vertically merged cell ties together are not split across pages",
+                "a PAGE field in table rows a merged cell ties together shows the number of the page the first of them starts on",
             ),
             (
                 "rotated text box",

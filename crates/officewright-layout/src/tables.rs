@@ -1,9 +1,11 @@
 //! Tables in a column: the geometry of their grid, their cells laid out as stacks of
 //! paragraphs and nested tables, their borders and their shading (design §8).
 //!
-//! Rows tied together by a vertically merged cell form a band, which a page takes whole.
-//! A band of one row is cut between the lines of its cells where a page ends inside it,
-//! and nested tables in them between their bands, as Word cuts them; header rows start
+//! Rows tied together by a vertically merged cell form a band, laid out together, since a
+//! merged cell taller than its rows makes the last of them taller. Where a page ends inside
+//! a band it is cut between two of its rows, or inside one between the lines of its cells,
+//! and nested tables in them between their bands, as Word cuts them; a merged cell goes on
+//! below the cut from the line it stopped at ([`Prepared::piece`]). Header rows start
 //! every page the table goes on to. A table of fixed layout takes the grid's column
 //! widths, scaled to an explicit table width; one that fits its columns to their content
 //! measures its cells and fits them (`autofit`).
@@ -51,6 +53,9 @@ thread_local! {
     /// How often the borders between repeated header rows and the row under them were
     /// worked out on this thread: likewise.
     pub(crate) static HEADER_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+    /// How many rows [`Prepared::cut`] has gone through on this thread.
+    pub(crate) static ROWS_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The most that table rows draw again on later pages, on all pages together, as page
@@ -191,6 +196,9 @@ pub(crate) struct Prepared<'d, 'l> {
     horizontal: Vec<Vec<Segment>>,
     /// The room the borders along each of those grid lines take: the thickest of them.
     thickness: Vec<f64>,
+    /// The room each of those lines takes where a page ends or starts at it: that of the
+    /// borders which close the merged cells across it too ([`Self::closed_line`]).
+    closed: Vec<f64>,
     /// The borders drawn beside each row: in order, each with the grid line it is on.
     vertical: Vec<Vec<(usize, Border)>>,
     /// The labels of the table's paragraphs in reading order, and where each row's start.
@@ -330,6 +338,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 && settings.has_compat_flag(&CompatFlag::GrowAutofit),
             horizontal: Vec::new(),
             thickness: Vec::new(),
+            closed: Vec::new(),
             vertical: Vec::new(),
             row_labels: row_labels(table),
             rows,
@@ -539,25 +548,30 @@ impl<'d, 'l> Prepared<'d, 'l> {
             .count()
     }
 
-    /// Whether a row of band `band` stays on one page (`w:cantSplit`).
+    /// Whether band `band` is a row of its own that stays on one page (`w:cantSplit`). A page
+    /// ends between rows that a merged cell ties together all the same, and inside each of
+    /// them as its own rule says ([`Self::splits`]).
     pub(crate) fn cant_split(&self, band: usize) -> bool {
-        self.bands.get(band).is_some_and(|rows| {
-            rows.clone()
-                .any(|row| self.table.rows().get(row).is_some_and(Row::cant_split))
-        })
-    }
-
-    /// Whether band `band` is rows that a vertically merged cell ties together.
-    pub(crate) fn ties_rows(&self, band: usize) -> bool {
-        self.bands.get(band).is_some_and(|rows| rows.len() > 1)
-    }
-
-    /// Whether band `band` is a row that draws more on every page it is cut over than a
-    /// row of Word's could ([`Self::within_word`]).
-    pub(crate) fn wide(&self, band: usize) -> bool {
         self.bands
             .get(band)
-            .is_some_and(|rows| rows.len() == 1 && !self.within_word(rows.start))
+            .is_some_and(|rows| rows.len() == 1 && self.keeps_whole(rows.start))
+    }
+
+    /// Whether row `row` stays on one page (`w:cantSplit`).
+    fn keeps_whole(&self, row: usize) -> bool {
+        self.table.rows().get(row).is_some_and(Row::cant_split)
+    }
+
+    /// Whether the first row of `laid` that is left stays on one page and is on none yet.
+    pub(crate) fn keeps_next(&self, laid: &LaidBand<'d>) -> bool {
+        laid.put.is_none() && self.keeps_whole(laid.first())
+    }
+
+    /// Whether the first row of `laid` that is left goes to the next page whole only since it
+    /// draws more on every page it is cut over than a row of Word's could
+    /// ([`Self::within_word`]).
+    pub(crate) fn wide(&self, laid: &LaidBand<'d>) -> bool {
+        laid.put.is_none() && !self.keeps_whole(laid.first()) && !self.within_word(laid.first())
     }
 
     /// Whether row `row` draws on every page it is cut over no more than a row of Word's
@@ -572,14 +586,18 @@ impl<'d, 'l> Prepared<'d, 'l> {
             && segments(row + 1) <= 2 * WORD_MAX_CELLS + 1
     }
 
-    /// Whether a page may cut band `band` between lines: a row of its own, of no exact
-    /// height, that draws no more on every page than a row of Word's could.
-    fn cuts(&self, band: &Range<usize>) -> bool {
-        let exact = matches!(
-            self.table.rows().get(band.start).map(Row::height),
+    /// Whether a page may end between the lines of row `row`: one of no exact height, that
+    /// draws no more on every page than a row of Word's could.
+    fn cuts(&self, row: usize) -> bool {
+        !self.exact(row) && self.within_word(row)
+    }
+
+    /// Whether row `row` has an exact height.
+    fn exact(&self, row: usize) -> bool {
+        matches!(
+            self.table.rows().get(row).map(Row::height),
             Some(RowHeight::Exact(_))
-        );
-        band.len() == 1 && !exact && self.within_word(band.start)
+        )
     }
 
     /// Where the table is, for the report.
@@ -627,8 +645,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
     }
 
     /// The most pieces the table may be cut into, besides its header rows repeated: one
-    /// for each band, and one for each unit of the content of its cells, since every piece
-    /// but a band's last takes at least one.
+    /// for each row, and one for each unit of the content of its cells, since every piece
+    /// ends a row or takes at least one.
     #[cfg(feature = "fuzzing")]
     pub(crate) fn pieces_bound(&self, context: &mut Context<'d, '_, '_>) -> usize {
         (0..self.bands.len())
@@ -641,7 +659,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     .flatten()
                     .map(|cell| cell.content.units.len())
                     .sum();
-                units + 1
+                units + laid.rows.len()
             })
             .sum()
     }
@@ -757,7 +775,9 @@ impl<'d, 'l> Prepared<'d, 'l> {
             cells,
             continued,
             measured_only,
+            next_row: 0,
             put: None,
+            open: Vec::new(),
             above: Above::default(),
         }
     }
@@ -829,21 +849,23 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// Puts on a page what of `laid` fits in `room` below its top, the border below it
     /// included, which Word leaves room for (Word's renders of `E-table-header-repeat.docx`
     /// and `E-table-row-split.docx`): the rest of the band whole, or, where `split`
-    /// allows it and the band is a row of its own of no exact height, the lines of each
-    /// cell that fit, each cell cut on its own. `None` when nothing fits, unless `fresh`:
-    /// on a page that holds nothing else, a band that does not fit is put all the same,
-    /// whole or, where it may split, cut after at least one line of each cell. `room`
-    /// `None` puts the band whole.
+    /// allows it, the rows of it that fit and of the row after them the lines of each cell
+    /// that fit, each cell cut on its own ([`Self::cut`]). `None` when nothing fits, unless
+    /// `fresh`: on a page that holds nothing else, a band that does not fit is put all the
+    /// same, cut after at least one row, or in its first row after at least one line of
+    /// each cell, or whole where a page may not cut that row. `room` `None` puts the band
+    /// whole.
     ///
     /// A piece that ends its band has the border below it only where the band ends the
-    /// table; one that does not is closed by the line its row's bottom border draws, and
-    /// the rest goes on below that row's top border (`E-table-row-split.docx`, where every
-    /// border is alike: hypotheses for which borders Word draws there). Hypotheses until
-    /// a Word render: a cell's margins are kept above and below each piece of it, the
-    /// pieces of a split row are aligned at their top whatever the cell's vertical
-    /// alignment, its height rule's least height is filled by its last piece as far as
+    /// table; one that does not is closed by the line its last row's bottom border draws,
+    /// and the rest goes on below the top border of the row it starts with
+    /// (`E-table-row-split.docx`, where every border is alike: hypotheses for which borders
+    /// Word draws there), the merged cells across that line closed too
+    /// ([`Self::closed_line`]). Hypotheses until a Word render: a cell's margins are kept
+    /// above and below each piece of it, the pieces of a cut cell are aligned at their top
+    /// ([`Self::aligns`]), a row's least height is filled by its last piece as far as
     /// its page leaves room, cells are cut each on its own, and a row of an exact height
-    /// is never split. A row of more cells than Word holds, or next to one, is not cut
+    /// is never cut inside. A row of more cells than Word holds, or next to one, is not
     /// either ([`WORD_MAX_CELLS`]).
     pub(crate) fn piece(
         &self,
@@ -852,97 +874,34 @@ impl<'d, 'l> Prepared<'d, 'l> {
         (fresh, split): (bool, bool),
         context: &mut Context<'d, '_, '_>,
     ) -> Option<Piece> {
-        let takes = match self.decide(laid, room, (fresh, split))? {
-            Decision::Whole(heights) => {
+        let cut = match self.decide(laid, room, (fresh, split))? {
+            Decision::Whole(whole) => {
                 return Some(Piece {
-                    drawn: self.paint_band(laid, &heights, context),
+                    drawn: self.paint_band(laid, &whole.heights, context),
                     done: true,
                 });
             }
-            Decision::Cut(takes) => takes,
+            Decision::Cut(cut) => cut,
         };
-        let rows = laid.rows.clone();
-        let below = self.thickness(rows.end);
-        let above = self.room_above(laid, laid.rows.start);
-        let room = room.unwrap_or(f64::INFINITY);
-        let done = self.cut_done(laid, &takes);
-        let height = self.cut_content(laid, &takes, room)?;
-        let cells = laid.cells.first_mut()?;
-        let mut contents = Vec::with_capacity(takes.len());
-        let continued = laid.put.is_some();
-        for (cell, take) in cells.iter_mut().flatten().zip(&takes) {
-            let units = cell.next..cell.next + take;
-            cell.next = units.end;
-            contents.push(cell.content.paint(units, continued, context));
-        }
-        let put = laid.put.unwrap_or(0.0);
-        laid.put = Some(put + height);
-        let closed = !done || rows.end == self.rows.len();
-        let bottom = above + height + if closed { below } else { 0.0 };
-        // The cells' shading behind their content, and their borders over it.
-        let mut behind = Vec::new();
-        let mut content = Vec::new();
-        let mut lines = Vec::new();
-        self.paint_table_shading((above + height, bottom), closed, &mut behind, context.fonts);
-        let tops = [0.0, above + height];
-        self.paint_lower_strokes((rows.clone(), &tops, closed, &laid.above), &mut behind);
-        let row = rows.start;
-        let placed_cells = self.rows.get(row).into_iter().flatten();
-        let laid_cells = laid.cells.first().into_iter().flatten();
-        let mut contents = contents.into_iter();
-        let upper = self.upper(row, &laid.above);
-        for (placed, cell) in placed_cells.zip(laid_cells) {
-            let Some(cell) = cell else {
-                continue;
-            };
-            let Some(mut drawn) = contents.next() else {
-                break;
-            };
-            let left = self.cell_edges(placed).0;
-            self.paint_cell_shading(
-                (row..row + 1, &upper),
-                placed,
-                &tops,
-                &mut behind,
-                context.fonts,
-            );
-            shift(
-                &mut drawn.items,
-                left + cell.margins.start().0,
-                above + cell.margins.top().0,
-            );
-            content.extend(drawn.items);
-        }
-        self.paint_borders((rows, &tops, bottom, closed, &laid.above), &mut lines);
-        // A later piece draws the cells' shading and borders again, within `redraw`.
-        let cost = behind.len() + lines.len();
-        let decorated = !continued || cost <= *redraw;
-        if continued {
-            *redraw = if decorated { *redraw - cost } else { 0 };
-        }
-        if !decorated {
-            context.fonts.report_once(
-                ReportKind::Overflow,
-                &self.location,
-                format!(
-                    "the shading and borders of table rows cut over pages are not drawn again \
-                     past {MAX_TABLE_REDRAWN} shapes and glyphs that table rows draw again on \
-                     later pages"
-                ),
-            );
-            behind.clear();
-            lines.clear();
-        }
-        let mut items = behind;
-        items.extend(content);
-        items.extend(lines);
+        let drawn = self.paint_cut(laid, &cut, redraw, context);
+        // The first row left, after the rows that end on this page.
+        let ended = cut.heights.len() - usize::from(cut.inside);
+        let next = laid.next_row + ended;
+        laid.open = cut
+            .takes
+            .iter()
+            .filter(|take| take.row < next && self.end(laid, take.row, take.cell) > next)
+            .map(|take| (take.row, take.cell))
+            .collect();
+        let before = laid.put.filter(|_| ended == 0).unwrap_or(0.0);
+        laid.put = cut
+            .inside
+            .then(|| before + cut.heights.last().copied().unwrap_or(0.0));
+        laid.next_row = next;
+        laid.above = self.above(None, laid.first());
         Some(Piece {
-            drawn: Drawn {
-                height: Pt(bottom),
-                items,
-                held: 0,
-            },
-            done,
+            drawn,
+            done: next >= laid.rows.len(),
         })
     }
 
@@ -956,85 +915,60 @@ impl<'d, 'l> Prepared<'d, 'l> {
         room: Option<f64>,
         (fresh, split): (bool, bool),
     ) -> Option<Trial<'b, 'd>> {
-        let rows = laid.rows.clone();
-        match self.decide(laid, room, (fresh, split))? {
-            Decision::Whole(heights) => {
-                let mut lines = Vec::new();
-                let mut last = Vec::new();
-                let mut top = 0.0;
-                let mut cell = 0;
-                // A piece may end under a line only in a band a page may cut: of one row, of
-                // no exact height, that Word could hold.
-                let alone = self.cuts(&rows);
-                for ((row, height), cells) in rows.clone().zip(&heights).zip(&laid.cells) {
-                    top += self.room_above(laid, row);
-                    for laid_cell in cells.iter().flatten() {
-                        let units = laid_cell.next..laid_cell.content.units.len();
-                        let frame = LineFrame {
-                            cell,
-                            top: top + laid_cell.margins.top().0,
-                            close: alone
-                                .then(|| laid_cell.margins.bottom().0 + self.thickness(rows.end)),
-                        };
-                        lines.extend(laid_cell.content.lines(units.clone(), frame));
-                        last.push(laid_cell.content.last_part(units));
-                        cell += 1;
-                    }
-                    top += height;
-                }
-                // As the band is drawn: the border below it only where it ends the table;
-                // where it does not, the next band's top border or the line that closes
-                // the page takes its room.
-                let border = self.thickness(rows.end);
-                let ends = rows.end == self.rows.len();
-                Some(Trial {
-                    height: top + if ends { border } else { 0.0 },
-                    below: if ends { 0.0 } else { border },
-                    lines,
-                    last,
-                })
-            }
-            Decision::Cut(takes) => {
-                let room = room.unwrap_or(f64::INFINITY);
-                let done = self.cut_done(laid, &takes);
-                let closed = !done || rows.end == self.rows.len();
-                let below = if closed {
-                    self.thickness(rows.end)
-                } else {
-                    0.0
-                };
-                let above = self.room_above(laid, laid.rows.start);
-                let height = above + self.cut_content(laid, &takes, room)? + below;
-                let mut lines = Vec::new();
-                let mut last = Vec::new();
-                let cells = laid.cells.first()?.iter().flatten().zip(&takes);
-                for (index, (cell, take)) in cells.enumerate() {
-                    let units = cell.next..cell.next + take;
-                    let frame = LineFrame {
-                        cell: index,
-                        top: above + cell.margins.top().0,
-                        close: Some(cell.margins.bottom().0 + self.thickness(rows.end)),
-                    };
-                    lines.extend(cell.content.lines(units.clone(), frame));
-                    last.push(cell.content.last_part(units));
-                }
-                Some(Trial {
-                    height,
-                    below: if closed {
-                        0.0
-                    } else {
-                        self.thickness(rows.end)
-                    },
-                    lines,
-                    last,
-                })
-            }
+        let (Decision::Whole(cut) | Decision::Cut(cut)) =
+            self.decide(laid, room, (fresh, split))?;
+        let done = self.ends(laid, &cut);
+        let first = laid.next_row;
+        let tops = self.tops(laid, &cut.heights);
+        let ends: Vec<RowEnd> = (laid.first()..)
+            .zip(tops.iter().skip(1))
+            .map(|(row, bottom)| RowEnd {
+                row,
+                bottom: *bottom,
+                below: self.room_below(row),
+                cuts: self.cuts(row),
+            })
+            .collect();
+        let mut lines = Vec::new();
+        let mut last = Vec::new();
+        for (index, take) in cut.takes.iter().enumerate() {
+            let cell = laid.cell(take.row, take.cell)?;
+            let from = take.row.saturating_sub(first);
+            let to = self.end(laid, take.row, take.cell).saturating_sub(first);
+            let border = self.room_above(laid, laid.first() + from);
+            let units = cell.next..cell.next + take.units;
+            let frame = LineFrame {
+                cell: index,
+                top: tops.get(from)? + border + cell.margins.top().0,
+                margin: cell.margins.bottom().0,
+                rows: ends.get(from..to.min(ends.len()))?,
+                tied: laid.rows.len() > 1,
+            };
+            lines.extend(cell.content.lines(units.clone(), frame));
+            last.push(cell.content.last_part(units));
         }
+        // As the band is drawn: the border below a piece that ends it only where it ends the
+        // table; where it does not, the next band's top border or the line that closes the
+        // page takes its room.
+        let end = ends.last()?;
+        let closed = !done || laid.rows.end == self.rows.len();
+        let (within, below) = if closed {
+            (end.below, 0.0)
+        } else {
+            (0.0, end.below)
+        };
+        Some(Trial {
+            height: end.bottom + within,
+            below,
+            row: end.row,
+            lines,
+            last,
+        })
     }
 
-    /// What of `laid` a piece takes in `room` below its top: the rest of the band whole,
-    /// or the units of each cell of a row cut; `None` where nothing fits and the page holds
-    /// something else (see [`piece`](Self::piece)).
+    /// What of `laid` a piece takes in `room` below its top: the band whole, or a part of
+    /// what is left of it; `None` where nothing fits and the page holds something else (see
+    /// [`piece`](Self::piece)).
     fn decide(
         &self,
         laid: &LaidBand<'d>,
@@ -1042,112 +976,337 @@ impl<'d, 'l> Prepared<'d, 'l> {
         (fresh, split): (bool, bool),
     ) -> Option<Decision> {
         let rows = laid.rows.clone();
-        let below = self.thickness(rows.end);
-        if laid.put.is_none() {
-            let heights = self.heights(laid);
-            let whole: f64 = rows
-                .clone()
-                .zip(&heights)
-                .map(|(row, height)| self.room_above(laid, row) + height)
-                .sum();
-            let fits = room.is_none_or(|room| whole + below <= room + EPSILON);
-            let splits = split && self.cuts(&rows);
+        if !laid.started() {
+            let whole = self.cut(laid, f64::INFINITY, false)?;
+            let bottom = self.tops(laid, &whole.heights).last().copied()?;
+            let below = self.thickness(rows.end);
+            let fits = room.is_none_or(|room| bottom + below <= room + EPSILON);
+            let splits = split && (rows.len() > 1 || self.cuts(rows.start));
             if fits || !splits {
                 if !fits && !fresh {
                     return None;
                 }
-                return Some(Decision::Whole(heights));
+                return Some(Decision::Whole(whole));
             }
         }
-        // A row of its own, cut where the lines of its cells allow.
-        let room = room.unwrap_or(f64::INFINITY);
-        let above = self.room_above(laid, laid.rows.start);
-        let cells = laid.cells.first()?;
-        let space = |cell: &LaidCell<'_>| {
-            room - above - below - cell.margins.top().0 - cell.margins.bottom().0
-        };
-        let mut takes: Vec<usize> = cells
-            .iter()
-            .flatten()
-            .map(|cell| cell.content.fit(cell.next, space(cell)))
-            .collect();
-        // A cell that waits still takes its margins: nothing goes on where they do not fit.
-        let roomy = cells.iter().flatten().all(|cell| space(cell) >= -EPSILON);
-        let progress = roomy && takes.iter().any(|&take| take > 0);
-        if !progress {
-            if !fresh {
-                return None;
-            }
-            // Nothing moves it further: what fits of each cell, at least one line.
-            for (take, cell) in takes.iter_mut().zip(cells.iter().flatten()) {
-                let any = cell.content.fit_any(cell.next, space(cell));
-                *take = any.max(1).min(cell.left());
-            }
+        let cut = self.cut(laid, room.unwrap_or(f64::INFINITY), fresh)?;
+        // Only its least height keeps a row of its own from the room left: the page holds it
+        // whole.
+        if rows.len() == 1 && !laid.started() && self.ends(laid, &cut) {
+            return Some(Decision::Whole(cut));
         }
-        if self.cut_done(laid, &takes) && laid.put.is_none() {
-            // Only its least height keeps it from the room left: on a page that holds
-            // nothing else, that is filled as far as the page leaves room.
-            if !fresh {
-                return None;
-            }
-            let content = cells
-                .iter()
-                .flatten()
-                .map(LaidCell::height)
-                .fold(0.0, f64::max);
-            let mut heights = self.heights(laid);
-            if let Some(height) = heights.first_mut() {
-                *height = height.min((room - above - below).max(content));
-            }
-            return Some(Decision::Whole(heights));
-        }
-        Some(Decision::Cut(takes))
+        Some(Decision::Cut(cut))
     }
 
-    /// Whether `takes` of the cells of `laid`'s row take what is left of each.
-    fn cut_done(&self, laid: &LaidBand<'d>, takes: &[usize]) -> bool {
-        laid.cells.first().is_some_and(|cells| {
-            cells
-                .iter()
-                .flatten()
-                .zip(takes)
-                .all(|(cell, take)| *take == cell.left())
+    /// The part of what is left of `laid` that a page takes in `room`, `fresh` where it
+    /// holds nothing else: the rows that fit whole, and then the lines of the row after them
+    /// that fit, where a page may cut it ([`Self::cuts`]) and it does not stay on one page
+    /// (`w:cantSplit`), or fills a page alone. `None` where not even a line fits. The work
+    /// is in proportion to the rows the page takes, however many are left.
+    ///
+    /// Word breaks between rows that a merged cell ties together, and inside them: the marks
+    /// it left of its pages (`w:lastRenderedPageBreak`) in Apache POI's `bug65649.docx`
+    /// (`corpus-ext/`, Word 2013's mode, widow control off) stand before the second of two
+    /// such rows and, elsewhere in it, after a line of a cell of the first or the second,
+    /// whose height rule gives a least height. Hypotheses until a Word render: that a row is
+    /// cut for the lines of its own cells only, those of the merged cells that go on into it
+    /// filling the same room, and that `w:cantSplit` keeps its own row together only.
+    fn cut(&self, laid: &LaidBand<'d>, room: f64, fresh: bool) -> Option<Cut> {
+        let first = laid.next_row;
+        let mut cut = Cut::default();
+        let (takes, mut merges) = self.going_on(laid);
+        cut.takes = takes;
+        let mut y = 0.0;
+        for offset in first..laid.rows.len() {
+            #[cfg(test)]
+            ROWS_TRIED.with(|rows| rows.set(rows.get() + 1));
+            let row = laid.rows.start + offset;
+            let top = y + self.room_above(laid, row);
+            // As far down as the row may reach.
+            let limit = room - self.room_below(row);
+            let grown = self.grown(laid, (offset, top), &cut.takes, &merges);
+            let (content, height) = self.row_height(laid, offset);
+            let (content, height) = (content.max(grown), height.max(grown));
+            if top + height <= limit + EPSILON {
+                self.take_row(laid, (offset, top), &mut cut, &mut merges);
+                cut.heights.push(height);
+                y = top + height;
+                continue;
+            }
+            // Nothing moves the first row of a page that holds nothing else further.
+            let alone = offset == first && fresh;
+            let started = offset == first && laid.put.is_some();
+            if !self.cuts(row) || (self.keeps_whole(row) && !alone && !started) {
+                if alone {
+                    self.take_row(laid, (offset, top), &mut cut, &mut merges);
+                    cut.heights.push(height);
+                    y = top + height;
+                }
+                break;
+            }
+            let at = (offset, top);
+            let Some(own) = self.lines_of(laid, at, limit, alone, (&mut cut.takes, &merges)) else {
+                break;
+            };
+            if own.done {
+                // Only its least height keeps it from the room left: on a page that holds
+                // nothing else, and by its last piece, that is filled as far as the page
+                // leaves room.
+                if alone || started {
+                    let height = height.min((limit - top).max(content));
+                    self.take_row(laid, at, &mut cut, &mut merges);
+                    cut.heights.push(height);
+                    y = top + height;
+                }
+                break;
+            }
+            cut.takes.extend(own.takes);
+            cut.heights.push(own.height);
+            cut.inside = true;
+            break;
+        }
+        if cut.heights.is_empty() {
+            return None;
+        }
+        if !cut.inside {
+            // The page ends between two rows.
+            for merge in &merges {
+                if let Some(take) = cut.takes.get_mut(merge.take) {
+                    if let Some(cell) = laid.cell(take.row, take.cell) {
+                        take.units = cell.content.fit(cell.next, cell.part_room(merge.top, y));
+                    }
+                }
+            }
+        }
+        Some(cut)
+    }
+
+    /// The merged cells of `laid` that go on below the rows that earlier pages took, each
+    /// with a part at the top of the next piece, which takes nothing of them yet.
+    fn going_on(&self, laid: &LaidBand<'d>) -> (Vec<Take>, Vec<Merged>) {
+        let top = self.room_above(laid, laid.first());
+        let part = |(take, &(row, cell)): (usize, &(usize, usize))| {
+            let end = self.end(laid, row, cell);
+            let units = 0;
+            (Take { row, cell, units }, Merged { take, end, top })
+        };
+        laid.open.iter().enumerate().map(part).unzip()
+    }
+
+    /// How tall row `at` of `laid`, by its offset in the band and its top below the border
+    /// above it, is to hold the rest of the `merges` that end with it, whose places in
+    /// `takes` they give.
+    ///
+    /// A merged cell taller than its rows makes the last of them taller (design 8.3),
+    /// unless that row's height is exact: the row keeps it, and the merge's text is cut
+    /// off at the bottom of its span (Word's render of `E-table-vmerge-heights.docx`,
+    /// case 15, a merge of five lines over two rows of exactly 20 pt; in case 13, whose
+    /// first row is exact and its last not, the last grows). That no other row of the
+    /// span grows in its stead is a hypothesis: in case 15 every row of the span is
+    /// exact. The merge needs its top margin and its content: its bottom margin counts
+    /// in its first row only, and the content's last line ends on the border below the
+    /// merge (case 07, where row 4's border runs under the merge's last line).
+    fn grown(
+        &self,
+        laid: &LaidBand<'d>,
+        (offset, top): (usize, f64),
+        takes: &[Take],
+        merges: &[Merged],
+    ) -> f64 {
+        if self.exact(laid.rows.start + offset) {
+            return 0.0;
+        }
+        merges
+            .iter()
+            .filter(|merge| merge.end == offset + 1)
+            .filter_map(|merge| {
+                let take = takes.get(merge.take)?;
+                let cell = laid.cell(take.row, take.cell).filter(|c| c.left() > 0)?;
+                let rest = cell.content.extent(cell.next, cell.content.units.len());
+                Some(merge.top - top + (cell.margins.top().0 + rest))
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Takes row `at` of `laid`, as [`Self::grown`] has it, into `cut` to its end: what is
+    /// left of its own cells and of the `merges` that end with it, which leave them, while
+    /// those that start in it join them.
+    fn take_row(
+        &self,
+        laid: &LaidBand<'d>,
+        (offset, top): (usize, f64),
+        cut: &mut Cut,
+        merges: &mut Vec<Merged>,
+    ) {
+        merges.retain(|merge| {
+            let ends = merge.end == offset + 1;
+            if ends {
+                if let Some(take) = cut.takes.get_mut(merge.take) {
+                    let cell = laid.cell(take.row, take.cell);
+                    take.units = cell.map_or(0, LaidCell::left);
+                }
+            }
+            !ends
+        });
+        for (index, cell) in laid.cells.get(offset).into_iter().flatten().enumerate() {
+            let Some(cell) = cell else {
+                continue;
+            };
+            let end = self.end(laid, offset, index);
+            let units = if end > offset + 1 {
+                merges.push(Merged {
+                    take: cut.takes.len(),
+                    end,
+                    top,
+                });
+                0
+            } else {
+                cell.left()
+            };
+            cut.takes.push(Take {
+                row: offset,
+                cell: index,
+                units,
+            });
+        }
+    }
+
+    /// What a page that ends inside row `at` of `laid`, as [`Self::grown`] has it, takes of
+    /// its own cells down to `limit`, and, written into `takes`, of the `merges` that go on
+    /// into it; `None` where that is nothing of a cell that needs the row, a merged cell that
+    /// goes on into it not counted unless the row is the first left, or not all their margins
+    /// fit. Where nothing moves the row further (`alone`), it is what fits of each cell, at
+    /// least one line.
+    fn lines_of(
+        &self,
+        laid: &LaidBand<'d>,
+        (offset, top): (usize, f64),
+        limit: f64,
+        alone: bool,
+        (takes, merges): (&mut Vec<Take>, &[Merged]),
+    ) -> Option<RowLines> {
+        let ending = |merge: &Merged, cell: &LaidCell<'_>| {
+            merge.end == offset + 1 && cell.next < cell.content.units.len()
+        };
+        let own = laid.cells.get(offset).into_iter().flatten().enumerate();
+        let own = own.filter_map(|(index, cell)| Some((index, cell.as_ref()?)));
+        let mut roomy = true;
+        let mut progress = false;
+        let mut own_takes = Vec::new();
+        for (index, cell) in own.clone() {
+            let space = cell.part_room(top, limit);
+            let units = cell.content.fit(cell.next, space);
+            // A cell that waits still takes its margins: nothing goes on where they do not
+            // fit.
+            roomy &= space >= -EPSILON;
+            progress |= units > 0;
+            own_takes.push(Take {
+                row: offset,
+                cell: index,
+                units,
+            });
+        }
+        for merge in merges {
+            let Some(take) = takes.get_mut(merge.take) else {
+                continue;
+            };
+            let Some(cell) = laid.cell(take.row, take.cell) else {
+                continue;
+            };
+            let space = cell.part_room(merge.top, limit);
+            take.units = cell.content.fit(cell.next, space);
+            if ending(merge, cell) {
+                roomy &= space >= -EPSILON;
+                progress |= offset == laid.next_row && take.units > 0;
+            }
+        }
+        if !(roomy && progress) {
+            if !alone {
+                return None;
+            }
+            let any = |cell: &LaidCell<'_>, top: f64| {
+                let any = cell
+                    .content
+                    .fit_any(cell.next, cell.part_room(top, limit))
+                    .max(1);
+                any.min(cell.left())
+            };
+            for (take, (index, cell)) in own_takes.iter_mut().zip(own.clone()) {
+                if self.end(laid, offset, index) == offset + 1 {
+                    take.units = any(cell, top);
+                }
+            }
+            for merge in merges {
+                if let Some(take) = takes.get_mut(merge.take) {
+                    let cell = laid.cell(take.row, take.cell);
+                    if let Some(cell) = cell.filter(|cell| ending(merge, cell)) {
+                        take.units = any(cell, merge.top);
+                    }
+                }
+            }
+        }
+        let taken = |cell: &LaidCell<'_>, units: usize| {
+            let extent = cell.content.extent(cell.next, cell.next + units);
+            cell.margins.top().0 + extent + cell.margins.bottom().0
+        };
+        let mut done = true;
+        let mut height: f64 = 0.0;
+        for (take, (index, cell)) in own_takes.iter().zip(own) {
+            done &= take.units == cell.left() || self.end(laid, offset, index) > offset + 1;
+            height = height.max(taken(cell, take.units));
+        }
+        for merge in merges {
+            let Some(take) = takes.get(merge.take) else {
+                continue;
+            };
+            let Some(cell) = laid.cell(take.row, take.cell) else {
+                continue;
+            };
+            let ends = ending(merge, cell);
+            done &= !ends || take.units == cell.left();
+            if ends || take.units > 0 {
+                height = height.max(merge.top - top + taken(cell, take.units));
+            }
+        }
+        Some(RowLines {
+            takes: own_takes,
+            height,
+            done,
         })
     }
 
-    /// The height of the piece that cuts `laid`'s row after `takes` of its cells, in
-    /// `room`, between its borders: its content with the cells' margins, filled to the
-    /// row's least height ([`Self::least_height`]) by the last piece as far as `room` lets
-    /// it. That the pieces, each with its margins, make that height together is a
-    /// hypothesis: no Word render cuts such a row.
-    fn cut_content(&self, laid: &LaidBand<'d>, takes: &[usize], room: f64) -> Option<f64> {
-        let rows = laid.rows.clone();
-        let (above, below) = (
-            self.room_above(laid, laid.rows.start),
-            self.thickness(rows.end),
-        );
-        let done = self.cut_done(laid, takes);
-        let mut height: f64 = laid
-            .cells
-            .first()?
-            .iter()
-            .flatten()
-            .zip(takes)
-            .map(|(cell, take)| {
-                let extent = cell.content.extent(cell.next, cell.next + take);
-                cell.margins.top().0 + extent + cell.margins.bottom().0
-            })
-            .fold(0.0, f64::max);
-        if done {
-            if let Some(RowHeight::AtLeast(least)) =
-                self.table.rows().get(rows.start).map(Row::height)
-            {
-                let put = laid.put.unwrap_or(0.0);
-                let least = self.least_height(rows.start, least);
-                height = height.max((least - put).min(room - above - below));
-            }
+    /// Whether `cut` takes all that is left of `laid`.
+    fn ends(&self, laid: &LaidBand<'d>, cut: &Cut) -> bool {
+        !cut.inside && laid.next_row + cut.heights.len() >= laid.rows.len()
+    }
+
+    /// The offset in the band of the row after the last that cell `cell` of its row `row`
+    /// lies in.
+    fn end(&self, laid: &LaidBand<'d>, row: usize, cell: usize) -> usize {
+        let placed = self.placed(laid.rows.start + row, cell);
+        let span = match placed.map(|placed| placed.merge) {
+            Some(Merge::Spans(count)) => count,
+            _ => 1,
+        };
+        row.saturating_add(span).min(laid.rows.len())
+    }
+
+    /// Cell `cell` of row `row` in the table's grid.
+    fn placed(&self, row: usize, cell: usize) -> Option<&Placed> {
+        self.rows.get(row)?.get(cell)
+    }
+
+    /// The tops of the rows of a piece of `laid`, `heights` high from the first left on, from
+    /// the piece's top, each at the top of the line above it, and the bottom of the last.
+    fn tops(&self, laid: &LaidBand<'d>, heights: &[f64]) -> Vec<f64> {
+        let mut y = 0.0;
+        let mut tops = Vec::with_capacity(heights.len() + 1);
+        for (row, height) in (laid.first()..).zip(heights) {
+            tops.push(y);
+            y += self.room_above(laid, row) + height;
         }
-        Some(height)
+        tops.push(y);
+        tops
     }
 
     /// The thickness of the border below band `band`.
@@ -1185,34 +1344,52 @@ impl<'d, 'l> Prepared<'d, 'l> {
         }
     }
 
-    /// The height of `laid` laid out whole, the borders above and below it included.
-    pub(crate) fn whole_height(&self, laid: &LaidBand<'d>) -> f64 {
-        let rows = laid.rows.clone();
-        let heights = self.heights(laid);
-        let whole: f64 = rows
-            .clone()
-            .zip(&heights)
-            .map(|(row, height)| self.room_above(laid, row) + height)
-            .sum();
-        whole + self.thickness(rows.end)
+    /// The height of the first row of `laid` that is left, laid out whole, the borders above
+    /// and below it included: with what is left of the merged cells that end with it.
+    pub(crate) fn first_height(&self, laid: &LaidBand<'d>) -> f64 {
+        let top = self.room_above(laid, laid.first());
+        let (_, height) = self.row_height(laid, laid.next_row);
+        let (takes, merges) = self.going_on(laid);
+        let grown = self.grown(laid, (laid.next_row, top), &takes, &merges);
+        top + height.max(grown) + self.room_below(laid.first())
+    }
+
+    /// The merged cells from rows before the first of `laid` that is left which end with it
+    /// and have lines left.
+    fn ending<'a>(&self, laid: &'a LaidBand<'d>) -> impl Iterator<Item = &'a LaidCell<'d>> {
+        laid.open
+            .iter()
+            .filter(|&&(row, cell)| self.end(laid, row, cell) == laid.next_row + 1)
+            .filter_map(|&(row, cell)| laid.cell(row, cell))
+            .filter(|cell| cell.left() > 0)
     }
 
     /// The least a piece of `laid` takes on a page that holds nothing else, the borders
-    /// above and below it included: the band whole where a page may not cut it, else the
-    /// first piece of a cell down to where a page may end, which such a page takes while
-    /// the other cells wait with their margins, or else the first line of each cell, which
-    /// it takes at least ([`Self::piece`]).
+    /// above and below it included: its first row left whole where a page may not cut it, else
+    /// the first piece of a cell of it down to where a page may end, which such a page takes
+    /// while the other cells wait with their margins, or else the first line of each cell,
+    /// which it takes at least ([`Self::piece`]). Of the merged cells that go on into the
+    /// row, those that end with it count, and of the cells that start in it and go on below
+    /// it only that first piece.
     pub(crate) fn least(&self, laid: &LaidBand<'d>) -> f64 {
-        let rows = laid.rows.clone();
-        let below = self.thickness(rows.end);
-        if laid.put.is_none() && !self.cuts(&rows) {
-            return self.whole_height(laid);
+        let own = || {
+            let cells = laid.cells.get(laid.next_row).into_iter().flatten();
+            cells.enumerate().filter_map(|(index, cell)| {
+                Some((
+                    self.end(laid, laid.next_row, index) == laid.next_row + 1,
+                    cell.as_ref()?,
+                ))
+            })
+        };
+        let cells = || own().chain(self.ending(laid).map(|cell| (true, cell)));
+        if laid.put.is_none() && !self.cuts(laid.first()) || !cells().any(|(needed, _)| needed) {
+            return self.first_height(laid);
         }
-        let cells = || laid.cells.first().into_iter().flatten().flatten();
         let margins = |cell: &LaidCell<'_>| cell.margins.top().0 + cell.margins.bottom().0;
         let count = |cell: &LaidCell<'_>| cell.content.units.len();
         // The first piece of a cell with lines left, down to where a page may end.
         let piece = cells()
+            .map(|(_, cell)| cell)
             .filter(|cell| cell.next < count(cell))
             .map(|cell| {
                 let end = cell
@@ -1225,117 +1402,85 @@ impl<'d, 'l> Prepared<'d, 'l> {
             })
             .fold(f64::INFINITY, f64::min)
             // The other cells wait, with their margins.
-            .max(cells().map(margins).fold(0.0, f64::max));
+            .max(cells().map(|(_, cell)| margins(cell)).fold(0.0, f64::max));
         // The first line of each cell.
         let lines = cells()
-            .map(|cell| {
+            .filter(|(needed, _)| *needed)
+            .map(|(_, cell)| {
                 let end = (cell.next + 1).min(count(cell));
                 margins(cell) + cell.content.extent(cell.next, end)
             })
             .fold(0.0, f64::max);
-        self.room_above(laid, laid.rows.start) + piece.min(lines) + below
+        self.room_above(laid, laid.first()) + piece.min(lines) + self.room_below(laid.first())
     }
 
-    /// The height of each row of `laid` laid out whole, below its top border: its tallest
-    /// cell of its own, or for a row with none the first line of each of its cells, as its
-    /// height rule says, and a merged cell taller than its rows making the last of them
-    /// taller.
-    fn heights(&self, laid: &LaidBand<'d>) -> Vec<f64> {
-        let rows = laid.rows.clone();
-        let mut heights: Vec<f64> = Vec::new();
-        for (offset, row) in rows.clone().enumerate() {
-            let cells = || {
-                self.rows
-                    .get(row)
-                    .into_iter()
-                    .flatten()
-                    .zip(laid.cells.get(offset).into_iter().flatten())
-            };
-            let tallest = |merge: fn(Merge) -> bool, height: fn(&LaidCell<'d>) -> f64| {
-                cells()
-                    .filter(|(placed, _)| merge(placed.merge))
-                    .filter_map(|(_, laid)| laid.as_ref())
-                    .map(height)
-                    .fold(0.0, f64::max)
-            };
-            // A row with no cell of its own is as tall as the first line of the merged
-            // cells that start in it, with their margins, and what is left of them makes
-            // the last of their rows taller below. Word's renders of generated/invoice-ru
-            // and `E-table-vmerge-heights.docx` show such a row a line high under merges
-            // of one to three lines, cases 01 to 06, a line and the merge's top and bottom
-            // margins high, case 07, and a line high when the merge's text has space before
-            // it, which moves the text down but not the row's end, case 08. A row of only
-            // cells that go on merges from above is a line high too, case 10: the first
-            // line of those cells' own content, which is not drawn. Which line Word takes
-            // there, that of their own paragraph or of the merges they go on, and that it
-            // takes that line in a row where merges start too, are hypotheses: in case
-            // 10 both lines are of one font, and they are in cases 01 to 08 too.
-            let own = cells().any(|(placed, _)| placed.merge == Merge::Single);
-            let content = if own {
-                tallest(|merge| merge == Merge::Single, LaidCell::height)
-            } else {
-                tallest(
-                    |merge| matches!(merge, Merge::Spans(_)),
-                    LaidCell::first_line,
-                )
-                .max(laid.continued.get(offset).copied().unwrap_or(0.0))
-            };
-            let height = match self.table.rows().get(row).map(Row::height) {
-                Some(RowHeight::AtLeast(least)) => content.max(self.least_height(row, least)),
-                // The height runs from the top of the row's top border to the top of the
-                // next row's (Word's render of `E-table-row-exact-height.docx`), and Word
-                // adds the row's largest bottom margin (MS-OI29500 2.1.180 d).
-                Some(RowHeight::Exact(exact)) => {
-                    (exact.0 - self.room_above(laid, row)).max(0.0)
-                        + self.largest_bottom_margin(row)
-                }
+    /// The height of row `offset` of `laid` laid out whole, below its top border, and that of
+    /// its content alone: its tallest cell of its own, or for a row with none the first line
+    /// of each of its cells, as its height rule says; what is left of it where a page has a
+    /// part of it. The merged cells that end with it may make it taller ([`Self::grown`]).
+    fn row_height(&self, laid: &LaidBand<'d>, offset: usize) -> (f64, f64) {
+        let row = laid.rows.start + offset;
+        let cells = || {
+            self.rows
+                .get(row)
+                .into_iter()
+                .flatten()
+                .zip(laid.cells.get(offset).into_iter().flatten())
+        };
+        let tallest = |merge: fn(Merge) -> bool, height: fn(&LaidCell<'d>) -> f64| {
+            cells()
+                .filter(|(placed, _)| merge(placed.merge))
+                .filter_map(|(_, laid)| laid.as_ref())
+                .map(height)
+                .fold(0.0, f64::max)
+        };
+        let rule = self.table.rows().get(row).map(Row::height);
+        if let Some(put) = laid.put.filter(|_| offset == laid.next_row) {
+            // That the pieces, each with its margins, make its least height together is a
+            // hypothesis: no Word render cuts such a row.
+            let content = tallest(|merge| merge == Merge::Single, LaidCell::rest);
+            let height = match rule {
+                Some(RowHeight::AtLeast(least)) => content.max(self.least_height(row, least) - put),
                 _ => content,
             };
-            heights.push(height);
+            return (content, height);
         }
-        // A merged cell taller than its rows makes the last of them taller (design 8.3),
-        // unless that row's height is exact: the row keeps it, and the merge's text is cut
-        // off at the bottom of its span (Word's render of `E-table-vmerge-heights.docx`,
-        // case 15, a merge of five lines over two rows of exactly 20 pt; in case 13, whose
-        // first row is exact and its last not, the last grows). That no other row of the
-        // span grows in its stead is a hypothesis: in case 15 every row of the span is
-        // exact. The merge needs its top margin and its content: its bottom margin counts
-        // in its first row only, and the content's last line ends on the border below the
-        // merge (case 07, where row 4's border runs under the merge's last line).
-        for (offset, row) in rows.clone().enumerate() {
-            let row_cells = self.rows.get(row).into_iter().flatten();
-            for (placed, laid) in row_cells.zip(laid.cells.get(offset).into_iter().flatten()) {
-                let (Merge::Spans(count), Some(laid)) = (placed.merge, laid) else {
-                    continue;
-                };
-                let needed = laid.height() - laid.margins.bottom().0;
-                let spanned = offset..(offset + count).min(heights.len());
-                let exact = spanned
-                    .clone()
-                    .last()
-                    .and_then(|last| self.table.rows().get(rows.start + last))
-                    .is_some_and(|last| matches!(last.height(), RowHeight::Exact(_)));
-                if exact {
-                    continue;
-                }
-                let available: f64 = heights
-                    .get(spanned.clone())
-                    .unwrap_or(&[])
-                    .iter()
-                    .sum::<f64>()
-                    + spanned
-                        .clone()
-                        .skip(1)
-                        .map(|inner| self.thickness(rows.start + inner))
-                        .sum::<f64>();
-                if needed > available {
-                    if let Some(height) = spanned.last().and_then(|last| heights.get_mut(last)) {
-                        *height += needed - available;
-                    }
-                }
+        // A row with no cell of its own is as tall as the first line of the merged
+        // cells that start in it, with their margins, and what is left of them makes
+        // the last of their rows taller below. Word's renders of generated/invoice-ru
+        // and `E-table-vmerge-heights.docx` show such a row a line high under merges
+        // of one to three lines, cases 01 to 06, a line and the merge's top and bottom
+        // margins high, case 07, and a line high when the merge's text has space before
+        // it, which moves the text down but not the row's end, case 08. A row of only
+        // cells that go on merges from above is a line high too, case 10: the first
+        // line of those cells' own content, which is not drawn. Which line Word takes
+        // there, that of their own paragraph or of the merges they go on, and that it
+        // takes that line in a row where merges start too, are hypotheses: in case
+        // 10 both lines are of one font, and they are in cases 01 to 08 too.
+        let own = cells().any(|(placed, _)| placed.merge == Merge::Single);
+        let content = if own {
+            tallest(|merge| merge == Merge::Single, LaidCell::height)
+        } else {
+            tallest(
+                |merge| matches!(merge, Merge::Spans(_)),
+                LaidCell::first_line,
+            )
+            .max(laid.continued.get(offset).copied().unwrap_or(0.0))
+        };
+        match rule {
+            Some(RowHeight::AtLeast(least)) => {
+                (content, content.max(self.least_height(row, least)))
             }
+            // The height runs from the top of the row's top border to the top of the
+            // next row's (Word's render of `E-table-row-exact-height.docx`), and Word
+            // adds the row's largest bottom margin (MS-OI29500 2.1.180 d).
+            Some(RowHeight::Exact(exact)) => {
+                let height = (exact.0 - self.room_above(laid, row)).max(0.0)
+                    + self.largest_bottom_margin(row);
+                (height, height)
+            }
+            _ => (content, content),
         }
-        heights
     }
 
     /// Paints `laid` whole, its rows `heights` high: the borders above its rows and, for
@@ -1356,11 +1501,13 @@ impl<'d, 'l> Prepared<'d, 'l> {
             tops.push(y);
             y += self.room_above(laid, row) + heights.get(offset).copied().unwrap_or(0.0);
         }
-        let bottom = y + if last { self.thickness(rows.end) } else { 0.0 };
+        let closing = last.then(|| self.line(rows.end));
+        let bottom = y + closing.as_ref().map_or(0.0, |line| line.room);
         tops.push(y);
         let mut items = Vec::new();
         self.paint_table_shading((y, bottom), last, &mut items, context.fonts);
-        self.paint_lower_strokes((rows.clone(), &tops, last, &laid.above), &mut items);
+        let borders = (tops.as_slice(), closing.as_ref(), &laid.above);
+        self.paint_lower_strokes(rows.clone(), borders, &mut items);
         let first = (
             self.upper(rows.start, &laid.above),
             self.room_above(laid, rows.start),
@@ -1369,7 +1516,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         for (offset, row) in rows.clone().enumerate() {
             let row_cells = self.rows.get(row).into_iter().flatten();
             for (placed, cell) in row_cells.zip(laid.cells.get_mut(offset).into_iter().flatten()) {
-                let Some(cell) = cell else {
+                let (Some(cell), Some(ir)) = (cell, self.cell(row, placed.cell)) else {
                     continue;
                 };
                 let span = match placed.merge {
@@ -1379,7 +1526,6 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 let end = (offset + span).min(heights.len());
                 let top = tops.get(offset).copied().unwrap_or(0.0);
                 let below = tops.get(end).copied().unwrap_or(y);
-                let (left, right) = self.cell_edges(placed);
                 let own = self.line(row);
                 let (upper, border) = if offset > 0 {
                     (&own, own.room)
@@ -1388,115 +1534,27 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 };
                 self.paint_cell_shading(
                     (row..row + end - offset, upper),
-                    placed,
+                    (placed, ir),
                     tops.get(offset..=end).unwrap_or(&[]),
                     &mut items,
                     context.fonts,
                 );
                 let units = cell.next..cell.content.units.len();
                 cell.next = units.end;
-                let drawn = cell.content.paint(units, false, context);
-                // The content below the row's top border and the cell's top margin,
-                // aligned in the room the row leaves it.
-                let margins = &cell.margins;
-                let content_top = top + border + margins.top().0;
-                let room = below - content_top - margins.bottom().0;
-                // A merge's content reaches down to the border below it, over its bottom
-                // margin (`E-table-vmerge-heights.docx`, case 07): only what goes past
-                // that is cut off.
-                let reach = if span > 1 {
-                    room + margins.bottom().0
-                } else {
-                    room
+                let drawn = cell.content.paint(units, None, context);
+                let frame = CellFrame {
+                    margins: cell.margins,
+                    top,
+                    border,
+                    below,
+                    spans: span > 1,
+                    aligned: true,
+                    cut_off: true,
                 };
-                let align = self
-                    .cell(row, placed.cell)
-                    .map_or(CellVerticalAlign::Top, Cell::vertical_align);
-                let free = (room - drawn.height.0).max(0.0);
-                let down = match align {
-                    CellVerticalAlign::Center => free / 2.0,
-                    CellVerticalAlign::Bottom => free,
-                    _ => 0.0,
-                };
-                let x = left + margins.start().0;
-                let mut content = drawn.items;
-                shift(&mut content, x, content_top + down);
-                if drawn.height.0 > reach + EPSILON {
-                    // Taller than its row of exact height: its text is cut off at the cell's
-                    // box, from below the row's top border to the top of the cell's bottom
-                    // margin, a merged cell's at the border below it, and its pictures are
-                    // drawn whole, over what follows. Word's
-                    // render of `E-table-row-exact-height.docx`, whose cells have no top or
-                    // bottom margin, cuts the text at the top of the next row's border, as
-                    // does `E-table-row-exact-margins.docx` with a top margin alone (case
-                    // 02); with a bottom margin of 10 pt, the cell's own or the table's,
-                    // that render (cases 03 and 04) and `E-table-row-exact-cut.docx` (case
-                    // 01) cut it 10 pt higher, at the top of the margin: of a row of 40 pt,
-                    // 50 pt tall with that margin, Word shows the lines that end within
-                    // 40 pt of the row's top. Hypotheses until a Word render: a cell whose
-                    // bottom margin is smaller than another's of its row is cut at the top
-                    // of its own (in those renders the cut cell has the row's largest), a
-                    // merge over rows of exact height is cut at the border below it, over
-                    // its bottom margin, as far as its text reaches where it is not cut (in
-                    // `E-table-vmerge-heights.docx`, case 15, it has no margins), the box is
-                    // cut across at the cell's grid lines, and the pictures of a nested table
-                    // are drawn whole too.
-                    let clip_top = top + border;
-                    let clip_bottom = content_top + reach;
-                    let (pictures, rest): (Vec<_>, Vec<_>) = content
-                        .into_iter()
-                        .partition(|item| matches!(item, DisplayItem::Image(_)));
-                    items.push(DisplayItem::PushClip {
-                        at: Point {
-                            x: Pt(left),
-                            y: Pt(clip_top),
-                        },
-                        width: Pt(right - left),
-                        height: Pt((clip_bottom - clip_top).max(0.0)),
-                    });
-                    // A link of what the row cuts off goes with it: of text, which is not
-                    // drawn, and of a picture, which is drawn whole while its link, the box
-                    // of its line, is cut to the row like the line's text. The painter
-                    // leaves out a link the row leaves less of than a link may be; one
-                    // smaller than that in itself, which it leaves out wherever it is, the
-                    // row does not cut off.
-                    let cut_off = rest.iter().any(|item| match item {
-                        DisplayItem::Link {
-                            at, width, height, ..
-                        } => {
-                            let across = (at.x.0 + width.0).min(right) - at.x.0.max(left);
-                            let down = (at.y.0 + height.0).min(clip_bottom) - at.y.0.max(clip_top);
-                            width.0.min(height.0) >= crate::links::MIN_LINK
-                                && across.min(down) < crate::links::MIN_LINK
-                        }
-                        _ => false,
-                    });
-                    items.extend(rest);
-                    items.push(DisplayItem::PopClip);
-                    items.extend(pictures);
-                    context.fonts.report_once(
-                        ReportKind::Overflow,
-                        &self.location,
-                        "text taller than its table row of exact height is cut off at the top \
-                         of its cell's bottom margin, or at the bottom of a merged cell, and \
-                         pictures there are drawn whole"
-                            .to_owned(),
-                    );
-                    if cut_off {
-                        context.fonts.report_once(
-                            ReportKind::Overflow,
-                            &self.location,
-                            "links of text and pictures that a table row of exact height cuts \
-                             off are left out"
-                                .to_owned(),
-                        );
-                    }
-                } else {
-                    items.extend(content);
-                }
+                self.put_content((placed, ir), frame, drawn, &mut items, context.fonts);
             }
         }
-        self.paint_borders((rows, &tops, bottom, last, &laid.above), &mut items);
+        self.paint_borders(rows, borders, &mut items);
         Drawn {
             height: Pt(bottom),
             items,
@@ -1504,7 +1562,226 @@ impl<'d, 'l> Prepared<'d, 'l> {
         }
     }
 
-    /// The shading of the cell `placed` of rows `rows`, whose tops are `tops`, with the
+    /// Paints the rows and the parts of cells that `cut` takes of what is left of `laid`, and
+    /// takes their lines. A later piece of a row alone draws the row's shading and borders
+    /// again, within `redraw`; every other piece draws a row that no page has drawn yet.
+    fn paint_cut(
+        &self,
+        laid: &mut LaidBand<'d>,
+        cut: &Cut,
+        redraw: &mut usize,
+        context: &mut Context<'d, '_, '_>,
+    ) -> Drawn {
+        let (first, start) = (laid.next_row, laid.first());
+        let shown = start..start + cut.heights.len();
+        let tops = self.tops(laid, &cut.heights);
+        let end = tops.last().copied().unwrap_or(0.0);
+        let closed = !self.ends(laid, cut) || shown.end == self.rows.len();
+        let closing = closed.then(|| self.closing_line(shown.end));
+        let bottom = end + closing.as_ref().map_or(0.0, |line| line.room);
+        // The cells' shading behind their content, and their borders over it.
+        let mut behind = Vec::new();
+        let mut content = Vec::new();
+        let mut lines = Vec::new();
+        self.paint_table_shading((end, bottom), closed, &mut behind, context.fonts);
+        let borders = (tops.as_slice(), closing.as_ref(), &laid.above);
+        self.paint_lower_strokes(shown.clone(), borders, &mut behind);
+        let above = self.room_above(laid, start);
+        let continued = laid.started().then_some(if laid.rows.len() > 1 {
+            Continued::Tied
+        } else {
+            Continued::Row
+        });
+        let upper = self.upper(start, &laid.above);
+        for take in &cut.takes {
+            let row = laid.rows.start + take.row;
+            let to = self.end(laid, take.row, take.cell);
+            let (Some(placed), Some(ir)) = (self.placed(row, take.cell), self.cell(row, take.cell))
+            else {
+                continue;
+            };
+            // The rows it has on the page, and whether it starts there and ends there.
+            let starts = take.row > first || (take.row == first && laid.put.is_none());
+            let last = first + cut.heights.len();
+            let ends = to < last || (to == last && !cut.inside);
+            let from = take.row.saturating_sub(first);
+            let to = to.min(last).saturating_sub(first);
+            let part = tops.get(from..=to).unwrap_or(&[]);
+            let own = self.line(start + from);
+            let (line, border) = if from == 0 {
+                (&upper, above)
+            } else {
+                (&own, own.room)
+            };
+            let beside = (start + from..start + to, line);
+            self.paint_cell_shading(beside, (placed, ir), part, &mut behind, context.fonts);
+            let cells = laid.cells.get_mut(take.row);
+            let cell = cells.and_then(|cells| cells.get_mut(take.cell)?.as_mut());
+            let Some(cell) = cell else {
+                continue;
+            };
+            let units = cell.next..cell.next + take.units;
+            cell.next = units.end;
+            let drawn = cell.content.paint(units, continued, context);
+            let frame = CellFrame {
+                margins: cell.margins,
+                top: part.first().copied().unwrap_or(0.0),
+                border,
+                below: part.last().copied().unwrap_or(0.0),
+                spans: matches!(placed.merge, Merge::Spans(_)),
+                aligned: Self::aligns(starts, ends),
+                cut_off: ends,
+            };
+            self.put_content((placed, ir), frame, drawn, &mut content, context.fonts);
+        }
+        self.paint_borders(shown, borders, &mut lines);
+        if laid.put.is_some() && cut.heights.len() == 1 {
+            let cost = behind.len() + lines.len();
+            let decorated = cost <= *redraw;
+            *redraw = if decorated { *redraw - cost } else { 0 };
+            if !decorated {
+                context.fonts.report_once(
+                    ReportKind::Overflow,
+                    &self.location,
+                    format!(
+                        "the shading and borders of table rows cut over pages are not drawn again \
+                         past {MAX_TABLE_REDRAWN} shapes and glyphs that table rows draw again on \
+                         later pages"
+                    ),
+                );
+                behind.clear();
+                lines.clear();
+            }
+        }
+        let mut items = behind;
+        items.extend(content);
+        items.extend(lines);
+        Drawn {
+            height: Pt(bottom),
+            items,
+            held: 0,
+        }
+    }
+
+    /// Whether the text of a cell with a part on a page is aligned down that part as its cell
+    /// says, by whether it `starts` and whether it `ends` there: one that a page cuts has its
+    /// text at the top of each part, the cells of a row cut inside and the merged cells whose
+    /// rows a page parts alike. A hypothesis until a Word render, which may instead centre a
+    /// merged cell's text in its part on each page.
+    fn aligns(starts: bool, ends: bool) -> bool {
+        starts && ends
+    }
+
+    /// Puts what a page draws of `cell`, `placed` in its row, `drawn` from the top of its part
+    /// there, in `frame`: aligned in the room the rows leave it, and its text cut off where it
+    /// is taller, each where the frame says so.
+    fn put_content(
+        &self,
+        (placed, cell): (&Placed, &Cell),
+        frame: CellFrame,
+        drawn: Drawn,
+        items: &mut Vec<DisplayItem>,
+        fonts: &mut Fonts<'_>,
+    ) {
+        // The content below the row's top border and the cell's top margin,
+        // aligned in the room the row leaves it.
+        let margins = &frame.margins;
+        let content_top = frame.top + frame.border + margins.top().0;
+        let room = frame.below - content_top - margins.bottom().0;
+        // A merge's content reaches down to the border below it, over its bottom
+        // margin (`E-table-vmerge-heights.docx`, case 07): only what goes past
+        // that is cut off.
+        let reach = if frame.spans {
+            room + margins.bottom().0
+        } else {
+            room
+        };
+        let free = (room - drawn.height.0).max(0.0);
+        let down = match cell.vertical_align() {
+            CellVerticalAlign::Center if frame.aligned => free / 2.0,
+            CellVerticalAlign::Bottom if frame.aligned => free,
+            _ => 0.0,
+        };
+        let (left, right) = self.cell_edges(placed);
+        let x = left + margins.start().0;
+        let mut content = drawn.items;
+        shift(&mut content, x, content_top + down);
+        if frame.cut_off && drawn.height.0 > reach + EPSILON {
+            // Taller than its row of exact height: its text is cut off at the cell's
+            // box, from below the row's top border to the top of the cell's bottom
+            // margin, a merged cell's at the border below it, and its pictures are
+            // drawn whole, over what follows. Word's
+            // render of `E-table-row-exact-height.docx`, whose cells have no top or
+            // bottom margin, cuts the text at the top of the next row's border, as
+            // does `E-table-row-exact-margins.docx` with a top margin alone (case
+            // 02); with a bottom margin of 10 pt, the cell's own or the table's,
+            // that render (cases 03 and 04) and `E-table-row-exact-cut.docx` (case
+            // 01) cut it 10 pt higher, at the top of the margin: of a row of 40 pt,
+            // 50 pt tall with that margin, Word shows the lines that end within
+            // 40 pt of the row's top. Hypotheses until a Word render: a cell whose
+            // bottom margin is smaller than another's of its row is cut at the top
+            // of its own (in those renders the cut cell has the row's largest), a
+            // merge over rows of exact height is cut at the border below it, over
+            // its bottom margin, as far as its text reaches where it is not cut (in
+            // `E-table-vmerge-heights.docx`, case 15, it has no margins), the box is
+            // cut across at the cell's grid lines, and the pictures of a nested table
+            // are drawn whole too.
+            let clip_top = frame.top + frame.border;
+            let clip_bottom = content_top + reach;
+            let (pictures, rest): (Vec<_>, Vec<_>) = content
+                .into_iter()
+                .partition(|item| matches!(item, DisplayItem::Image(_)));
+            items.push(DisplayItem::PushClip {
+                at: Point {
+                    x: Pt(left),
+                    y: Pt(clip_top),
+                },
+                width: Pt(right - left),
+                height: Pt((clip_bottom - clip_top).max(0.0)),
+            });
+            // A link of what the row cuts off goes with it: of text, which is not
+            // drawn, and of a picture, which is drawn whole while its link, the box
+            // of its line, is cut to the row like the line's text. The painter
+            // leaves out a link the row leaves less of than a link may be; one
+            // smaller than that in itself, which it leaves out wherever it is, the
+            // row does not cut off.
+            let cut_off = rest.iter().any(|item| match item {
+                DisplayItem::Link {
+                    at, width, height, ..
+                } => {
+                    let across = (at.x.0 + width.0).min(right) - at.x.0.max(left);
+                    let down = (at.y.0 + height.0).min(clip_bottom) - at.y.0.max(clip_top);
+                    width.0.min(height.0) >= crate::links::MIN_LINK
+                        && across.min(down) < crate::links::MIN_LINK
+                }
+                _ => false,
+            });
+            items.extend(rest);
+            items.push(DisplayItem::PopClip);
+            items.extend(pictures);
+            fonts.report_once(
+                ReportKind::Overflow,
+                &self.location,
+                "text taller than its table row of exact height is cut off at the top \
+                 of its cell's bottom margin, or at the bottom of a merged cell, and \
+                 pictures there are drawn whole"
+                    .to_owned(),
+            );
+            if cut_off {
+                fonts.report_once(
+                    ReportKind::Overflow,
+                    &self.location,
+                    "links of text and pictures that a table row of exact height cuts \
+                     off are left out"
+                        .to_owned(),
+                );
+            }
+        } else {
+            items.extend(content);
+        }
+    }
+
+    /// The shading of `cell`, `placed` in its row, in rows `rows`, whose tops are `tops`, with the
     /// bottom of the last.
     ///
     /// The gap of a double border stays white: the shading starts at the near stroke, over
@@ -1513,14 +1790,13 @@ impl<'d, 'l> Prepared<'d, 'l> {
     fn paint_cell_shading(
         &self,
         (rows, upper): (Range<usize>, &Across<'_>),
-        placed: &Placed,
+        (placed, cell): (&Placed, &Cell),
         tops: &[f64],
         items: &mut Vec<DisplayItem>,
         fonts: &mut Fonts<'_>,
     ) {
-        let color = self
-            .cell(rows.start, placed.cell)
-            .and_then(Cell::shading)
+        let color = cell
+            .shading()
             .and_then(|shading| display::fill_color(&shading, fonts, &self.location));
         let Some(color) = color else {
             return;
@@ -1615,11 +1891,19 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// it is 16.44 pt on both; modes 11 and 12 as mode 14, and lines wider than that one, are
     /// a hypothesis until a Word render.
     fn room_above(&self, laid: &LaidBand<'d>, row: usize) -> f64 {
-        if row == laid.rows.start && !self.borders_inside {
-            self.upper(row, &laid.above).room
-        } else {
+        if row != laid.first() {
             self.thickness(row)
+        } else if self.borders_inside {
+            self.closed.get(row).copied().unwrap_or(0.0)
+        } else {
+            self.upper(row, &laid.above).room
         }
+    }
+
+    /// The room of the borders below row `row` where a page ends under it
+    /// ([`Self::closing_line`]).
+    fn room_below(&self, row: usize) -> f64 {
+        self.closed.get(row + 1).copied().unwrap_or(0.0)
     }
 
     /// The borders along grid line `line` as they are between the rows beside it in the table.
@@ -1638,22 +1922,60 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// goes on over a header row that has none, and that one it does without (`nil`) takes
     /// away the header row's line, are hypotheses until a Word render.
     pub(crate) fn put_under(&self, laid: &mut LaidBand<'d>, above: Option<usize>) {
-        if laid.above.row == above {
-            return;
+        if laid.above.row != above {
+            laid.above = self.above(above, laid.first());
         }
-        let row = laid.rows.start;
-        let line = above.filter(|above| above + 1 != row).map(|above| {
-            #[cfg(test)]
-            HEADER_LINES.with(|lines| lines.set(lines.get() + 1));
-            let (segments, room) = horizontal_line(
-                &self.covering(above),
-                &self.covering(row),
-                &self.table.props().borders(),
-            );
+    }
+
+    /// What a page shows above row `row`, the first of a band or of what is left of one, right
+    /// under row `above` or at the top of the page or of the table.
+    fn above(&self, above: Option<usize>, row: usize) -> Above {
+        let line = match above {
+            Some(above) if above + 1 != row => {
+                #[cfg(test)]
+                HEADER_LINES.with(|lines| lines.set(lines.get() + 1));
+                Some(horizontal_line(
+                    &self.covering(above),
+                    &self.covering(row),
+                    &self.table.props().borders(),
+                    true,
+                ))
+            }
+            Some(_) => None,
+            None => self.closed_line(row),
+        };
+        let line = line.map(|(segments, room)| {
             let segments = Cow::Owned(segments);
             (row, Across { segments, room })
         });
-        laid.above = Above { row: above, line };
+        Above { row: above, line }
+    }
+
+    /// The borders along grid line `line` and their room where a page ends or starts at it,
+    /// inside a merged cell: `None` where no merged cell crosses it, and they are those of the
+    /// table ([`Self::line`]). The merged cells are closed there by the borders the cells on
+    /// its two sides have, as any two rows are: a hypothesis until a Word render.
+    fn closed_line(&self, line: usize) -> Option<(Vec<Segment>, f64)> {
+        crossed(self.rows.get(line)?).then(|| {
+            let above = line.checked_sub(1).map(|above| self.covering(above));
+            horizontal_line(
+                &above.unwrap_or_default(),
+                &self.covering(line),
+                &self.table.props().borders(),
+                true,
+            )
+        })
+    }
+
+    /// The line that closes a page which ends at grid line `line`: that of the row above it.
+    fn closing_line(&self, line: usize) -> Across<'_> {
+        self.closed_line(line).map_or_else(
+            || self.line(line),
+            |(segments, room)| {
+                let segments = Cow::Owned(segments);
+                Across { segments, room }
+            },
+        )
     }
 
     /// The borders above row `row` of a band with `above` right above it on its page.
@@ -1668,25 +1990,29 @@ impl<'d, 'l> Prepared<'d, 'l> {
     }
 
     /// The lines across that a band of `rows` draws, each with the rows above and below it
-    /// that the page shows: the one above each row ([`Self::upper`]) and, where the band is
-    /// `closed`, the one below the last; `above` as in [`Self::paint_borders`].
+    /// that the page shows: the one above each row ([`Self::upper`]) and, where there is one,
+    /// the one `closing` the last; `above` as in [`Self::paint_borders`].
     fn lines_across<'a>(
         &'a self,
         rows: &Range<usize>,
-        closed: bool,
+        closing: Option<&'a Across<'_>>,
         above: &'a Above,
     ) -> impl Iterator<Item = (Across<'a>, (Option<usize>, Option<usize>))> {
         let (start, end) = (rows.start, rows.end);
-        (start..end + usize::from(closed)).map(move |line| {
+        (start..end + usize::from(closing.is_some())).map(move |line| {
             let before = if line > start {
                 line.checked_sub(1)
             } else {
                 above.row
             };
-            (
-                self.upper(line, above),
-                (before, (line < end).then_some(line)),
-            )
+            let across = match closing.filter(|_| line == end) {
+                Some(closing) => Across {
+                    segments: Cow::Borrowed(&closing.segments),
+                    room: closing.room,
+                },
+                None => self.upper(line, above),
+            };
+            (across, (before, (line < end).then_some(line)))
         })
     }
 
@@ -1981,8 +2307,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
     }
 
     /// The borders of `rows`, whose tops are `tops` from the band's top (one more for
-    /// the bottom of the last), and, when `closed`, the line below the last row, through
-    /// which the vertical borders of that row run to `bottom`: the table's bottom border
+    /// the bottom of the last), and, where there is one, the line `closing` them below the
+    /// last row, through which the vertical borders of that row run: the table's bottom border
     /// where the band ends it, or the line that closes it at the end of a page. `above`
     /// is the row right above the first on the page ([`LaidBand::above`]): what the borders
     /// beside it have in the line below it is drawn here, since the shading of `rows`, which
@@ -1990,17 +2316,21 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// strokes of double borders across are drawn before ([`Self::paint_lower_strokes`]).
     fn paint_borders(
         &self,
-        (rows, tops, bottom, closed, above): (Range<usize>, &[f64], f64, bool, &Above),
+        rows: Range<usize>,
+        (tops, closing, above): (&[f64], Option<&Across<'_>>, &Above),
         items: &mut Vec<DisplayItem>,
     ) {
-        for ((line, beside), top) in self.lines_across(&rows, closed, above).zip(tops) {
+        let end = tops.last().copied().unwrap_or(0.0);
+        let bottom = end + closing.map_or(0.0, |line| line.room);
+        for ((line, beside), top) in self.lines_across(&rows, closing, above).zip(tops) {
             self.paint_horizontal((&line, *top), beside, false, items);
         }
         for (offset, row) in rows.clone().enumerate() {
             let top = tops.get(offset).copied().unwrap_or(0.0);
             let line = tops.get(offset + 1).copied().unwrap_or(bottom);
             let ends = row + 1 == rows.end;
-            let closes = closed && ends;
+            let closing = closing.filter(|_| ends);
+            let closes = closing.is_some();
             let below = if closes {
                 Some(bottom)
             } else {
@@ -2011,7 +2341,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
             } else {
                 above.row
             };
-            let lines = (&self.upper(row, above), &self.line(row + 1));
+            let lower = self.line(row + 1);
+            let lines = (&self.upper(row, above), closing.unwrap_or(&lower));
             if let Some(above) = above.row.filter(|_| offset == 0) {
                 let (ys, beside) = ((None, top, Some(top)), (None, Some(row)));
                 self.paint_vertical(above, ys, (lines.0, lines.0), beside, items);
@@ -2031,10 +2362,11 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// case 01 (#825).
     fn paint_lower_strokes(
         &self,
-        (rows, tops, closed, above): (Range<usize>, &[f64], bool, &Above),
+        rows: Range<usize>,
+        (tops, closing, above): (&[f64], Option<&Across<'_>>, &Above),
         items: &mut Vec<DisplayItem>,
     ) {
-        for ((line, beside), top) in self.lines_across(&rows, closed, above).zip(tops) {
+        for ((line, beside), top) in self.lines_across(&rows, closing, above).zip(tops) {
             self.paint_horizontal((&line, *top), beside, true, items);
         }
     }
@@ -2297,6 +2629,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         let count = self.rows.len();
         let mut horizontal = Vec::with_capacity(count + 1);
         let mut thickness = Vec::with_capacity(count + 1);
+        let mut closed = Vec::with_capacity(count + 1);
         let mut previous = Vec::new();
         for line in 0..=count {
             let current = if line < count {
@@ -2304,15 +2637,21 @@ impl<'d, 'l> Prepared<'d, 'l> {
             } else {
                 Vec::new()
             };
-            let (segments, room) = horizontal_line(&previous, &current, &table);
+            let (segments, room) = horizontal_line(&previous, &current, &table, false);
             horizontal.push(segments);
             thickness.push(room);
+            closed.push(if self.rows.get(line).is_some_and(|cells| crossed(cells)) {
+                horizontal_line(&previous, &current, &table, true).1
+            } else {
+                room
+            });
             previous = current;
         }
         let vertical = (0..count)
             .map(|row| vertical_lines(&self.covering(row), &table))
             .collect();
         self.thickness = thickness;
+        self.closed = closed;
         self.horizontal = horizontal;
         self.vertical = vertical;
     }
@@ -2321,7 +2660,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
 /// The borders along the grid line between the cells `above` and the cells `below`,
 /// each in order: one segment wherever the cells on either side change, sides of the
 /// same border joined; and the room the line takes, that of its thickest border. A
-/// border inside a merged cell is not drawn. It has room only above a row of nothing but
+/// border inside a merged cell is not drawn, unless the merged cells are `closed` there,
+/// where a page ends or starts at the line. It has room only above a row of nothing but
 /// cells that go on merges from above (Word's render of `E-table-vmerge-heights.docx`,
 /// case 10, where the two rows of three merges are each a border and a line high); that
 /// it has none beside cells that start in the row is a hypothesis, as no render has it
@@ -2330,6 +2670,7 @@ fn horizontal_line(
     above: &[(&Placed, &Cell)],
     below: &[(&Placed, &Cell)],
     table: &TableBorders,
+    closed: bool,
 ) -> (Vec<Segment>, f64) {
     let mut cuts: Vec<usize> = above
         .iter()
@@ -2361,7 +2702,7 @@ fn horizontal_line(
         let [from, to] = [pair.first(), pair.last()].map(|cut| cut.copied().unwrap_or(0));
         let upper = over(above, &mut next_above, from).and_then(|index| above.get(index));
         let lower = over(below, &mut next_below, from).and_then(|index| below.get(index));
-        let merged = lower.is_some_and(|(placed, _)| placed.merge == Merge::Continues);
+        let merged = !closed && lower.is_some_and(|(placed, _)| placed.merge == Merge::Continues);
         let upper_side = upper.map(|(_, cell)| {
             inherit(
                 cell.borders().bottom(),
@@ -2400,6 +2741,11 @@ fn horizontal_line(
         }
     }
     (segments, room)
+}
+
+/// Whether a merged cell goes on from the row above into the row with `cells`.
+fn crossed(cells: &[Placed]) -> bool {
+    cells.iter().any(|placed| placed.merge == Merge::Continues)
 }
 
 /// The borders beside the cells of a row, in order: on the grid line where each cell
@@ -2459,8 +2805,8 @@ impl Labels<'_> {
     }
 }
 
-/// A band laid out: its cells' content, which a page takes whole or, a row that may
-/// split, piece by piece ([`Prepared::piece`]).
+/// A band laid out: its cells' content, which a page takes whole or piece by piece
+/// ([`Prepared::piece`]).
 pub(crate) struct LaidBand<'d> {
     rows: Range<usize>,
     /// Each cell's content, by row and place in the row: `None` for a cell merged into
@@ -2473,9 +2819,14 @@ pub(crate) struct LaidBand<'d> {
     /// The characters those cells hold laid out ([`LaidCell::held`]), which cost as much to
     /// lay out as those drawn.
     measured_only: usize,
-    /// The height of the pieces of its row already put on pages, below their top
+    /// The first of its rows that no page has whole yet, by its offset in the band.
+    next_row: usize,
+    /// The height of the pieces of that row already put on pages, below their top
     /// borders; `None` while none is.
     put: Option<f64>,
+    /// The merged cells that start in a row before that one and go on into it or below it,
+    /// each by its row, as an offset in the band, and its place there: in reading order.
+    open: Vec<(usize, usize)>,
     /// What its page shows right above it ([`Prepared::put_under`]).
     above: Above,
 }
@@ -2486,8 +2837,9 @@ struct Above {
     /// The row above it, the borders of the two being one: that of the band before it, or
     /// the last of the header rows repeated; `None` at the top of a page or of the table.
     row: Option<usize>,
-    /// Below repeated header rows, the band's first row and the borders above it on this
-    /// page, kept since finding them goes through the cells of both rows.
+    /// Below repeated header rows, or where a merged cell goes on from the page before, the
+    /// first row and the borders above it on this page, kept since finding them goes through
+    /// the cells of both rows.
     line: Option<(usize, Across<'static>)>,
 }
 
@@ -2499,10 +2851,20 @@ struct LaidCell<'d> {
     next: usize,
 }
 
-impl LaidBand<'_> {
+impl<'d> LaidBand<'d> {
     /// Whether a piece of it is on a page.
     pub(crate) fn started(&self) -> bool {
-        self.put.is_some()
+        self.next_row > 0 || self.put.is_some()
+    }
+
+    /// The first of its rows that no page has whole yet, in the table.
+    fn first(&self) -> usize {
+        self.rows.start + self.next_row
+    }
+
+    /// The content of cell `cell` of its row `row`, an offset in the band.
+    fn cell(&self, row: usize, cell: usize) -> Option<&LaidCell<'d>> {
+        self.cells.get(row)?.get(cell)?.as_ref()
     }
 
     /// The characters its cells hold laid out ([`LaidCell::held`]), those of cells that are
@@ -2539,6 +2901,24 @@ impl LaidCell<'_> {
         self.margins.top().0 + self.content.height + self.margins.bottom().0
     }
 
+    /// The height what is left of it takes, with its margins.
+    fn rest(&self) -> f64 {
+        let rest = self.content.extent(self.next, self.content.units.len());
+        self.margins.top().0 + rest + self.margins.bottom().0
+    }
+
+    /// The room for lines in a part of it on a page, from `top`, below the border above it, to
+    /// `bottom`: a merged cell whose rows a page parts goes on after the last line that fits
+    /// between them, above its bottom margin. Word's own page marks (see [`Prepared::cut`])
+    /// show the first line of a merged cell of two beside the first of its two rows, a line
+    /// high, and the second on the next page; in LibreOffice's `tdf128959.docx` (`corpus-ext/`,
+    /// Word 2007's mode), two lines of one over three rows of exactly 17 pt before the page
+    /// ends. That its bottom margin counts at the cut, as in a row cut inside, though not at
+    /// its own end ([`Prepared::grown`]), is a hypothesis until a Word render.
+    fn part_room(&self, top: f64, bottom: f64) -> f64 {
+        bottom - top - self.margins.top().0 - self.margins.bottom().0
+    }
+
     /// The number of its units no page has taken yet.
     fn left(&self) -> usize {
         self.content.units.len() - self.next.min(self.content.units.len())
@@ -2546,7 +2926,7 @@ impl LaidCell<'_> {
 
     /// The height of its first unit, with its margins but without the space above and
     /// below it: a paragraph's first line, or the first band of a table and the border
-    /// below it. Word leaves out the space before the paragraph (`heights`, case 08);
+    /// below it. Word leaves out the space before the paragraph (`row_height`, case 08);
     /// that it leaves out the space after it too, where the content is one line, is a
     /// hypothesis, since a merge of one line and one of more give their row the same
     /// height (cases 01 to 06, without such space).
@@ -2558,21 +2938,83 @@ impl LaidCell<'_> {
     }
 }
 
-/// What a piece of a band takes: the rest of the band whole, with the heights of its
-/// rows, or of a row cut, the number of units each of its cells takes.
+/// What a piece of a band takes: the band whole, or a part of what is left of it.
 enum Decision {
-    Whole(Vec<f64>),
-    Cut(Vec<usize>),
+    Whole(Cut),
+    Cut(Cut),
+}
+
+/// What a page takes of what is left of a band ([`Prepared::cut`]).
+#[derive(Default)]
+struct Cut {
+    /// The heights of its rows there, from the first left on, below the borders above them.
+    heights: Vec<f64>,
+    /// What it takes of each cell with a part there: of the merged cells that go on from
+    /// pages before, then of the cells of each row in reading order.
+    takes: Vec<Take>,
+    /// Whether the page ends inside the last of those rows.
+    inside: bool,
+}
+
+/// How many units a page takes of a cell of a band: that in place `cell` of row `row`, an
+/// offset in the band.
+struct Take {
+    row: usize,
+    cell: usize,
+    units: usize,
+}
+
+/// A merged cell with a part on a page, while the rows the page takes are found.
+struct Merged {
+    /// Its place in [`Cut::takes`].
+    take: usize,
+    /// The offset in the band of the row after its last.
+    end: usize,
+    /// The top of its part, below the border above it.
+    top: f64,
+}
+
+/// What a page that ends inside a row takes of the row's own cells
+/// ([`Prepared::lines_of`]), how tall that makes the row there, and whether it is all that is
+/// left of the row: of its cells, and of the merged cells that end with it.
+struct RowLines {
+    takes: Vec<Take>,
+    height: f64,
+    done: bool,
+}
+
+/// What a page goes on with that was laid out with the field values of a page before: a row
+/// of its own, or rows that a merged cell ties together.
+#[derive(Clone, Copy)]
+enum Continued {
+    Row,
+    Tied,
+}
+
+/// Where the content of a cell goes on a page ([`Prepared::put_content`]): its margins, the
+/// top of its part there with the height of the border below that, the top of the line below
+/// its part, whether the cell is a merged one, whether its content is aligned down its part,
+/// and whether what is too tall for that is cut off.
+struct CellFrame {
+    margins: CellMargins,
+    top: f64,
+    border: f64,
+    below: f64,
+    spans: bool,
+    aligned: bool,
+    cut_off: bool,
 }
 
 /// What a piece of a band would take ([`Prepared::trial`]): its height, the borders it
 /// draws included, the border below it that it does not draw, which the next band or the
 /// line closing its page takes, the lines of paragraphs among the units it takes, and of
 /// each of its cells, counted through the piece's cells, the paragraph or nested table
-/// (its index among the cell's) of the last unit it takes, `None` where it takes none.
+/// (its index among the cell's) of the last unit it takes, `None` where it takes none; and
+/// the last of the table's rows it has a part of.
 pub(crate) struct Trial<'l, 'd> {
     pub(crate) height: f64,
     pub(crate) below: f64,
+    pub(crate) row: usize,
     pub(crate) lines: Vec<TrialLine<'l, 'd>>,
     pub(crate) last: Vec<Option<usize>>,
 }
@@ -2594,11 +3036,12 @@ impl Trial<'_, '_> {
 
 /// A line of a paragraph that a piece takes: its paragraph, the paragraph's layout, its
 /// index there, the cell it is in, counted through the piece's cells, the paragraph's
-/// index among the cell's paragraphs and nested tables, its top and bottom from the
-/// piece's top, and the least room of a piece that ends right under it, its cell's
-/// margin and the border below included (`None` in a band no page cuts,
-/// `Prepared::cuts`: of several rows, a row of exact height, or a row Word could not
-/// hold), and whether a page may end right under it in its paragraph.
+/// index among the cell's paragraphs and nested tables, the table's row it is beside, which
+/// in a merged cell is that of its bottom, its top and bottom from the piece's top, and the
+/// least room of a piece that ends right under it, its cell's margin and the border below
+/// included, which in a row no page cuts (`Prepared::cuts`: one of exact height or one Word
+/// could not hold) is that of the whole row, or `None` where that row is not tied to another,
+/// and whether a page may end right under it in its paragraph.
 #[derive(Clone, Copy)]
 pub(crate) struct TrialLine<'l, 'd> {
     pub(crate) paragraph: &'d Paragraph,
@@ -2606,6 +3049,7 @@ pub(crate) struct TrialLine<'l, 'd> {
     pub(crate) line: usize,
     pub(crate) cell: usize,
     pub(crate) part: usize,
+    pub(crate) row: usize,
     pub(crate) top: f64,
     pub(crate) bottom: f64,
     pub(crate) room: Option<f64>,
@@ -2615,14 +3059,26 @@ pub(crate) struct TrialLine<'l, 'd> {
 /// Where the content of a cell of a piece sits ([`Stacked::lines`]): the cell, counted
 /// through the piece's cells, where the units the piece takes start, from the piece's
 /// top (the content's top, above the space before its first paragraph, for a piece that
-/// starts at the cell's first unit, and else the top of its first unit), and what a
-/// piece that ends under one of its units adds below it (its cell's bottom margin and
-/// the border below), `None` where no piece may end there.
+/// starts at the cell's first unit, and else the top of its first unit), the cell's bottom
+/// margin, which a piece that ends under one of its units adds below it, the rows of the
+/// piece it lies in, and whether its band ties rows together.
 #[derive(Clone, Copy)]
-struct LineFrame {
+struct LineFrame<'a> {
     cell: usize,
     top: f64,
-    close: Option<f64>,
+    margin: f64,
+    rows: &'a [RowEnd],
+    tied: bool,
+}
+
+/// The end of a row of a piece: the row, in the table, the top of the line below it from the
+/// piece's top, the room that line takes where a page ends at it, and whether a page may end
+/// between the row's lines ([`Prepared::cuts`]).
+struct RowEnd {
+    row: usize,
+    bottom: f64,
+    below: f64,
+    cuts: bool,
 }
 
 /// A piece of a band, put on a page.
@@ -2791,13 +3247,16 @@ impl<'d> Stacked<'d> {
 
     /// The lines of paragraphs among units `units`, the content of a cell of a piece
     /// where `frame` puts it; a nested table's bands are not among them.
-    fn lines(
-        &self,
+    fn lines<'a: 'r, 'r>(
+        &'a self,
         units: Range<usize>,
-        frame: LineFrame,
-    ) -> impl Iterator<Item = TrialLine<'_, 'd>> + '_ {
+        frame: LineFrame<'r>,
+    ) -> impl Iterator<Item = TrialLine<'a, 'd>> + 'r {
         let from = units.start;
         let start = self.start(from);
+        // As far down as a piece reaches that ends under unit `index`, but for the border.
+        let under = move |index: usize| frame.top + self.extent(from, index + 1) + frame.margin;
+        let mut rows = frame.rows;
         self.units
             .get(units)
             .unwrap_or(&[])
@@ -2808,18 +3267,36 @@ impl<'d> Stacked<'d> {
                     paragraph, layout, ..
                 } => {
                     let top = frame.top + unit.top + unit.text.0 - start;
+                    let under_it = under(index);
+                    while let [row, rest @ ..] = rows {
+                        if rest.is_empty() || under_it <= row.bottom + EPSILON {
+                            break;
+                        }
+                        rows = rest;
+                    }
+                    let row = rows.first()?;
+                    let next = self.units.get(index + 1);
+                    let mut ends = next.is_none_or(|next| next.breaks);
+                    let room = if row.cuts {
+                        Some(under_it + row.below)
+                    } else if frame.tied {
+                        // A page ends under the row, and so under the last line beside it.
+                        ends &= next.is_none() || under(index + 1) > row.bottom + EPSILON;
+                        Some(row.bottom + row.below)
+                    } else {
+                        None
+                    };
                     Some(TrialLine {
                         paragraph,
                         layout,
                         line: unit.index,
                         cell: frame.cell,
                         part: unit.part,
+                        row: row.row,
                         top,
                         bottom: top + unit.text.1,
-                        room: frame
-                            .close
-                            .map(|close| frame.top + self.extent(from, index + 1) + close),
-                        ends: self.units.get(index + 1).is_none_or(|next| next.breaks),
+                        room,
+                        ends,
                     })
                 }
                 Part::Table { .. } => None,
@@ -2840,11 +3317,12 @@ impl<'d> Stacked<'d> {
     /// them, from the piece's top, and the line that closes a nested table cut after its
     /// last. The content is laid out with the field values of the page its row starts on,
     /// so that a `PAGE` field in a piece `continued` on a later page shows that page's
-    /// number; reported.
+    /// number; reported, for rows a merged cell ties together as that of the page their band
+    /// starts on.
     fn paint(
         &mut self,
         units: Range<usize>,
-        continued: bool,
+        continued: Option<Continued>,
         context: &mut Context<'d, '_, '_>,
     ) -> Drawn {
         let start = self.start(units.start);
@@ -2869,7 +3347,7 @@ impl<'d> Stacked<'d> {
                 .then(|| self.closing(&last))
                 .flatten()
                 .map(|closing| closing.items.clone());
-            if continued {
+            if let Some(continued) = continued {
                 if let Some(
                     Part::Paragraph {
                         location,
@@ -2886,9 +3364,17 @@ impl<'d> Stacked<'d> {
                     context.fonts.report_once(
                         ReportKind::FeatureUnsupported,
                         location,
-                        "a PAGE field in a table row cut over pages shows the number of the \
-                         page the row starts on"
-                            .to_owned(),
+                        match continued {
+                            Continued::Row => {
+                                "a PAGE field in a table row cut over pages shows the number of \
+                                 the page the row starts on"
+                            }
+                            Continued::Tied => {
+                                "a PAGE field in table rows a merged cell ties together shows \
+                                 the number of the page the first of them starts on"
+                            }
+                        }
+                        .to_owned(),
                     );
                 }
             }
@@ -3979,7 +4465,7 @@ mod tests {
                 prepared.put_under(&mut laid, Some(0));
                 let flags = (false, true);
                 let trial = prepared.trial(&laid, room, flags).map(|trial| trial.height);
-                let (whole, least) = (prepared.whole_height(&laid), prepared.least(&laid));
+                let (whole, least) = (prepared.first_height(&laid), prepared.least(&laid));
                 let piece = prepared.piece(&mut laid, (room, &mut budget), flags, &mut context);
                 assert_eq!(trial, piece.as_ref().map(|piece| piece.drawn.height.0));
                 let texts = piece.as_ref().map(|piece| glyphs(&piece.drawn));
