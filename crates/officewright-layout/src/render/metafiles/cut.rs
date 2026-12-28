@@ -552,20 +552,15 @@ impl<'p> Cutter<'p> {
             return false;
         }
         let (come, go) = (
-            towards(run.arrives_from(), corner),
-            towards(corner, next.leaves_to()),
+            towards(arrives_from(&run.points), corner),
+            towards(corner, leaves_to(&next.points)),
         );
-        // Half the turn the line makes there: the tip is this much farther out than half the
-        // width, and the corner is cut off when that is too far.
-        let cos = ((1.0 + dot(come, go)) / 2.0).max(0.0).sqrt();
-        let out = (come.0 - go.0, come.1 - go.1);
-        let turn = out.0.hypot(out.1);
-        if cos * MITER_LIMIT < 1.0 || turn < 1e-9 {
+        let Some(tip) = tip(come, go) else {
             return false;
-        }
+        };
         let beside = |along: At| {
             let normal = (-along.1, along.0);
-            let sign = if dot(normal, out) < 0.0 { -1.0 } else { 1.0 };
+            let sign = if dot(normal, tip) < 0.0 { -1.0 } else { 1.0 };
             (sign * normal.0, sign * normal.1)
         };
         let (one, other) = (beside(come), beside(go));
@@ -573,7 +568,7 @@ impl<'p> Cutter<'p> {
         let point = [
             corner,
             from_corner(one, line.half),
-            from_corner(out, line.half / cos / turn),
+            from_corner(tip, line.half),
             from_corner(other, line.half),
         ];
         let (least, most) = (self.edges.least, self.edges.most);
@@ -619,6 +614,30 @@ fn dot(a: At, b: At) -> f64 {
 fn towards(a: At, b: At) -> At {
     let length = distance(a, b);
     ((b.0 - a.0) / length, (b.1 - a.1) / length)
+}
+
+/// The point a stretch with the points of a Bézier curve goes to at its start.
+fn leaves_to(&[from, ref rest @ ..]: &[At; 4]) -> At {
+    let next = rest.iter().find(|&&point| point != from);
+    next.copied().unwrap_or(from)
+}
+
+/// The point it comes from at its end.
+fn arrives_from(&[ref rest @ .., to]: &[At; 4]) -> At {
+    let before = rest.iter().rev().find(|&&point| point != to);
+    before.copied().unwrap_or(to)
+}
+
+/// How far the tip of a pointed corner is from the corner, in halves of the line's width each
+/// way, where the line comes there by the way `come` and goes on by the way `go`; `None` where
+/// it goes straight on, or turns by so much that the tip would be too far and is cut off.
+fn tip(come: At, go: At) -> Option<At> {
+    // Of half the turn: the tip is this much farther out than half the width.
+    let cos = ((1.0 + dot(come, go)) / 2.0).max(0.0).sqrt();
+    let out = (come.0 - go.0, come.1 - go.1);
+    let turn = out.0.hypot(out.1);
+    let far = 1.0 / cos / turn;
+    (cos * MITER_LIMIT >= 1.0 && turn >= 1e-9).then_some((out.0 * far, out.1 * far))
 }
 
 /// The two halves of a curve.
@@ -854,21 +873,6 @@ fn reversed(chain: &[Node]) -> impl Iterator<Item = Node> {
 }
 
 impl Run {
-    /// The point it goes to at its start.
-    fn leaves_to(&self) -> At {
-        let [from, rest @ ..] = self.points;
-        rest.into_iter()
-            .find(|&point| point != from)
-            .unwrap_or(from)
-    }
-
-    /// The point it comes from at its end.
-    fn arrives_from(&self) -> At {
-        let [rest @ .., to] = self.points;
-        let mut back = rest.into_iter().rev();
-        back.find(|&point| point != to).unwrap_or(to)
-    }
-
     /// Gives `piece` where each part of it that `line` leaves starts and ends: what is within the
     /// line's edges, or a short piece at each end where the tip of the corner shows. Never both:
     /// towards an edge to which one of its two lines goes, a corner's tip is no farther than half
@@ -889,7 +893,7 @@ impl Run {
             (share, far, (from.0 + far * way.0, from.1 + far * way.1))
         };
         if tip {
-            piece(start, short(from, self.leaves_to()));
+            piece(start, short(from, leaves_to(&self.points)));
         }
         if let Some((first, last)) = line.edges.stretch(from, to) {
             let stop = |share: f64| {
@@ -905,7 +909,7 @@ impl Run {
             );
         }
         if next_tip {
-            let (share, far, at) = short(to, self.arrives_from());
+            let (share, far, at) = short(to, arrives_from(&self.points));
             piece((1.0 - share, (self.length - far).max(0.0), at), end);
         }
     }
@@ -1029,7 +1033,7 @@ mod tests {
     const DASHED: i32 = 0x1_0007;
     const SQUARE: i32 = 0x100;
     const FLAT_ENDS: i32 = 0x200;
-    const POINTED: i32 = 0x2000;
+    pub(super) const POINTED: i32 = 0x2000;
 
     /// Creates and selects the pen 1.
     pub(super) fn pen(style: i32, width: i32, dashes: &[i32]) -> Records {

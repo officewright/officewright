@@ -7,8 +7,8 @@ use officewright_core::Color;
 use crate::bytes::Fields;
 use crate::codepage::{SYMBOL, decode};
 use crate::dc::{
-    Arcs, Brush, Dc, Line, MAX_DASHES, MapMode, Object, PenObject, TRANSPARENT, color,
-    draws_without_source, map_mode, point, points,
+    Arcs, Brush, CLIP_TO_PATH, Dc, Line, MAX_DASHES, MapMode, Object, PenObject, TRANSPARENT,
+    color, draws_without_source, map_mode, point, points,
 };
 use crate::geometry::{Rect, Transform};
 use crate::picture::{FillRule, Omission};
@@ -110,7 +110,11 @@ pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
         }
         player.dc.at = record.at;
         if player.play(&record)?.is_none() {
-            player.dc.omit(Omission::Damaged);
+            match record.kind {
+                // Those that change the clips, going back to a saved state among them.
+                26 | 29 | 30 | 34 | 67 | 75 => player.dc.damaged_clip(),
+                _ => player.dc.omit(Omission::Damaged),
+            }
         }
     }
     let (steps, omissions) = player.dc.finish();
@@ -421,7 +425,9 @@ impl Player<'_> {
                 if size == 0 {
                     dc.clip_region(None, mode);
                 } else {
-                    dc.clip_region(Some(&field!(region(&mut fields))), mode);
+                    let size = field!(usize::try_from(size).ok());
+                    let mut data = Fields::new(field!(fields.take(size)));
+                    dc.clip_region(Some(&field!(region(&mut data))), mode);
                 }
             }
             71 => {
@@ -506,13 +512,13 @@ impl Player<'_> {
             }
             115 => {
                 if field!(fields.u32()) & 1 != 0 {
-                    dc.omit(Omission::Other);
+                    dc.mirror();
                 }
             }
             // The path's outline, a region's outline, a flood fill and OpenGL.
             53 | 66 | 72 | 102 | 103 => dc.omit(Omission::Other),
             // What changes nothing here: settings of brushes, bitmaps, palettes and
-            // colour management, flattened paths and messages to a printer.
+            // colour management, and flattened paths.
             13
             | 16
             | 21
@@ -523,9 +529,15 @@ impl Player<'_> {
             | 98
             | 100
             | 101
-            | 104..=106
+            | 104
             | 109..=113
             | 119..=121 => {}
+            // Messages to a printer, one of which sets its clip.
+            105 | 106 => {
+                if fields.u32() == Some(CLIP_TO_PATH.into()) {
+                    dc.omit(Omission::Clips);
+                }
+            }
             _ => dc.omit(Omission::Other),
         }
         Ok(Some(()))
@@ -729,6 +741,9 @@ fn write(dc: &mut Dc<'_>, text: RecordText<'_>, advanced: bool) -> Result<Option
             }
         }
     }
+    if options & CLIPPED != 0 && options & NO_RECT != 0 {
+        dc.omit(Omission::Clips);
+    }
     let clip = (options & CLIPPED != 0).then_some(text.rect);
     dc.write(written, clip)?;
     Ok(Some(()))
@@ -773,10 +788,15 @@ fn transform(fields: &mut Fields<'_>) -> Option<Transform> {
     })
 }
 
+/// The kind of a region made of boxes, the only one there is.
+const RECTANGLES: u32 = 1;
+
 /// The boxes of a region ([MS-EMF] 2.2.24, RegionData).
 fn region(fields: &mut Fields<'_>) -> Option<Vec<Rect>> {
     let size = usize::try_from(fields.u32()?).ok()?;
-    fields.u32()?;
+    if fields.u32()? != RECTANGLES {
+        return None;
+    }
     let count = usize::try_from(fields.u32()?).ok()?;
     fields.take(size.checked_sub(12)?)?; // the size of the boxes, and their bounds
     let mut boxes = Fields::new(fields.take(count.checked_mul(16)?)?);

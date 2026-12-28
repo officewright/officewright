@@ -53,7 +53,7 @@ struct Shown {
 }
 
 /// A character of a text and where it is, in points along the line from its start.
-struct Letter {
+struct Letter<'t> {
     /// What the PDF gives as its text.
     character: char,
     glyph: GlyphId,
@@ -62,9 +62,11 @@ struct Letter {
     width: f64,
     /// Which of the line's faces has the glyph.
     face: usize,
+    /// What the report says of its font if it is drawn.
+    said: Vec<Said<'t>>,
 }
 
-impl Letter {
+impl Letter<'_> {
     /// Whether it stands on the letter before it, over which it is drawn. A soft hyphen is
     /// drawn as a hyphen, and stands on nothing.
     fn is_mark(&self) -> bool {
@@ -73,8 +75,8 @@ impl Letter {
 }
 
 /// A text set in its font.
-struct Line {
-    letters: Vec<Letter>,
+struct Line<'t> {
+    letters: Vec<Letter<'t>>,
     faces: Vec<Choice>,
     /// How far its end is from its start, and the leftmost and rightmost points between.
     length: f64,
@@ -83,12 +85,13 @@ struct Line {
 }
 
 /// How `ch` of a text is drawn.
-struct Found {
+struct Found<'t> {
     /// What the PDF gives as its text, its glyph and the face that has it; `None` for a
     /// character that shows nothing.
     glyph: Option<(char, GlyphId, Choice)>,
     /// The font's own width of it, in ems.
     width: f64,
+    said: Vec<Said<'t>>,
 }
 
 /// A font as large as a text asks for, in points.
@@ -131,6 +134,19 @@ pub(super) enum Said<'t> {
     /// This character of text in the family is drawn in another face, and whether the family's
     /// own font has it but not all of its script.
     Other(&'t str, FaceId, char, bool),
+}
+
+impl Said<'_> {
+    /// Whether it names the font that `other`, of the same text, does.
+    fn names(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Symbols(_), Self::Symbols(_)) => true,
+            (Self::Other(_, face, _, some), Self::Other(_, other, _, others)) => {
+                (face, some) == (other, others)
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Painter<'_, '_, '_> {
@@ -239,22 +255,20 @@ impl Painter<'_, '_, '_> {
         (shown, cutter): (Option<Shown>, &mut Cutter<'_>),
         (drawn, said): &mut Text<'t>,
     ) -> Result<(f64, f64), (Refused, bool)> {
-        let mut own = Vec::new();
         let (family, design) = family(&text.font);
         let (bold, italic) = (text.font.weight >= BOLD, text.font.italic);
         let font = self.fonts.for_picture(family, bold, italic, design);
-        own.push(Said::Substituted(Arc::clone(&font)));
         // Without a font for the family, not even a fallback, one that has its characters.
         let face = font.choice.face.or_else(|| {
             let mut characters = text.text.chars();
             characters.find_map(|ch| {
-                let found = self.letter(ch, (family, &font), &mut Vec::new());
+                let found = self.letter(ch, (family, &font));
                 found.ok()?.glyph?.2.face
             })
         });
         let face = face.and_then(|face| self.fonts.face(face));
         let sized = Sized::new(text, face.as_ref().map(|face| face.face()), lie);
-        let (line, trouble) = self.line(text, (family, &font), &sized, lie, &mut own);
+        let (line, trouble) = self.line(text, (family, &font), &sized, lie);
         let left = match text.align {
             TextAlign::Center => -line.length / 2.0,
             TextAlign::Right => -line.length,
@@ -315,8 +329,9 @@ impl Painter<'_, '_, '_> {
         }
         let within = (lie, shown, &mut *cutter);
         let glyphs = self.runs(&line, (left, baseline), &sized, within, text.color);
-        let glyphs = glyphs.map_err(|why| (why, true))?;
+        let (glyphs, mut own) = glyphs.map_err(|why| (why, true))?;
         if !glyphs.is_empty() {
+            said.push(Said::Substituted(Arc::clone(&font)));
             said.append(&mut own);
         }
         drawn.extend(glyphs);
@@ -343,8 +358,7 @@ impl Painter<'_, '_, '_> {
         (family, font): (&'t str, &PictureFont),
         sized: &Sized,
         lie: &Lie,
-        said: &mut Vec<Said<'t>>,
-    ) -> (Line, Option<Why>) {
+    ) -> (Line<'t>, Option<Why>) {
         let mut line = Line {
             letters: Vec::new(),
             faces: Vec::new(),
@@ -360,12 +374,13 @@ impl Painter<'_, '_, '_> {
             trouble = Some("some of it is in a font for vertical writing".to_owned());
         }
         for (index, ch) in text.text.chars().enumerate() {
-            let found = self.letter(ch, (family, font), said).unwrap_or_else(|why| {
+            let found = self.letter(ch, (family, font)).unwrap_or_else(|why| {
                 trouble.get_or_insert(why);
                 // As wide as it may be, so that the text counts where it may show.
                 Found {
                     glyph: None,
                     width: 1.0,
+                    said: Vec::new(),
                 }
             });
             let own = found.width * sized.size * sized.scale;
@@ -381,6 +396,7 @@ impl Painter<'_, '_, '_> {
                     x: line.length,
                     width: own,
                     face,
+                    said: found.said,
                 };
                 if line.letters.is_empty() && letter.is_mark() {
                     line.least = line.least.min(letter.x - sized.size * sized.scale);
@@ -406,11 +422,11 @@ impl Painter<'_, '_, '_> {
         &mut self,
         ch: char,
         (family, font): (&'t str, &PictureFont),
-        said: &mut Vec<Said<'t>>,
-    ) -> Result<Found, Why> {
+    ) -> Result<Found<'t>, Why> {
         let nothing = Found {
             glyph: None,
             width: 0.0,
+            said: Vec::new(),
         };
         // GDI draws a soft hyphen as a hyphen wherever it is.
         if ch.is_control() || default_ignorable(ch) && ch != '\u{AD}' {
@@ -421,23 +437,11 @@ impl Painter<'_, '_, '_> {
             return Err(format!("the letters of the {script} script join there"));
         }
         let chosen = font.choice;
-        let mut says = |what: Said<'t>| {
-            // Once for a word in another font, not for each of its letters.
-            let same = match (&what, said.last()) {
-                (Said::Symbols(_), Some(Said::Symbols(_))) => true,
-                (Said::Other(_, face, _, some), Some(Said::Other(_, last, _, before))) => {
-                    (face, some) == (last, before)
-                }
-                _ => false,
-            };
-            if !same {
-                said.push(what);
-            }
-        };
+        let mut said = Vec::new();
         let table = SymbolFont::of(family).filter(|_| !chosen.installed);
         let mut shown = ch;
         if let Some(symbol) = table.and_then(|table| table.unicode(u32::from(ch))) {
-            says(Said::Symbols(family));
+            said.push(Said::Symbols(family));
             shown = symbol;
         }
         let mut has = |ch| {
@@ -476,7 +480,7 @@ impl Painter<'_, '_, '_> {
         if let Some(other) = drawing.face.filter(|_| drawing.face != chosen.face) {
             let own = chosen.face;
             let some = own.is_some_and(|face| self.fonts.has_glyph(face, shown));
-            says(Said::Other(family, other, shown, some));
+            said.push(Said::Other(family, other, shown, some));
         }
         let face = drawing.face.and_then(|face| self.fonts.face(face));
         let glyph = face.as_ref().and_then(|face| face.face().glyph_id(shown));
@@ -488,6 +492,7 @@ impl Painter<'_, '_, '_> {
         Ok(Found {
             glyph: Some((shown, glyph, drawing)),
             width: width / f64::from(face.units_per_em().max(1)),
+            said,
         })
     }
 
@@ -529,8 +534,8 @@ impl Painter<'_, '_, '_> {
     /// clip: there the letter may be hidden, and the picture is a grey box.
     fn seen(
         &mut self,
-        letter: &Letter,
-        line: &Line,
+        letter: &Letter<'_>,
+        line: &Line<'_>,
         start: (f64, f64),
         sized: &Sized,
         (lie, shown, cutter): (&Lie, Shown, &mut Cutter<'_>),
@@ -576,17 +581,18 @@ impl Painter<'_, '_, '_> {
         })
     }
 
-    /// The glyphs of `line`, which starts at `start` as `lie` measures, that show, or why they
-    /// cannot be drawn. What a crop or a clip hides of a text is not in the PDF: a letter is there,
-    /// whole and with the marks on it, when some of its ink or of theirs shows.
-    fn runs(
+    /// The glyphs of `line`, which starts at `start` as `lie` measures, that show, and what the
+    /// report says of the fonts of those alone; or why they cannot be drawn. What a crop or a clip
+    /// hides of a text is not in the PDF: a letter is there, whole and with the marks on it, when
+    /// some of its ink or of theirs shows.
+    fn runs<'t>(
         &mut self,
-        line: &Line,
+        line: &Line<'t>,
         start: (f64, f64),
         sized: &Sized,
         (lie, visible, cutter): (&Lie, Shown, &mut Cutter<'_>),
         color: officewright_core::Color,
-    ) -> Result<Vec<Drawn>, Refused> {
+    ) -> Result<(Vec<Drawn>, Vec<Said<'t>>), Refused> {
         let mut shown = Vec::new();
         // Whether a letter shows, and whether one is hidden.
         let (mut some, mut hidden) = (false, false);
@@ -620,7 +626,14 @@ impl Painter<'_, '_, '_> {
         }
         // The spaces of a text that is hidden tell how long its words are.
         if hidden && !some {
-            return Ok(Vec::new());
+            return Ok(Default::default());
+        }
+        let mut said: Vec<Said<'t>> = Vec::new();
+        for what in shown.iter().flat_map(|letter| &letter.said) {
+            // Once for a word in another font, not for each of its letters.
+            if !said.last().is_some_and(|last| last.names(what)) {
+                said.push(what.clone());
+            }
         }
         let mut drawn = Vec::new();
         for letters in shown.chunk_by(|a, b| a.face == b.face) {
@@ -656,7 +669,7 @@ impl Painter<'_, '_, '_> {
                 drawn.push(Drawn::Glyphs(run));
             }
         }
-        Ok(drawn)
+        Ok((drawn, said))
     }
 }
 
@@ -1668,6 +1681,18 @@ mod tests {
     }
 
     #[test]
+    fn a_text_goes_on_from_the_end_of_spaces() {
+        let set = [
+            vec![(18, vec![1]), align(24 | 1), (27, vec![50, 50])],
+            font(PLAIN),
+        ]
+        .concat();
+        // Two spaces of 5 pt.
+        let texts = [write("  ", [0, 0], &[]), write("A", [0, 0], &[])];
+        assert_eq!(drawn(&[&set, &texts]), ["text \"A\" 20 at 60 50 [0.0]"]);
+    }
+
+    #[test]
     fn the_bars_of_a_text_end_at_the_edges_of_a_clip() {
         let lined = Asked {
             flags: [0, 1, 1, 0],
@@ -1726,6 +1751,64 @@ mod tests {
         let cut = |parts: &[Record]| refused(vec![minimal()], &[&set, parts]);
         let said = cut(&[bar, vec![write("AA", [10, 50], &[])]].concat());
         assert!(said.contains(reason), "{said}");
+    }
+
+    #[test]
+    fn the_place_of_a_letter_counts_for_a_clip_where_its_font_does_not_say_where_its_ink_is() {
+        let set = [
+            on_the_baseline(),
+            font(NOTO),
+            clip_to_triangle([[0, 0], [100, 0], [0, 100]]),
+        ]
+        .concat();
+        let one = |at| {
+            in_noto(
+                &[set.clone(), vec![write("Hg", at, &[])]].concat(),
+                square(),
+            )
+        };
+        // In the upper left half of the picture, in the other half, and across the edge between.
+        let (lines, notes, _) = one([10, 40]);
+        assert_eq!(
+            (texts_of(&lines.expect("a drawing")), notes),
+            (vec!["Hg".to_owned()], vec![])
+        );
+        let (lines, notes, report) = one([70, 90]);
+        assert_eq!((lines, notes, report), (Some(vec![]), vec![], vec![]));
+        let (lines, notes, _) = one([45, 50]);
+        let reason = "with a clip other than an upright rectangle that may cut what they draw";
+        assert_eq!((lines, notes.len()), (None, 1), "{notes:?}");
+        assert!(notes[0].contains(reason), "{notes:?}");
+    }
+
+    #[test]
+    fn the_report_names_no_character_that_is_hidden() {
+        // Both characters are in the second font alone.
+        let other = remapped(with_ideograph(minimal()), 2, 0xB4, 0x391);
+        let book = book(vec![minimal(), renamed(other, "Officewright Twin")]);
+        let set = [on_the_baseline(), font(PLAIN)].concat();
+        let text = write("\u{391}\u{4E2D}", [10, 50], &[20, 20]);
+        let all = [0, 0, 100, 100];
+        // The first is from 12 to 15, the other from 30 on: by a clip, and by a crop.
+        for (sides, named, hidden) in [
+            (all, Some("U+0391"), "U+4E2D"),
+            ([28, 0, 100, 100], Some("U+4E2D"), "U+0391"),
+            ([0, 0, 28, 100], Some("U+0391"), "U+4E2D"),
+            ([60, 0, 100, 100], None, "U+"),
+        ] {
+            let [left, top, right, bottom] = sides.map(f64::from);
+            let crop = bounds(left, 100.0 - bottom, right - left, bottom - top);
+            for (clips, visible) in [(vec![clip(sides)], square()), (vec![], crop)] {
+                let records = [set.clone(), clips, vec![text.clone()]].concat();
+                let (lines, notes, report) =
+                    picture(Fonts::new(&book), &records, square(), visible);
+                assert_eq!((lines.is_some(), notes), (true, vec![]), "{sides:?}");
+                let report = report.concat();
+                assert!(!report.contains(hidden), "{sides:?}: {report}");
+                let there = named.is_none_or(|named| report.contains(named));
+                assert!(there, "{sides:?}: {report}");
+            }
+        }
     }
 
     #[test]

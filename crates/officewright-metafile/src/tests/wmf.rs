@@ -501,12 +501,66 @@ fn clips_and_saved_states() {
         hole[0].ends_with("Z M10,10 L20,10 L20,20 L10,20 Z"),
         "{hole:?}"
     );
-    // No region is no clip; one of its own is not read, and said so.
-    let none = [clip.clone(), (0x012C, i16s(&[9])), line()];
+    // No region is no clip, wherever the first object is.
+    let none = [clip.clone(), (0x012C, i16s(&[0])), line()];
     assert_eq!(draw(&none), ["stroke #000000 1: M0,0 L50,0"]);
-    let region = open(&[(0x06FF, vec![0; 20]), clip, (0x012C, i16s(&[0])), line()]);
-    assert_eq!(steps(&region), ["stroke #000000 1: M0,0 L50,0"]);
-    assert_eq!(left_out(&region), ["clips that are not followed"]);
+    let object = with(&[pen(0, 1, 0)], &none);
+    assert_eq!(draw(&object), ["stroke #000000 1: M0,0 L50,0"]);
+}
+
+#[test]
+fn a_clip_that_is_not_carried_out_exactly_is_named() {
+    let named = |records: &[Record], damaged: bool| {
+        let picture = open(records);
+        let mut names = vec!["clips that are not followed"];
+        names.extend(damaged.then_some("damaged records"));
+        assert_eq!(left_out(&picture), names, "{records:?}");
+    };
+    let clip = || (0x0416, i16s(&[40, 40, 0, 0]));
+    let region = || (0x06FF, vec![0; 20]);
+    let choose = |place: i16| (0x012C, i16s(&[place]));
+    // Whether it hides anything makes no difference: nothing is drawn in any of these.
+    //
+    // A region of its own, chosen by either record, and a place without one.
+    named(&[region(), choose(0)], false);
+    named(&[region(), clip(), choose(0)], false);
+    named(&[pen(0, 1, 0), region(), select(1)], false);
+    named(&[pen(0, 1, 0), region(), choose(1)], false);
+    named(&[pen(0, 1, 0), pen(0, 1, 0), choose(1)], false);
+    named(&[choose(9)], false);
+    // A saved state that is not there, and rectangles whose corners change sides.
+    named(&[clip(), (0x0127, i16s(&[-1]))], false);
+    for [bottom, right, top, left] in [[10, 20, 20, 10], [20, 10, 10, 20]] {
+        named(&[(0x0415, i16s(&[bottom, right, top, left]))], false);
+        let text = i16s(&[0, 0, 1, 4, left, top, right, bottom, 0x41]);
+        named(&[(0x0A32, text)], false);
+        let any = draw(&[(0x0416, i16s(&[bottom, right, top, left])), a_line()]);
+        assert_eq!(any[0], "clip nonzero: M10,10 L20,10 L20,20 L10,20 Z");
+    }
+    // One of a picture whose layout is from right to left, before it or after it: something else
+    // may be in it.
+    let layout = || (0x0149, i16s(&[1, 0]));
+    for records in [[clip(), layout()], [layout(), clip()]] {
+        let names = ["clips that are not followed", "some drawing records"];
+        assert_eq!(left_out(&open(&records)), names);
+    }
+    // A message to a printer that sets its clip; others change nothing here.
+    named(&[(0x0626, i16s(&[0x1001, 4, 0, 0]))], false);
+    assert_eq!(draw(&[(0x0626, i16s(&[0x1000, 0]))]), [""; 0]);
+    // Records that end early.
+    for (kind, numbers) in [
+        (0x0220, 1),
+        (0x0415, 3),
+        (0x0416, 3),
+        (0x012C, 0),
+        (0x0127, 0),
+    ] {
+        named(&[(kind, i16s(&[0; 3][..numbers]))], true);
+    }
+}
+
+fn a_line() -> Record {
+    (0x0213, i16s(&[0, 50]))
 }
 
 #[test]

@@ -259,9 +259,14 @@ impl Picture {
                 return grey_box(0, vec![message]);
             }
         };
-        let without = |left_out| metafile.omissions().any(|omission| omission == left_out);
-        if without(Omission::Text) {
-            return grey_box(0, vec![left_out_of_it(Omission::Text)]);
+        // Without a part of its text a picture tells something else, and without a clip the PDF
+        // holds what the clip hides.
+        let refused = metafile.omissions();
+        let refused =
+            refused.filter(|left_out| matches!(left_out, Omission::Text | Omission::Clips));
+        let refused: Vec<String> = refused.map(left_out_of_it).collect();
+        if !refused.is_empty() {
+            return grey_box(0, refused);
         }
         let mut messages: Vec<String> = metafile.omissions().map(left_out_of_it).collect();
         let draws = |step: &Step| match step {
@@ -304,8 +309,8 @@ fn left_out_of_it(omission: Omission) -> String {
             return without_text("some of it cannot be read, is mirrored or is part of a path");
         }
         Omission::Clips => {
-            "some clips in EMF and WMF pictures, such as those joined out of several areas, cut \
-             off nothing"
+            "EMF and WMF pictures with clips that are not followed, such as those joined out of \
+             several areas, are drawn as grey boxes: the PDF would hold what the clips hide"
         }
         Omission::Mixing => {
             "drawing that mixes with the colours under it in EMF and WMF pictures covers them"
@@ -405,9 +410,8 @@ fn steps<'t>(
                 let Some(visible) = cutter.shown() else {
                     continue;
                 };
-                // As far as its ink could be, with the corners of square ends.
-                let ink = width.min(MAX_LINE_WIDTH) / 2.0 * halves.max(std::f64::consts::SQRT_2);
-                if !shown_whole(cutter, &place.around(path).widened(ink))? {
+                let ink = cutter.ink(path, width.min(MAX_LINE_WIDTH) / 2.0, pointed);
+                if !shown_whole(cutter, &ink)? {
                     continue;
                 }
                 thinned |=
@@ -1275,5 +1279,115 @@ mod tests {
         let huge = bounds(0.0, 0.0, 1e300, 1e300);
         let (lines, _) = drawn(&mut metafiles, id, &file, huge, frame);
         assert_eq!(lines.map(|lines| lines.len()), Some(4));
+    }
+
+    /// ExtSelectClipRgn with a region of one box ([MS-EMF] 2.3.2.2), by this mode.
+    fn region(mode: i32, sides: [i32; 4]) -> (u32, Vec<i32>) {
+        let mut data = vec![48, mode, 32, 1, 1, 16, 0, 0, 100, 100];
+        data.extend(sides);
+        (75, data)
+    }
+
+    /// SelectClipPath with a triangle, by this mode.
+    fn path_clip(mode: i32) -> Vec<(u32, Vec<i32>)> {
+        let corners = [(27, [0, 0]), (54, [90, 0]), (54, [0, 90])];
+        let mut records = vec![(59, vec![])];
+        records.extend(corners.map(|(kind, at)| (kind, at.to_vec())));
+        records.extend([(61, vec![]), (60, vec![]), (67, vec![mode])]);
+        records
+    }
+
+    #[test]
+    fn a_picture_with_a_clip_that_is_not_followed_is_a_grey_box() {
+        let clip = || (CLIP, vec![0, 0, 90, 60]);
+        // Below all of the clips, but for those that leave everything.
+        let hidden = || (RECTANGLE, vec![30, 90, 50, 95]);
+        let read = |records: Vec<(u32, Vec<i32>)>| {
+            let records: Vec<(u32, &[i32])> = records.iter().map(|(k, n)| (*k, &n[..])).collect();
+            in_frame(&emf(100, 100, &records))
+        };
+        let grey = (None, vec![left_out_of_it(Omission::Clips)]);
+        let all = [0, 0, 100, 100];
+        for records in [
+            // Joined with what there is: RGN_OR and RGN_XOR.
+            vec![clip(), region(2, [0, 60, 10, 70]), hidden()],
+            vec![clip(), region(3, [0, 60, 10, 70]), hidden()],
+            // The outside of a path by the winding rule.
+            [vec![(19, vec![2])], path_clip(4), vec![hidden()]].concat(),
+            // One more than are followed at one time.
+            [vec![path_clip(1); 65].concat(), vec![hidden()]].concat(),
+            // What seems to hide nothing is one too: all of the picture joined to a clip or to
+            // none, a clip that another takes away before anything is drawn, and one after which
+            // nothing is.
+            vec![clip(), region(2, all), hidden()],
+            vec![region(2, all), hidden()],
+            vec![region(2, all), (75, vec![0, 5]), hidden()],
+            vec![hidden(), region(3, all)],
+        ] {
+            assert_eq!(read(records.clone()), grey, "{records:?}");
+        }
+        // Clips that are followed: a part of a region, a region alone, 64 paths and none.
+        for (records, lines) in [
+            (vec![clip(), region(1, all), hidden()], 0),
+            (vec![clip(), region(5, all), hidden()], 2),
+            (
+                [vec![path_clip(1); 64].concat(), vec![hidden()]].concat(),
+                0,
+            ),
+            (vec![clip(), (75, vec![0, 5]), hidden()], 2),
+        ] {
+            let (drawn, notes) = read(records.clone());
+            assert_eq!(notes, [""; 0], "{records:?}");
+            let drawn = drawn.expect("a drawing");
+            let shapes = drawn
+                .iter()
+                .filter(|l| l.starts_with("fill") || l.starts_with("stroke"));
+            assert_eq!(shapes.count(), lines, "{records:?}: {drawn:?}");
+        }
+    }
+
+    #[test]
+    fn a_wmf_picture_with_a_region_as_its_clip_is_a_grey_box() {
+        // A picture of 100 by 100 units, 1,440 in an inch ([MS-WMF] 2.3.2.3).
+        let wmf = |records: &[(u16, &[i16])]| {
+            let mut file = vec![0xCDD7_u16 as i16, 0x9AC6_u16 as i16];
+            file.extend([0, 0, 0, 100, 100, 1440, 0, 0, 0]);
+            file.extend([1, 9, 0x300, 0, 0, 0, 0, 0, 0]);
+            for (kind, numbers) in records.iter().chain([&(0, &[][..])]) {
+                file.extend([numbers.len() as i16 + 3, 0, *kind as i16]);
+                file.extend(*numbers);
+            }
+            let bytes = file.iter().flat_map(|number| number.to_le_bytes());
+            in_frame(&bytes.collect::<Vec<u8>>())
+        };
+        // CreateRegion, SelectClipRegion of the object 0, and Rectangle.
+        let region: (u16, &[i16]) = (0x06FF, &[0; 11]);
+        let clip: (u16, &[i16]) = (0x012C, &[0]);
+        let shape: (u16, &[i16]) = (0x041B, &[95, 50, 90, 30]);
+        assert_eq!(
+            wmf(&[region, clip, shape]),
+            (None, vec![left_out_of_it(Omission::Clips)])
+        );
+        // Without a region the record takes the clip away.
+        let (lines, notes) = wmf(&[clip, shape]);
+        assert_eq!((lines.map(|lines| lines.len()), notes), (Some(4), vec![]));
+    }
+
+    #[test]
+    fn a_picture_that_is_a_grey_box_for_two_reasons_has_both_in_the_report() {
+        // A text of the numbers of glyphs, which are not read.
+        let mut glyphs = vec![0, 0, 0, 0, 1, 0, 0, 5, 5, 1, 76, 0x10, 0, 0, 0, 0, 0];
+        glyphs.push(0x41);
+        let (kind, joined) = region(2, [0, 0, 100, 100]);
+        assert_eq!(
+            in_frame(&emf(100, 100, &[(TEXT, &glyphs), (kind, &joined)])),
+            (
+                None,
+                vec![
+                    left_out_of_it(Omission::Text),
+                    left_out_of_it(Omission::Clips)
+                ]
+            )
+        );
     }
 }

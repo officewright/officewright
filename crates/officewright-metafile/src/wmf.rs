@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use crate::bytes::Fields;
 use crate::codepage::decode;
 use crate::dc::{
-    Arcs, Brush, Dc, MapMode, Object, PenObject, TRANSPARENT, color, draws_without_source,
-    map_mode, point, points, restored,
+    Arcs, Brush, CLIP_TO_PATH, Dc, MapMode, Object, PenObject, TRANSPARENT, color,
+    draws_without_source, map_mode, point, points, restored,
 };
 use crate::geometry::Rect;
 use crate::picture::{FillRule, Omission};
@@ -122,7 +122,11 @@ pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
         }
         player.dc.at = record.at;
         if player.play(&record)?.is_none() {
-            player.dc.omit(Omission::Damaged);
+            match record.kind {
+                // Those that change the clips, going back to a saved state among them.
+                0x0220 | 0x0415 | 0x0416 | 0x012C | RESTORE => player.dc.damaged_clip(),
+                _ => player.dc.omit(Omission::Damaged),
+            }
         }
     }
     let (steps, omissions) = player.dc.finish();
@@ -460,10 +464,13 @@ impl Player<'_> {
             }
             0x0415 => dc.exclude_rect(field!(rect(&mut fields))),
             0x0416 => dc.clip_rect(field!(rect(&mut fields))),
-            // A region of its own, which is not read, or none at all.
+            // A region of its own, which is not read, or none at all: Windows writes 0 for that,
+            // where another object may be (the WMF picture of LibreOffice's `tdf133448.docx`,
+            // which holds the EMF one it was made of). What another place without a region means
+            // is not known.
             0x012C => {
                 let place = field!(fields.u16());
-                if matches!(self.objects.get(place), Some(Object::Region)) {
+                if place != 0 || matches!(self.objects.get(place), Some(Object::Region)) {
                     dc.omit(Omission::Clips);
                 }
                 dc.clip_region(None, 5);
@@ -530,12 +537,17 @@ impl Player<'_> {
                 }
                 write(dc, at, bytes, advances, options, rect)?;
             }
-            // What changes nothing here: settings of bitmaps and palettes, and
-            // messages to a printer.
-            0x0035 | 0x0037 | 0x0105 | 0x0107 | 0x0139 | 0x0231 | 0x0234 | 0x0436 | 0x0626 => {}
+            // What changes nothing here: settings of bitmaps and palettes.
+            0x0035 | 0x0037 | 0x0105 | 0x0107 | 0x0139 | 0x0231 | 0x0234 | 0x0436 => {}
+            // Messages to a printer, one of which sets its clip.
+            0x0626 => {
+                if fields.u16() == Some(CLIP_TO_PATH) {
+                    dc.omit(Omission::Clips);
+                }
+            }
             0x0149 => {
                 if field!(fields.u16()) & 1 != 0 {
-                    dc.omit(Omission::Other);
+                    dc.mirror();
                 }
             }
             // Regions filled and outlined, flood fills and what does not exist.

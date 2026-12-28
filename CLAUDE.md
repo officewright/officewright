@@ -48,8 +48,10 @@ crates/
                         by the OOXML readers; ZIP and XML are our own code, DEFLATE is miniz_oxide
   officewright-metafile  EMF and WMF pictures ([MS-EMF], [MS-WMF]) as steps to draw: paths filled and stroked and
                         lines of text inside clips, in the picture's own units, with what a picture
-                        holds and the steps leave out named (not yet: bitmaps, hatched and patterned
-                        fills, gradients, clips joined out of several areas, EMF+)
+                        holds and the steps leave out named, and every clip that is not carried out
+                        exactly (not yet: bitmaps, hatched and patterned fills, gradients, clips
+                        joined out of several areas, regions of WMF pictures as clips, more than 64
+                        clips at one time, EMF+)
   officewright-layout   page layout engine (shaping, text flow, line breaking, tables) — the core of DOCX→PDF;
                         its input is the layout IR (module `ir`), which the format crates build: public,
                         but exempt from semver until 1.0 and hidden in the docs unless feature `unstable-ir`;
@@ -103,11 +105,12 @@ crates/
                         square, the pointed corners whose tips show, the rest of such letters, and
                         text in a font with CFF outlines past a side that no crop or clip cuts
                         (#997) (a grey box for one that cannot be read, holds only what is not
-                        drawn, is past what such pictures may cost a document, has a clip other than
-                        an upright rectangle that may hide a part of what it draws, or has the edge
-                        of a crop or a clip, such as the box a text is shown in, run along a row of
-                        text in a font with CFF outlines, whose letters' ink officewright-font does
-                        not find yet (#997), each reported), with their
+                        drawn, is past what such pictures may cost a document, has a clip that
+                        officewright-metafile does not follow exactly, whether it hides anything or
+                        not, or one other than an upright rectangle that may hide a part of what it
+                        draws, or has the edge of a crop or a clip, such as the box a text is shown
+                        in, run along a row of text in a font with CFF outlines, whose letters' ink
+                        officewright-font does not find yet (#997), each reported), with their
                         text in the document's fonts, turned as the picture says (a grey box, with
                         the reason in the report, for one whose text cannot all be drawn: text the
                         reader leaves out, right-to-left text, scripts whose letters join, fonts

@@ -6,15 +6,24 @@
 //! what the clip hides is not known, and the picture is not drawn. So the PDF needs no clip but
 //! that box, for the lines and letters that reach past its edges.
 
+use std::f64::consts::SQRT_2;
+
 use officewright_metafile::{self as metafile, Segment};
 use officewright_pdf as pdf;
 
 use super::super::Reached;
-use super::{At, Bounds, Cutter, Edges, FAR, HALVINGS, ROUNDING, TooMany, figures};
+use super::{
+    At, Bounds, Cutter, Edges, FAR, HALVINGS, ROUNDING, TooMany, arrives_from, figures, leaves_to,
+    tip, towards,
+};
 
 /// How many pieces of an outline are looked at for a unit of a picture's cost: that takes less
 /// time than drawing a unit.
 const PIECES: usize = 64;
+
+/// How far an upright rectangle's corners are off its sides at most, in points: a quarter turn
+/// written in numbers of single precision leaves them a little off, by less than anybody sees.
+const OFF: f64 = 0.001;
 
 /// A clip in effect: what goes back to as it was when the clip ends.
 pub(super) struct Level {
@@ -54,7 +63,9 @@ impl<'p> Cutter<'p> {
             self.hiding += 1;
             return;
         }
-        let edges = self.edges.shared(self.edges_around(path));
+        let upright = self.upright(path);
+        let edges = upright.unwrap_or_else(|| self.edges_around(path));
+        let edges = self.edges.shared(edges);
         if edges.least.0 >= edges.most.0 || edges.least.1 >= edges.most.1 {
             self.hiding = 1;
             return;
@@ -64,7 +75,7 @@ impl<'p> Cutter<'p> {
             others: self.others.len(),
         };
         self.levels.push(level);
-        if !self.upright(path) {
+        if upright.is_none() {
             self.others.push((path, rule));
         }
     }
@@ -152,6 +163,43 @@ impl<'p> Cutter<'p> {
         Ok(way)
     }
 
+    /// The box around all that a line along `path` could draw, `half` its width to each side: as
+    /// far as the corners of square ends are, and the tips of its corners where they are `pointed`.
+    pub(in super::super) fn ink(&self, path: &metafile::Path, half: f64, pointed: bool) -> Reached {
+        let mut ink = self.place.around(path).widened(half * SQRT_2);
+        for (start, segments) in figures(path).filter(|_| pointed) {
+            let start = self.at(start);
+            // The ways by which the figure leaves its start, and comes to the point it is at.
+            let (mut from, mut first, mut last) = (start, None, None);
+            let mut corner = |at: At, come: Option<At>, go: Option<At>| {
+                let tip = come.zip(go).and_then(|(come, go)| tip(come, go));
+                if let Some(tip) = tip {
+                    ink.add((at.0 + tip.0 * half, at.1 + tip.1 * half));
+                }
+            };
+            for segment in segments {
+                let points = match *segment {
+                    Segment::Line(to) => [from, from, self.at(to), self.at(to)],
+                    Segment::Curve(a, b, to) => [from, self.at(a), self.at(b), self.at(to)],
+                    _ => [from, from, start, start],
+                };
+                let [at, .., to] = points;
+                from = to;
+                if points == [at; 4] {
+                    continue;
+                }
+                let go = towards(at, leaves_to(&points));
+                corner(at, last, Some(go));
+                first.get_or_insert(go);
+                last = Some(towards(arrives_from(&points), to));
+            }
+            if segments.last() == Some(&Segment::Close) {
+                corner(start, last, first);
+            }
+        }
+        ink
+    }
+
     /// The box around `path` on the page.
     fn edges_around(&self, path: &metafile::Path) -> Edges {
         let around = self.place.around(path);
@@ -162,11 +210,12 @@ impl<'p> Cutter<'p> {
         }
     }
 
-    /// Whether `path` is an upright rectangle on the page, but for rounding.
-    fn upright(&self, path: &metafile::Path) -> bool {
+    /// The box in `path` where that is an upright rectangle on the page, but for [`OFF`]: between
+    /// the inner ones of its corners, so that nothing outside of the rectangle is in the box.
+    fn upright(&self, path: &metafile::Path) -> Option<Edges> {
         let mut figures = figures(path);
         let (Some((start, segments)), None) = (figures.next(), figures.next()) else {
-            return false;
+            return None;
         };
         let start = self.at(start);
         let mut corners = vec![start];
@@ -174,25 +223,46 @@ impl<'p> Cutter<'p> {
             match *segment {
                 Segment::Line(to) => corners.push(self.at(to)),
                 Segment::Close => {}
-                _ => return false,
+                _ => return None,
             }
             if corners.len() > 5 {
-                return false;
+                return None;
             }
         }
-        let near = |a: f64, b: f64| (a - b).abs() <= ROUNDING;
+        let near = |a: f64, b: f64| (a - b).abs() <= OFF;
         let level = |a: At, b: At| near(a.1, b.1);
         let plumb = |a: At, b: At| near(a.0, b.0);
-        match *corners.as_slice() {
-            [a, b, c, d] | [a, b, c, d, _] => {
-                let closed = corners.get(4).is_none_or(|&e| level(a, e) && plumb(a, e));
-                closed
-                    && (level(a, b) && plumb(b, c) && level(c, d) && plumb(d, a)
-                        || plumb(a, b) && level(b, c) && plumb(c, d) && level(d, a))
+        let (&[a, b, c, d] | &[a, b, c, d, _]) = corners.as_slice() else {
+            return None;
+        };
+        let closed = corners.get(4).is_none_or(|&e| level(a, e) && plumb(a, e));
+        let upright = level(a, b) && plumb(b, c) && level(c, d) && plumb(d, a)
+            || plumb(a, b) && level(b, c) && plumb(c, d) && level(d, a);
+        (closed && upright).then(|| {
+            let (across, up) = (
+                between(corners.iter().map(|corner| corner.0)),
+                between(corners.iter().map(|corner| corner.1)),
+            );
+            Edges {
+                least: (across.0, up.0),
+                most: (across.1, up.1),
             }
-            _ => false,
-        }
+        })
     }
+}
+
+/// The inner ends of the two groups that `numbers` are in: those up to the middle, and those from
+/// it on.
+fn between(numbers: impl Iterator<Item = f64> + Clone) -> (f64, f64) {
+    let least = numbers.clone().fold(f64::INFINITY, f64::min);
+    let most = numbers.clone().fold(f64::NEG_INFINITY, f64::max);
+    let middle = least / 2.0 + most / 2.0;
+    let below = numbers.clone().filter(|&number| number <= middle);
+    let above = numbers.filter(|&number| number >= middle);
+    (
+        below.fold(f64::NEG_INFINITY, f64::max),
+        above.fold(f64::INFINITY, f64::min),
+    )
 }
 
 impl Way {
@@ -259,7 +329,9 @@ impl Edges {
 mod tests {
     use super::super::super::tests::{bounds, drawn, ids};
     use super::super::super::{MAX_COST, Metafiles, PATH_COST, too_many};
-    use super::super::tests::{How, Records, SHOWN, SOLID, figures_of, path_of, pen, shown};
+    use super::super::tests::{
+        How, POINTED, Records, SHOWN, SOLID, figures_of, path_of, pen, shown,
+    };
     use super::*;
     use crate::testing::emf;
 
@@ -458,11 +530,19 @@ mod tests {
 
     #[test]
     fn a_clip_of_another_form_shows_hides_or_makes_a_grey_box() {
-        // Its box is the picture's left half; it is the part of that above the diagonal.
-        let triangle = "0 0 m 50 0 l 0 100 l h";
+        // Its box is the picture's left half; it is the part of that above the diagonal. Each of
+        // its sides once is the one that closes it.
+        let triangles = [
+            "0 0 m 50 0 l 0 100 l h",
+            "50 0 m 0 100 l 0 0 l h",
+            "0 100 m 0 0 l 50 0 l h",
+        ];
         let edges = "clip Nonzero 0 0 m 0 100 l 50 100 l 50 0 l h";
         let reason = "with a clip other than an upright rectangle that may cut what they draw";
-        for rule in [1, 2] {
+        for (triangle, rule) in triangles
+            .into_iter()
+            .flat_map(|path| [(path, 1), (path, 2)])
+        {
             let clip = within(triangle, rule);
             let left = |part| left(&[clip.clone(), part]);
             let inside = "fill EvenOdd 5 95 m 15 95 l 15 85 l h";
@@ -488,6 +568,134 @@ mod tests {
             let ended = [save(), clip.clone(), inner, restore(), fill(WHOLE)];
             assert_eq!(self::left(&ended).len(), 3 + 1);
         }
+    }
+
+    /// The clip and what follows it, each in the units that these numbers make of the page's
+    /// ([MS-EMF] 2.3.12.2, EMR_SETWORLDTRANSFORM): of single precision, as a picture has them.
+    fn in_units(numbers: [f32; 6]) -> Records {
+        vec![(35, numbers.map(|number| number.to_bits() as i32).to_vec())]
+    }
+
+    const POINTS: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+    #[test]
+    fn a_quarter_turn_in_single_precision_leaves_a_rectangle_upright() {
+        // The cosine that programs write for a quarter turn.
+        let cos = -4.371_139e-8;
+        let turned = in_units([cos, 1.0, -1.0, cos, 100.0, 0.0]);
+        let clip = [turned, to([20, 20, 80, 80]), in_units(POINTS)].concat();
+        assert_eq!(
+            left(&[clip.clone(), fill(WHOLE)]),
+            [
+                "clip Nonzero 20 20 m 20 80 l 80 80 l 80 20 l h",
+                "fill EvenOdd 80 80 m 80 20 l 20 20 l 20 80 l h",
+                "end"
+            ]
+        );
+        assert_eq!(left(&[clip, fill("0 0 m 19 0 l 19 100 l h")]), NOTHING);
+    }
+
+    #[test]
+    fn a_rectangle_that_is_a_little_aslant_lets_nothing_past_it_show() {
+        // 2,000 units a point. The right side of the clip goes from 50 pt to this much farther.
+        let units = |path: &str| {
+            let fine = in_units([0.0005, 0.0, 0.0, 0.0005, 0.0, 0.0]);
+            [fine, fill(path)].concat()
+        };
+        let clip = |off: i32| {
+            let path = format!("0 0 m {} 0 l 100000 200000 l 0 200000 l h", 100_000 + off);
+            let fine = in_units([0.0005, 0.0, 0.0, 0.0005, 0.0, 0.0]);
+            [fine, within(&path, 1)].concat()
+        };
+        let beside = "100000 0 m 100001 0 l 100001 2000 l 100000 2000 l h";
+        let across = "90000 0 m 110000 0 l 110000 2000 l 90000 2000 l h";
+        assert_eq!(left(&[clip(1), units(beside)]), NOTHING);
+        assert_eq!(
+            left(&[clip(1), units(across)])[1],
+            "fill EvenOdd 50 100 m 50 99 l 45 99 l 45 100 l h"
+        );
+        // So are its other sides, the left one, the lower one and the upper one.
+        for (path, beside) in [
+            (
+                "99999 0 m 200000 0 l 200000 200000 l 100000 200000 l h",
+                "99999 0 m 100000 0 l 100000 2000 l 99999 2000 l h",
+            ),
+            (
+                "0 0 m 200000 0 l 200000 100001 l 0 100000 l h",
+                "198000 100000 m 200000 100000 l 200000 100001 l 198000 100001 l h",
+            ),
+            (
+                "0 99999 m 200000 100000 l 200000 200000 l 0 200000 l h",
+                "0 99999 m 2000 99999 l 2000 100000 l 0 100000 l h",
+            ),
+        ] {
+            let fine = in_units([0.0005, 0.0, 0.0, 0.0005, 0.0, 0.0]);
+            assert_eq!(left(&[fine, within(path, 1), units(beside)]), NOTHING);
+        }
+        // Farther off it is another form.
+        assert_eq!(left(&[clip(3), units("0 0 m 9 0 l 9 9 l h")]).len(), 3);
+        refused(&[clip(3), units(across)]);
+    }
+
+    #[test]
+    fn a_rectangle_with_a_corner_more_is_another_form() {
+        // A square with a notch from its left side to its middle.
+        let clip = within("0 0 m 80 0 l 80 80 l 0 80 l 40 40 l h", 1);
+        let of = |path: &str| left(&[clip.clone(), fill(path)]).len();
+        assert_eq!(of("5 35 m 10 35 l 10 45 l h"), 0);
+        assert_eq!(of("50 35 m 60 35 l 60 45 l h"), 3);
+        refused(&[clip.clone(), fill("30 35 m 50 35 l 50 45 l h")]);
+        // One that comes back to where it starts has none more.
+        let clip = within("0 0 m 80 0 l 80 80 l 0 80 l 0 0 l h", 1);
+        assert_eq!(left(&[clip, fill(WHOLE)]).len(), 3);
+    }
+
+    #[test]
+    fn the_tip_of_a_pointed_corner_counts_for_a_clip_and_no_more_than_that() {
+        // The upper left half of the picture.
+        let clip = within("0 0 m 100 0 l 0 100 l h", 1);
+        let line = |path: &str| {
+            [
+                clip.clone(),
+                pen(SOLID | POINTED, 4, &[]),
+                path_of(path, How::Line),
+            ]
+        };
+        // The corner at 70, 20 is 7 pt before the edge, and its tip, at 82, 22, past it. The other
+        // corners have theirs close by.
+        for path in [
+            "40 20 m 70 20 l 40 10 l",
+            "70 20 m 40 10 l 40 20 l h",
+            "40 20 m 50 20 60 20 70 20 c 55 15 46 12 40 10 c",
+        ] {
+            let said = refused(&line(path));
+            assert!(said.contains("with a clip other than"), "{path}: {said}");
+        }
+        for path in [
+            // Farther from the edge, and a line without a corner, less than ten halves of its
+            // width before it.
+            "20 20 m 50 20 l 20 10 l",
+            "20 20 m 65 20 l",
+            // Without the corner that closes the figure, and one so sharp that it is cut off.
+            "70 20 m 40 10 l 40 20 l 69 20 l",
+            "40 20 m 70 20 l 40 15 l",
+        ] {
+            assert_eq!(left(&line(path)).len(), 3, "{path}");
+        }
+        // Round corners reach no farther than the line is wide.
+        let round = self::line(4, "40 20 m 70 20 l 40 10 l");
+        assert_eq!(left(&[clip, round]).len(), 3);
+    }
+
+    #[test]
+    fn a_line_too_thick_for_a_pdf_is_reported_only_where_a_clip_shows_it() {
+        // Of 30,000 pt, 15,000 to each side: the half that a PDF can have shows nowhere, the
+        // whole down to 60 from the left.
+        let thick = line(30_000, "15060 10 m 15060 90 l");
+        let whole = bounds(0.0, 0.0, 100.0, 100.0);
+        let (lines, notes) = shown(&thick, whole, ALL);
+        assert_eq!((lines.len(), notes.len()), (0, 1), "{notes:?}");
+        assert_eq!(left(&[to([0, 0, 20, 100]), thick]), NOTHING);
     }
 
     #[test]
@@ -534,7 +742,7 @@ mod tests {
             format!("{least} 50 m {most} 50 l {most} {most} l h"),
             format!("50 50 m {most} {least} {least} {most} 50 50 c h"),
             format!("{most} {most} m {most} {most} l h"),
-            "50 50 m".to_owned(),
+            "50 50 m 50 50 l h".to_owned(),
             "50 50 m 50 90 l 50 10 l h".to_owned(),
         ] {
             for rule in [1, 2] {

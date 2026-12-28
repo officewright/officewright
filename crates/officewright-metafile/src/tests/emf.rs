@@ -1527,6 +1527,161 @@ fn region(mode: i32, boxes: &[[i32; 4]]) -> Record {
     (75, data.0)
 }
 
+const UPRIGHT: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+fn triangle_at_1() -> [Record; 4] {
+    [go(1, 1), line_to(9, 1), line_to(1, 9), CLOSE]
+}
+
+#[test]
+fn a_clip_that_is_not_carried_out_exactly_is_named() {
+    let named = |records: &[Record], damaged: bool| {
+        let picture = open(records);
+        let mut names = vec!["clips that are not followed"];
+        names.extend(damaged.then_some("damaged records"));
+        assert_eq!(left_out(&picture), names, "{records:?}");
+    };
+    let save = || (33, Vec::new());
+    let restore = |index: i32| (34, i32s(&[index]));
+    let clip = || (30, i32s(&[0, 0, 40, 40]));
+    let select = |mode: i32| (67, i32s(&[mode]));
+    let shape = triangle_at_1();
+    // Whether it hides anything makes no difference: nothing is drawn in any of these.
+    //
+    // Modes that join areas, RGN_OR and RGN_XOR, and modes there are none of.
+    for mode in [0, 2, 3, 6] {
+        named(&[region(mode, &[[0, 0, 200, 100]])], false);
+        named(&[clip(), region(mode, &[[1, 1, 5, 5]])], false);
+        named(&path(&shape, select(mode)), false);
+        // No region goes with none of them, nor with RGN_AND and RGN_DIFF.
+        named(&[(75, i32s(&[0, mode]))], false);
+    }
+    named(&[(75, i32s(&[0, 1]))], false);
+    named(&[clip(), (75, i32s(&[0, 4]))], false);
+    // The outside of a path by the other fill mode.
+    let winding = path(&shape, select(4));
+    named(&[&[(19, i32s(&[2]))][..], &winding].concat(), false);
+    // No path, one that has not ended, one without lines, and one that something is left out of.
+    named(&[select(1)], false);
+    named(
+        &[&[(59, Vec::new())], &shape[..], &[select(5)]].concat(),
+        false,
+    );
+    named(&path(&[], select(5)), false);
+    named(&path(&[], select(4)), false);
+    named(&path(&[go(50, 50)], select(5)), false);
+    named(
+        &path(&[&shape[..], &[(54, vec![0; 4])]].concat(), select(5)),
+        true,
+    );
+    // A saved state of another number than there are, once there was a clip.
+    for index in [0, 2, 9, -2, i32::MIN] {
+        named(&[clip(), save(), restore(index)], false);
+        named(
+            &[save(), clip(), (75, i32s(&[0, 5])), restore(index)],
+            false,
+        );
+    }
+    // Rectangles whose corners change sides, but for IntersectClipRect.
+    for corners in [[20, 10, 10, 20], [10, 20, 20, 10]] {
+        named(&[(29, i32s(&corners))], false);
+        named(&[text(4, corners)], false);
+        named(&[region(5, &[[1, 1, 2, 2], corners])], true);
+    }
+    // One that becomes its own outline, which is not read (WidenPath).
+    let widened = [path(&shape, (66, Vec::new())), vec![select(5)]].concat();
+    let left = ["clips that are not followed", "some drawing records"];
+    assert_eq!(left_out(&open(&widened)), left);
+    // A path that a saved state may have had before.
+    let whole = path(&shape, restore(-1));
+    named(&[&[save()], &whole[..], &[select(5)]].concat(), false);
+    // One of a picture whose units are mirrored, or in which a record is damaged, before it or
+    // after it: something else may be in it.
+    for (record, other) in [
+        ((115, i32s(&[1])), "some drawing records"),
+        ((10, vec![0; 4]), "damaged records"),
+    ] {
+        for records in [[clip(), record.clone()], [record.clone(), clip()]] {
+            let picture = open(&records);
+            let names = left_out(&picture);
+            assert_eq!(names, ["clips that are not followed", other]);
+        }
+        assert_eq!(left_out(&open(&[record])), [other]);
+    }
+    // A text that is cut to a rectangle it does not have.
+    named(&[text(4 | 0x100, [0, 0, 100, 50])], false);
+    // A message to a printer that sets its clip.
+    for kind in [105, 106] {
+        named(&[(kind, i32s(&[0x1001, 4, 0]))], false);
+        let other = open(&[(kind, i32s(&[0x1000, 4, 0]))]);
+        assert_eq!(left_out(&other), [""; 0]);
+    }
+    // Damaged ones: records that end early, a region of a kind there is none of, and one that
+    // has fewer boxes than it says.
+    for (kind, whole) in [(26, 8), (29, 16), (30, 16), (34, 4), (67, 4), (75, 8)] {
+        named(&[(kind, vec![0; whole - 4])], true);
+    }
+    let good = region(5, &[[1, 1, 5, 5]]).1;
+    for (at, value) in [(12, 2), (16, 2), (0, 11)] {
+        let mut data = good.clone();
+        data[at] = value;
+        named(&[(75, data)], true);
+    }
+}
+
+#[test]
+fn a_clip_that_is_carried_out_exactly_is_not_named() {
+    let save = || (33, Vec::new());
+    let clip = || (30, i32s(&[0, 0, 40, 40]));
+    let cut = |records: &[Record]| {
+        let mut steps = draw(&[records, &[line_to(9, 9)]].concat());
+        steps.retain(|step| step.starts_with("clip"));
+        steps
+    };
+    // IntersectClipRect takes any two opposite corners.
+    for corners in [
+        [0, 0, 40, 40],
+        [40, 40, 0, 0],
+        [40, 0, 0, 40],
+        [0, 40, 40, 0],
+    ] {
+        assert_eq!(cut(&[(30, i32s(&corners))]), cut(&[clip()]), "{corners:?}");
+    }
+    // The order is that of the page: where its units go up, the upper corner has the larger one.
+    let up = [
+        (17, i32s(&[8])),
+        (9, i32s(&[200, 100])),
+        (11, i32s(&[200, -100])),
+        (12, i32s(&[0, 100])),
+    ];
+    let hole = [&up[..], &[(29, i32s(&[10, 90, 20, 80]))]].concat();
+    assert_eq!(cut(&hole), cut(&[(29, i32s(&[10, 10, 20, 20]))]));
+    let picture = open(&[&up[..], &[(29, i32s(&[10, 80, 20, 90]))]].concat());
+    assert_eq!(left_out(&picture), ["clips that are not followed"]);
+    // A turn of the world changes the order of none.
+    let half = [-1.0, 0.0, 0.0, -1.0, 100.0, 50.0];
+    let turned = [world(35, half, &[]), (29, i32s(&[80, 30, 90, 40]))];
+    assert_eq!(cut(&turned), cut(&[(29, i32s(&[10, 10, 20, 20]))]));
+    // Saved states of any number, and one that is not there where there was never a clip.
+    assert_eq!(cut(&[save(), clip(), (34, i32s(&[-1]))]), [""; 0]);
+    assert_eq!(cut(&[clip(), save(), (34, i32s(&[1]))]), cut(&[clip()]));
+    assert_eq!(cut(&[save(), (34, i32s(&[7]))]), [""; 0]);
+    // No region with RGN_COPY takes the clip away.
+    assert_eq!(cut(&[clip(), (75, i32s(&[0, 5]))]), [""; 0]);
+}
+
+/// ExtTextOutW of a letter with `options` and its rectangle.
+fn text(options: i32, rect: [i32; 4]) -> Record {
+    let data = bytes()
+        .i32(&[0, 0, 0, 0, 1])
+        .f32(&[1.0, 1.0])
+        .i32(&[0, 0, 1, 76, options])
+        .i32(&rect)
+        .i32(&[0])
+        .i16(&[0x41, 0]);
+    (84, data.0)
+}
+
 #[test]
 fn a_mode_says_what_a_new_clip_does_to_the_old_ones() {
     let old = || (30, i32s(&[0, 0, 40, 40]));
@@ -1567,9 +1722,8 @@ fn a_mode_says_what_a_new_clip_does_to_the_old_ones() {
     // A path has its fill mode as a clip too.
     let winding = [&[(19, i32s(&[2]))][..], &path(&triangle, (67, i32s(&[1])))].concat();
     assert_eq!(clips(&winding), ["clip nonzero: M1,1 L9,1 L1,9 Z"]);
-    // Nothing is inside of an empty path or region.
+    // Nothing is inside of an empty region.
     let nothing = ["clip nonzero: M0,0 L0,0 L0,0 L0,0 Z"];
-    assert_eq!(clips(&path(&[], (67, i32s(&[1])))), nothing);
     assert_eq!(clips(&[region(1, &[])]), nothing);
     // SetMetaRgn puts the clips aside; what comes later adds to them.
     assert_eq!(
@@ -1593,12 +1747,17 @@ fn clips_that_are_turned_moved_or_far_away() {
     let around = "clip: M-200,-100 L400,-100 L400,200 L-200,200 Z";
     assert_eq!(clips(&boxed(29)), [format!("{around} {shape}")]);
     // OffsetClipRgn moves a path too.
-    let triangle = path(
-        &[go(1, 1), line_to(9, 1), line_to(1, 9), CLOSE],
-        (67, i32s(&[1])),
-    );
+    let triangle = path(&triangle_at_1(), (67, i32s(&[1])));
     let moved = [&triangle[..], &[(26, i32s(&[20, 3]))]].concat();
     assert_eq!(clips(&moved), ["clip: M21,4 L29,4 L21,12 Z"]);
+    // What is around an area that is cut out does not move with it.
+    for clip in [&boxed(29)[..], &path(&triangle_at_1(), (67, i32s(&[4])))] {
+        let moved = [clip, &[world(35, UPRIGHT, &[]), (26, i32s(&[900, 0]))]].concat();
+        let [clip] = &clips(&moved)[..] else {
+            panic!("one clip");
+        };
+        assert!(clip.starts_with(&format!("{around} M9")), "{clip}");
+    }
     // Too far on either axis, and the clips stay where they are.
     for by in [[i32::MAX, 0], [0, i32::MAX]] {
         let far = [
@@ -1608,7 +1767,8 @@ fn clips_that_are_turned_moved_or_far_away() {
             line_to(0, 9),
         ];
         let picture = open(&far);
-        assert_eq!(left_out(&picture), ["damaged records"], "{by:?}");
+        let left = ["clips that are not followed", "damaged records"];
+        assert_eq!(left_out(&picture), left, "{by:?}");
         assert_eq!(
             steps(&picture)[0],
             "clip nonzero: M0,0 L40,0 L40,40 L0,40 Z"

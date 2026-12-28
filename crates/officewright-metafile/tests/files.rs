@@ -286,7 +286,8 @@ fn every_wmf_record() -> Vec<u8> {
         (0x0830, quarter),
         (0x041F, bytes().u32(&[0xFF]).i16(&[9, 9]).0),
         (0x0127, i16s(&[-1])),
-        (0x012C, i16s(&[2])),
+        // Without a region at that place, so that the layout draws the picture.
+        (0x012C, i16s(&[0])),
         (0x0102, i16s(&[1])),
         (0x0104, i16s(&[7])),
         (0x0201, bytes().u32(&[0xFFFF]).0),
@@ -324,18 +325,9 @@ fn the_seeds_hold_every_record() {
             "{name} is not what this test writes"
         );
         let read = Metafile::from_bytes(&picture, &Limits::default()).expect("a picture");
-        // No record is damaged; what is named are the mix and the clip that is not read.
+        // No record is damaged and every clip is followed; what is named is the mix.
         let named: Vec<_> = read.omissions().map(|what| what.to_string()).collect();
-        let mixed = "colours mixed with what lies under them";
-        let clips = "clips that are not followed";
-        assert_eq!(
-            named,
-            if name == "records.emf" {
-                vec![mixed]
-            } else {
-                vec![clips, mixed]
-            }
-        );
+        assert_eq!(named, ["colours mixed with what lies under them"]);
         assert!(read.steps().len() > 20, "{} steps", read.steps().len());
     }
 }
