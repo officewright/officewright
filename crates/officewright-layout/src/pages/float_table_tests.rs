@@ -1677,11 +1677,11 @@ fn floating_tables_of_no_size_and_far_places_leave_every_line_on_the_page() {
 }
 
 #[test]
-fn floating_tables_that_may_not_overlap_and_do_are_reported() {
+fn floating_tables_of_a_header_that_may_not_overlap_and_do_are_reported() {
     // `contract-usds-agile-task-order` and `report-gsa-csp-capabilities` have tables with
     // `w:tblOverlap` of `never`. The first table is from 100 to 150 across and from 60 to
     // 80 down; the second starts where `at` says, in the same paragraph's tables or in those
-    // of the next paragraph.
+    // of the next paragraph. Those of the body are moved apart, those of a header are not.
     let alone = |position: TablePosition, may: bool| position.with_allow_overlap(may);
     let blocks = |style, at: (f64, f64), (first, second): (bool, bool), apart: bool| {
         let mut blocks = vec![floating(
@@ -1701,27 +1701,17 @@ fn floating_tables_that_may_not_overlap_and_do_are_reported() {
         blocks
     };
     let reports = |at, may, apart| {
+        let has = |report: &[(String, String)]| report.iter().any(|(_, m)| m == NOT_APART);
         let (pages, in_body) = body(|style| blocks(style, at, may, apart));
-        // Those of different paragraphs are drawn at their places all the same.
         assert_eq!(tables(&pages[0]).len(), 2);
-        if apart {
-            assert_eq!(tables(&pages[0])[1][..2], [at.0, at.1]);
-        }
+        assert!(!has(&in_body), "{at:?} {may:?} {apart}");
         let (_, in_header) =
             header_page(CompatMode::Word2013, |style| blocks(style, at, may, apart));
-        let has = |report: &[(String, String)]| report.iter().any(|(_, m)| m == NOT_APART);
-        // Those of a header are not moved.
-        if apart {
-            assert_eq!(has(&in_body), has(&in_header), "{at:?} {may:?} {apart}");
-        }
-        has(&in_body)
+        has(&in_header)
     };
-    // Those of one paragraph are moved apart.
-    assert!(!reports((120.0, 70.0), (false, true), false));
-    assert!(!reports((120.0, 70.0), (true, false), false));
-    assert!(reports((120.0, 70.0), (false, true), true));
-    assert!(reports((120.0, 70.0), (true, false), true));
     for apart in [false, true] {
+        assert!(reports((120.0, 70.0), (false, true), apart));
+        assert!(reports((120.0, 70.0), (true, false), apart));
         assert!(!reports((120.0, 70.0), (true, true), apart));
         // Beside it and under it, edge to edge.
         assert!(!reports((150.0, 70.0), (false, false), apart));
@@ -1737,36 +1727,27 @@ fn a_table_that_may_not_overlap_the_one_before_it_moves_right_or_under_it() {
     // across and 60 to 80 down, in a column from 20 to 280; the second, 50 wide, has 5 of
     // distance left of its text and the first 3 right of it.
     let places = |at: (f64, f64), may: (bool, bool), wide: f64| {
-        let (pages, _) = body(|style| {
-            let first = on_page(50.0, 60.0)
-                .with_allow_overlap(may.0)
-                .with_distances(Insets::default().with_right(Pt(3.0)));
-            let second = on_page(at.0, at.1)
-                .with_allow_overlap(may.1)
-                .with_distances(Insets::default().with_left(Pt(5.0)));
-            vec![
-                floating(style, (50.0, 20.0), first),
-                line(style, ""),
-                floating(style, (wide, 20.0), second),
-                line(style, "A"),
-            ]
+        let [parted, together] = [true, false].map(|parted| {
+            let (pages, _) = body(|style| {
+                let first = on_page(50.0, 60.0)
+                    .with_allow_overlap(may.0)
+                    .with_distances(Insets::default().with_right(Pt(3.0)));
+                let second = on_page(at.0, at.1)
+                    .with_allow_overlap(may.1)
+                    .with_distances(Insets::default().with_left(Pt(5.0)));
+                let mut blocks = vec![floating(style, (50.0, 20.0), first)];
+                if parted {
+                    blocks.push(line(style, ""));
+                }
+                blocks.push(floating(style, (wide, 20.0), second));
+                blocks.push(line(style, "A"));
+                blocks
+            });
+            let second = tables(&pages[0])[1];
+            [second[0], second[1]]
         });
-        assert_eq!(tables(&pages[0])[1][..2], [at.0, at.1], "parted");
-        let (pages, _) = body(|style| {
-            let first = on_page(50.0, 60.0)
-                .with_allow_overlap(may.0)
-                .with_distances(Insets::default().with_right(Pt(3.0)));
-            let second = on_page(at.0, at.1)
-                .with_allow_overlap(may.1)
-                .with_distances(Insets::default().with_left(Pt(5.0)));
-            vec![
-                floating(style, (50.0, 20.0), first),
-                floating(style, (wide, 20.0), second),
-                line(style, "A"),
-            ]
-        });
-        let second = tables(&pages[0])[1];
-        [second[0], second[1]]
+        assert_eq!(parted, together, "{at:?} {may:?} {wide}");
+        together
     };
     for may in [(false, true), (true, false), (false, false)] {
         // It overlaps: it goes right of the first, at its own height.

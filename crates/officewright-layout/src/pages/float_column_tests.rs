@@ -469,9 +469,12 @@ fn a_table_fitted_to_the_next_column_starts_below_what_its_new_width_meets() {
 }
 
 #[test]
-fn floating_tables_of_two_columns_that_may_not_overlap_and_do_are_reported() {
-    let report = |width: f64| {
-        let (_, report) = columned(two(), |style| {
+fn a_floating_table_moves_clear_of_one_that_reaches_into_its_column() {
+    // The second table, of the right column, at its top: right of a table of the left
+    // column that reaches into it and may not be overlapped. That Word moves a table clear
+    // of one of another column is a hypothesis until a Word render.
+    let second = |width: f64| {
+        let (pages, report) = columned(two(), |style| {
             let position = from_text(0.0, 0.0).with_allow_overlap(false);
             vec![
                 floating(style, (width, 40.0), position),
@@ -480,13 +483,11 @@ fn floating_tables_of_two_columns_that_may_not_overlap_and_do_are_reported() {
                 line(style, "B"),
             ]
         });
-        report
-            .into_iter()
-            .map(|(_, message)| message)
-            .collect::<Vec<_>>()
+        assert_eq!(report, vec![]);
+        tables(&pages[0])[1]
     };
-    assert_eq!(report(200.0), [NOT_APART]);
-    assert_eq!(report(130.0), Vec::<String>::new());
+    assert_eq!(second(200.0), [220.0, 20.0, 260.0, 60.0]);
+    assert_eq!(second(130.0), [160.0, 20.0, 200.0, 60.0]);
 }
 
 #[test]

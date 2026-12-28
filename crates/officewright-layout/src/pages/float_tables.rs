@@ -250,7 +250,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// - a table with no paragraph between it and the one before it and the same position
     ///   goes right under that one, as Word makes the two one table (that theirs share a
     ///   border is not drawn);
-    /// - where one of two may not overlap (`w:tblOverlap`), the second, when it overlaps the
+    /// - where one of two tables of the body on the page, of one paragraph or two, may not
+    ///   overlap (`w:tblOverlap`), the second, when it overlaps the
     ///   first down the page and, with the distances of both, across, goes right of it, at
     ///   the same height, and where it has no room in the column there, under it, at the
     ///   column's edge (one case; that the column and not the page is the limit is a
@@ -259,13 +260,26 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// One so moved past the foot of the page ends on it, as one at a position too low does,
     /// which no Word render shows for a moved table.
     ///
-    /// The first [`MAX_EXCLUSIONS`] tables are looked at, as many as text goes around.
+    /// The first [`MAX_EXCLUSIONS`] tables of the page and of the paragraph are looked at, as
+    /// many as text goes around.
     pub(super) fn table_places(&self, tables: &[FloatingTable], top: f64) -> Vec<TablePlace> {
         let Some(page) = self.current_page_box() else {
             return Vec::new();
         };
         let [column_start, _, column_end, _] = page.margins;
         let mut places: Vec<TablePlace> = Vec::with_capacity(tables.len());
+        // The tables a table is moved clear of: those of the page's earlier paragraphs and
+        // of this one before it, each with the distance text keeps right of it.
+        let mut others: Vec<(TableFrame, f64)> = self.pages.last().map_or_else(Vec::new, |last| {
+            last.tables
+                .iter()
+                .take(MAX_EXCLUSIONS)
+                .filter_map(|table| {
+                    let band = last.exclusions.get(table.exclusion)?;
+                    Some((table.frame, band.right - table.frame.sides.1))
+                })
+                .collect()
+        });
         for (number, table) in tables.iter().enumerate() {
             let (left, right) = table.edges;
             let height = table.drawn.height.0;
@@ -288,27 +302,17 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 let distances = table.position.distances();
                 // Each move takes the table right of or under another: down past one for
                 // good, so the moves end.
-                while let Some((other, placed)) =
-                    tables.iter().zip(&places).find(|(other, placed)| {
-                        let (sides, ends) = (placed.frame.sides, placed.frame.ends);
-                        let apart = other.position.distances();
-                        !(table.position.allow_overlap() && placed.frame.may_overlap)
-                            && meet((at.1, at.1 + height), ends)
-                            && at.0 + left - distances.left().0
-                                < sides.1 + apart.right().0 - super::EPSILON
-                            && at.0 + right > sides.0 + super::EPSILON
-                    })
-                {
-                    let beside = placed.frame.sides.1
-                        + other.position.distances().right().0
-                        + distances.left().0;
+                while let Some(&(other, apart)) = others.iter().find(|(other, apart)| {
+                    !(table.position.allow_overlap() && other.may_overlap)
+                        && meet((at.1, at.1 + height), other.ends)
+                        && at.0 + left - distances.left().0 < other.sides.1 + apart - super::EPSILON
+                        && at.0 + right > other.sides.0 + super::EPSILON
+                }) {
+                    let beside = other.sides.1 + apart + distances.left().0;
                     if beside + (right - left) <= column_end + super::EPSILON {
                         at.0 = beside - left;
                     } else {
-                        at = (
-                            column_start + distances.left().0 - left,
-                            placed.frame.ends.1,
-                        );
+                        at = (column_start + distances.left().0 - left, other.ends.1);
                     }
                 }
             }
@@ -318,6 +322,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 at.1 = (page.height - height).max(own.min(0.0));
                 raised = true;
             }
+            let frame = TableFrame::new(&table.position, at, (left, right), height);
+            others.push((frame, table.position.distances().right().0));
             places.push(TablePlace {
                 at,
                 exclusion: Exclusion::around_table(
@@ -325,7 +331,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     (at.1, at.1 + height),
                     table.position.distances(),
                 ),
-                frame: TableFrame::new(&table.position, at, (left, right), height),
+                frame,
                 raised,
                 top: position_top + (at.1 - own),
             });
