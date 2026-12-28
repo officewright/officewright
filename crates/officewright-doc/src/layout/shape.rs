@@ -179,20 +179,21 @@ impl<'a> Translator<'a> {
     ///
     /// - It is as wide as the text of its section, or as one column of it, less the indents
     ///   of its paragraph (case 75), or its share of that (`o:hrpct`), in a table cell, a
-    ///   nested table, a text box and a header as in the body. The width in its `style`
-    ///   changes nothing (cases 04, 05 and 71, among others).
+    ///   nested table, a table in a text box (case 76) and a header as in the body. The
+    ///   width in its `style` changes nothing (cases 04, 05 and 71, among others).
     /// - It is aligned in the room of its paragraph, in the cell or the box, and sticks out
     ///   of it where it is wider: past the end aligned left, past the start aligned right,
     ///   on both sides alike centred, and past the page's edge too. In its line it takes
     ///   that room, whatever its width, so that a table keeps its columns.
     ///
     /// Hypotheses until a Word render, since no rule of that document has an `o:hrpct` of 0
-    /// or stands in a note: with 0 the width in the `style` counts, as Word writes a rule
-    /// given a width of its own, or all of the text's where none is written; a share is one
-    /// of the width between the indents; and a rule in a note is as wide as one in the body.
+    /// or stands in a note or straight in a text box: with 0 the width in the `style`
+    /// counts, as Word writes a rule given a width of its own, or all of the text's where
+    /// none is written; a share is one of the width between the indents; and a rule in a
+    /// note or in a paragraph of a text box is as wide as one in the body.
     ///
     /// Not as Word has it: a table fitted to its content keeps the column of a rule as wide
-    /// as its grid says, where Word fits it to the column's text alone (case 77), and in a
+    /// as its grid says, where Word fits it to the column's text alone (case 77, #1020), and in a
     /// section of several columns a rule in the header is as wide as the first, and one in
     /// a later column stands across the first one's width (`word-rules/E-columns-shape.docx`,
     /// case 07, #937).
