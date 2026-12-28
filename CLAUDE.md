@@ -174,6 +174,9 @@ crates/
   officewright-cli      binary `officewright`
 bindings/               (Milestone 6, not before) idiomatic language packages
 fuzz/                   cargo-fuzz targets, one per parser; a cargo workspace of its own (libFuzzer is never shipped)
+docs/                   pages for users that README links to: docx-to-pdf.md (what DOCX to PDF lays out, what it does not and
+                        what the PDF shows instead, the command line, Rust and C), text-to-pdf.md, and images/, a page as Word
+                        and as officewright draw it, from a public-domain document of tests/corpus/business
 tests/c/                C tests compiled against the generated header and the static library
 tests/ffi-python/       Python ctypes tests loading the shared library — proves the ABI is usable
                         from a non-C language with no build step
@@ -277,6 +280,7 @@ scripts/corpus-import.py   checks make-reference.ps1 results and turns them into
 4. A new parser comes with a fuzz target in `fuzz/`.
 5. Every public Rust feature that users need is exposed through the C ABI in the same PR, with the header regenerated and covered by `tests/c` and `tests/ffi-python`. A crate that no user-facing feature uses yet (a building block such as `officewright-font`) gets its C ABI in the PR that makes it user-facing. Work the maintainer planned as a chain of PRs gets its C ABI in the PR of the chain the plan names: the DOCX reader in the last one, once the document model is complete. The PDF drawing primitives of `officewright-pdf` (glyph runs, paths, strokes, clipping, images, links and named destinations) are what the layout engine paints with, not an API for users: like the layout IR they are public but hidden in the docs unless feature `unstable-drawing`, exempt from semver until 1.0, the facade does not pass the feature on, and they have no C ABI. Users get them through DOCX to PDF, whose C ABI comes with it; a drawing API for users, Rust and C ABI together, gets a plan of its own after DOCX to PDF.
 6. Never weaken a check to make it pass (no `#[allow]` without a `// reason:` comment, no skipped tests, no lowered lint levels).
+7. A change that adds to what DOCX to PDF lays out, or takes a limit away, changes its line in `docs/docx-to-pdf.md` in the same PR, and the table in README where the line moves from one column to another.
 
 ## Rust conventions
 
@@ -384,7 +388,7 @@ Not before the C ABI is stable. When they come: .NET (`netstandard2.0` + `net8.0
 
 The work is split between several Claude Code sessions, each owning an area; the maintainer assigns them. The sessions so far, by the name used in messages and hand-over files, with their areas and issue labels:
 
-- `maintenance` (`area:infra`): CLAUDE.md, `scripts/check.sh`, `.githooks`, `.github` (CI, templates, Dependabot), `.gitignore`, README, CONTRIBUTING, CHANGELOG, issues;
+- `maintenance` (`area:infra`): CLAUDE.md, `scripts/check.sh`, `.githooks`, `.github` (CI, templates, Dependabot), `.gitignore`, README, `docs/`, CONTRIBUTING, CHANGELOG, issues;
 - `docx` (`area:docx`): `officewright-opc`, `officewright-doc`;
 - `layout` (`area:layout`): `officewright-layout`;
 - `font-pdf` (`area:font`, `area:pdf`): `officewright-font`, `officewright-pdf`;
