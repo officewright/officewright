@@ -426,11 +426,15 @@ fn a_picture_is_found_in_a_field_and_in_a_text_box() {
 }
 
 #[test]
-fn the_depth_of_a_line_s_text_counts_with_text_only() {
+fn a_space_after_a_picture_is_not_drawn_below_it() {
     // From the review of #1002. The ninth exact line of 20 pt of a page without a bottom
-    // margin has its baseline at 196, and, lowered by 3 pt, its glyphs reach to 201.5. A
-    // picture on that baseline ends there.
-    for (picture_alone, edge) in [(false, Some("bottom")), (true, None)] {
+    // margin has its baseline at 196, and, lowered by 3 pt, its text reaches to 201.5. A
+    // picture on that baseline ends there, and a space after it shows nothing.
+    for (with_picture, words, edge) in [
+        (false, "A", Some("bottom")),
+        (true, "A", Some("bottom")),
+        (true, " ", None),
+    ] {
         let document = document(0.0, |_, document| {
             let style = document.add_run_style(
                 RunStyle::default()
@@ -440,19 +444,18 @@ fn the_depth_of_a_line_s_text_counts_with_text_only() {
             );
             let mut blocks: Vec<Block> = (0..8).map(|_| text(style, "A")).collect();
             let object = InlineObject::new(picture(document, 0.0), Size::new(Pt(10.0), Pt(10.0)));
-            let inline = if picture_alone {
-                Inline::Object(object.with_style(Some(style)))
-            } else {
-                Inline::text("A", style)
-            };
-            blocks.push(holding(style, exact(), inline));
+            let object = with_picture.then_some(Inline::Object(object));
+            let last = Paragraph::new(style)
+                .with_props(exact())
+                .with_inlines(object.into_iter().chain([Inline::text(words, style)]));
+            blocks.push(last.into());
             blocks
         });
         let expected: Vec<_> = edge
             .map(|edge| (edge, "sections[0].blocks[8]".to_owned()))
             .into_iter()
             .collect();
-        assert_eq!(past(&document), expected, "{picture_alone}");
+        assert_eq!(past(&document), expected, "{with_picture} {words:?}");
     }
 }
 
