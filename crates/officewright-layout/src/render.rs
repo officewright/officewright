@@ -1,6 +1,7 @@
 //! Rendering into PDF: a document of the layout IR laid out on pages, and every page
 //! painted with `officewright-pdf`.
 
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -253,13 +254,15 @@ fn render(
     let mut report = document.clamp();
     let mut layout_fonts = Fonts::new(fonts);
     let mut shaper = Shaper::new();
+    // Reading a picture can take seconds, and does not depend on the layout pass.
+    let images = Cell::default();
     // Each page is painted as soon as it is laid out, and dropped (#332).
     let mut painted = pages::paginate_into(
         &document,
         &mut layout_fonts,
         &mut shaper,
         options.max_pages,
-        || PdfPages::new(&document, options.compression),
+        || PdfPages::new(&document, &images, options.compression),
     )?;
     painted.add_links();
     // Only the last pass's painting is reported, after what the layout reported, as when
@@ -283,7 +286,8 @@ fn render(
 struct PdfPages<'a> {
     document: &'a Document,
     pdf_fonts: HashMap<(FaceId, bool), Option<pdf::Font>>,
-    images: Images,
+    /// Shared by the PDFs of all layout passes.
+    images: &'a Cell<Images>,
     pdf: pdf::Document,
     /// What painting reported, for the report of the layout pass whose PDF this is.
     notes: Notes,
@@ -296,9 +300,10 @@ struct PdfPages<'a> {
 /// The pictures drawn so far.
 #[derive(Default)]
 struct Images {
-    /// The PDF image of each; `None` for one that cannot be drawn.
-    drawn: HashMap<ImageId, Option<pdf::Image>>,
-    /// What those that had to be decoded may still take over the size of their files.
+    /// The PDF image of each, or for one that cannot be drawn what the report says of it.
+    drawn: HashMap<ImageId, std::result::Result<pdf::Image, Option<String>>>,
+    /// What those whose pixels are taken apart may still take over what the size of their
+    /// files lets expect.
     allowance: pdf::ImageAllowance,
 }
 
@@ -320,7 +325,9 @@ struct Links {
 thread_local! {
     /// How many link targets [`Links::add_to`] has made and checked for the PDF on this
     /// thread, for the tests that bound that work.
-    static TARGETS_CHECKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TARGETS_CHECKED: Cell<u64> = const { Cell::new(0) };
+    /// How many pictures [`Painter::load_image`] has read on this thread.
+    static IMAGES_READ: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The most characters of a name that a message of the report quotes.
@@ -408,13 +415,17 @@ struct Notes {
 }
 
 impl<'a> PdfPages<'a> {
-    fn new(document: &'a Document, compression: pdf::Compression) -> Self {
+    fn new(
+        document: &'a Document,
+        images: &'a Cell<Images>,
+        compression: pdf::Compression,
+    ) -> Self {
         let mut pdf = pdf::Document::new();
         pdf.set_compression(compression);
         Self {
             document,
             pdf_fonts: HashMap::new(),
-            images: Images::default(),
+            images,
             pdf,
             notes: Notes::default(),
             links: Links::default(),
@@ -437,14 +448,14 @@ impl PageSink for PdfPages<'_> {
             document: self.document,
             fonts,
             pdf_fonts: std::mem::take(&mut self.pdf_fonts),
-            images: std::mem::take(&mut self.images),
+            images: self.images.take(),
             pdf: std::mem::take(&mut self.pdf),
             notes: std::mem::take(&mut self.notes),
             links: std::mem::take(&mut self.links),
         };
         let painted = painter.page(&page);
         self.pdf_fonts = painter.pdf_fonts;
-        self.images = painter.images;
+        self.images.set(painter.images);
         self.pdf = painter.pdf;
         self.notes = painter.notes;
         self.links = painter.links;
@@ -888,6 +899,16 @@ impl Painter<'_, '_, '_> {
                 image
             }
         };
+        let image = match image {
+            Ok(image) => Some(image),
+            Err(why) => {
+                // Whenever it is drawn, since only the last pass's painting is reported.
+                if let Some(why) = why {
+                    self.note(ReportKind::FeatureUnsupported, &Location::default(), why);
+                }
+                None
+            }
+        };
         let fits = width <= PDF_LIMIT
             && height <= PDF_LIMIT
             && [left, bottom, corner.0, corner.1]
@@ -918,33 +939,21 @@ impl Painter<'_, '_, '_> {
         }
     }
 
-    /// The PDF image of picture `id`; `None`, reported, when its format or its data
-    /// cannot be drawn.
-    fn load_image(&mut self, id: ImageId) -> Option<pdf::Image> {
-        let data = self.document.image(id)?;
+    /// The PDF image of picture `id`, or what to report when its format or its data cannot be
+    /// drawn.
+    fn load_image(&mut self, id: ImageId) -> std::result::Result<pdf::Image, Option<String>> {
+        #[cfg(test)]
+        IMAGES_READ.with(|read| read.set(read.get() + 1));
+        let data = self.document.image(id).ok_or(None)?;
         match data.format() {
             ImageFormat::Png | ImageFormat::Jpeg => {
                 let allowance = &mut self.images.allowance;
-                match pdf::Image::from_bytes_within(data.bytes().clone(), allowance) {
-                    Ok(image) => Some(image),
-                    Err(err) => {
-                        self.note(
-                            ReportKind::FeatureUnsupported,
-                            &Location::default(),
-                            format!("a picture is drawn as a grey box: {err}"),
-                        );
-                        None
-                    }
-                }
+                pdf::Image::from_bytes_within(data.bytes().clone(), allowance)
+                    .map_err(|err| Some(format!("a picture is drawn as a grey box: {err}")))
             }
-            ImageFormat::Other(name) => {
-                self.note(
-                    ReportKind::FeatureUnsupported,
-                    &Location::default(),
-                    format!("pictures in {name} format are drawn as grey boxes"),
-                );
-                None
-            }
+            ImageFormat::Other(name) => Err(Some(format!(
+                "pictures in {name} format are drawn as grey boxes"
+            ))),
         }
     }
 }
@@ -1221,7 +1230,7 @@ mod tests {
         let long = Arc::new(LinkTarget::Uri("a".repeat(40_000)));
         let first = Arc::new(LinkTarget::Uri("https://example.com/a".into()));
         let second = Arc::new(LinkTarget::Uri("https://example.com/b".into()));
-        let checked = TARGETS_CHECKED.with(std::cell::Cell::get);
+        let checked = TARGETS_CHECKED.with(Cell::get);
         let (report, text) = paged(|style| {
             let link = |target: &Arc<LinkTarget>| {
                 [
@@ -1235,7 +1244,7 @@ mod tests {
                 .collect();
             vec![(0.0, inlines)]
         });
-        assert_eq!(TARGETS_CHECKED.with(std::cell::Cell::get) - checked, 3);
+        assert_eq!(TARGETS_CHECKED.with(Cell::get) - checked, 3);
         assert_eq!(text.matches("/Subtype /Link").count(), 100, "{text}");
         assert_eq!(text.matches("/S /URI").count(), 2);
         let left_out = report
@@ -1510,12 +1519,13 @@ mod tests {
         );
         let copy = document.clone();
         let mut fonts = Fonts::new(&book);
+        let images = Cell::default();
         let painted = pages::paginate_into(
             &copy,
             &mut fonts,
             &mut Shaper::new(),
             DEFAULT_MAX_PAGES,
-            || PdfPages::new(&copy, pdf::Compression::None),
+            || PdfPages::new(&copy, &images, pdf::Compression::None),
         )
         .expect("the pages");
         let pages: HashSet<usize> = painted
@@ -2121,6 +2131,69 @@ mod tests {
                 "a picture is drawn as a grey box: image data is too large: decoded, the \
                  document's images would take far more room than their files"
             ]
+        );
+    }
+
+    #[test]
+    fn the_pictures_of_all_pages_and_layout_passes_are_read_once_and_share_an_allowance() {
+        use crate::ir::{
+            Block, Field, FieldKind, ImageData, Inline, InlineObject, ObjectContent, PageSetup,
+            Paragraph, ParagraphProps, Picture, RunFonts, RunStyle, Section, Size,
+        };
+
+        // As above, with each picture on a page of its own, and the number of pages, which
+        // takes a second pass.
+        let mut document = Document::default();
+        let style = document
+            .add_run_style(RunStyle::default().with_fonts(RunFonts::new("Officewright Test")));
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut ids = Vec::new();
+        for data in [NOISE, NOISE, NOISE, &PIXEL] {
+            let image = document.add_image(ImageData::new(ImageFormat::Png, data.to_vec()));
+            let object = InlineObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(10.0), Pt(10.0)),
+            );
+            let props = ParagraphProps::default().with_page_break_before(!ids.is_empty());
+            let inlines = [
+                Inline::Field(Field::new(FieldKind::NumPages, style)),
+                Inline::Object(object),
+            ];
+            let paragraph = Paragraph::new(style)
+                .with_props(props)
+                .with_inlines(inlines);
+            blocks.push(paragraph.into());
+            ids.push(image);
+        }
+        document.add_section(Section::new(PageSetup::new(PageSize::A4)).with_blocks(blocks));
+        let book = crate::testing::book(vec![crate::testing::minimal()]);
+        let images = Cell::new(Images {
+            allowance: pdf::ImageAllowance::new(3000),
+            ..Images::default()
+        });
+        let read = IMAGES_READ.with(Cell::get);
+        let mut passes = 0;
+        let painted = pages::paginate_into(
+            &document,
+            &mut Fonts::new(&book),
+            &mut Shaper::new(),
+            DEFAULT_MAX_PAGES,
+            || {
+                passes += 1;
+                PdfPages::new(&document, &images, pdf::Compression::None)
+            },
+        )
+        .expect("the pages");
+        assert_eq!((passes, painted.pdf.page_count()), (2, 4));
+        assert_eq!(IMAGES_READ.with(Cell::get) - read, 4);
+        // The last pass, whose painting is reported, says what the first found.
+        let notes: Vec<&str> = painted.notes.entries.iter().map(|(.., m)| &**m).collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("is too large"), "{notes:?}");
+        let drawn = images.take().drawn;
+        assert_eq!(
+            ids.iter().map(|id| drawn[id].is_ok()).collect::<Vec<_>>(),
+            [true, false, false, true]
         );
     }
 
