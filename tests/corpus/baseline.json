@@ -914,11 +914,11 @@
       "text_score": 1.0
     },
     "tests/corpus/business/contract-hhs-sow-usability-testing.docx": {
-      "line_agreement": 0.8822,
-      "page_break_agreement": 0.0,
-      "ssim_mean": 0.5113,
-      "ssim_min": 0.4456,
-      "text_score": 0.6136
+      "line_agreement": 0.9422,
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.8738,
+      "ssim_min": 0.7147,
+      "text_score": 0.9991
     },
     "tests/corpus/business/contract-hhs-teaming-agreement.docx": {
       "line_agreement": 0.9864,
@@ -986,7 +986,7 @@
     "tests/corpus/business/form-gsa-reseller-form.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.841,
+      "ssim_mean": 0.8638,
       "ssim_min": 0.7234,
       "text_score": 1.0
     },
@@ -1039,15 +1039,15 @@
     "tests/corpus/business/report-hhs-usability-test-plan.docx": {
       "line_agreement": 0.2216,
       "page_break_agreement": 0.2222,
-      "ssim_mean": 0.5041,
+      "ssim_mean": 0.6065,
       "ssim_min": 0.0,
-      "text_score": 0.4971
+      "text_score": 0.471
     },
     "tests/corpus/business/report-hhs-usability-test-report.docx": {
-      "line_agreement": 0.7491,
+      "line_agreement": 0.784,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.751,
-      "ssim_min": 0.5945,
+      "ssim_mean": 0.9601,
+      "ssim_min": 0.8957,
       "text_score": 0.9814
     },
     "tests/corpus/business/report-usds-tech-challenge-playbook.docx": {
@@ -2716,17 +2716,17 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-float-align.docx": {
-      "line_agreement": 0.8077,
+      "line_agreement": 0.5,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8982,
-      "ssim_min": 0.8796,
-      "text_score": 0.9746
+      "ssim_mean": 0.9415,
+      "ssim_min": 0.9034,
+      "text_score": 0.9952
     },
     "tests/corpus/word-rules/E-table-float-center-margins.docx": {
-      "line_agreement": 0.6154,
-      "ssim_mean": 0.8989,
-      "ssim_min": 0.8989,
-      "text_score": 0.8319
+      "line_agreement": 1.0,
+      "ssim_mean": 0.986,
+      "ssim_min": 0.986,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-header-repeat-limit.docx": {
       "line_agreement": 1.0,
