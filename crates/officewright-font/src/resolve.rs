@@ -718,7 +718,6 @@ const KNOWN_FAMILIES: [(GenericFamily, &[&str]); 3] = [
             "bierstadt",
             "biome",
             "britannic bold",
-            "calibri light",
             "candara",
             "century gothic",
             "comic sans ms",
@@ -892,21 +891,33 @@ const STYLE_WORDS: [&str; 35] = [
 /// is in.
 fn known_generic(family: &str) -> Option<GenericFamily> {
     let mut family = family;
+    // Word takes at most 31 characters of a font's name (MS-OI29500 §17.8.3.1(a), (b)), so the
+    // last word of one that long may be cut: "Segoe UI Variable Display Semib".
+    let mut cut = family.encode_utf16().count() == LONGEST_NAME;
     loop {
         let generic = listed_generic(family);
         if generic.is_some() {
             return generic;
         }
         let (rest, word) = family.rsplit_once(' ')?;
-        if !STYLE_WORDS.contains(&word) {
+        let is_word = |style: &&str| *style == word || (cut && style.starts_with(word));
+        if !STYLE_WORDS.iter().any(is_word) {
             return None;
         }
+        cut = false;
         family = rest;
     }
 }
 
-/// The generic family of the list that has the normalized name `family`.
+/// The most UTF-16 code units Word takes of a font's name.
+const LONGEST_NAME: usize = 31;
+
+/// The generic family of the pair or list that has the normalized name `family`.
 fn listed_generic(family: &str) -> Option<GenericFamily> {
+    let pair = Pair::with_metrics(family).or_else(|| Pair::with_design(family));
+    if let Some(pair) = pair {
+        return Some(pair.generic);
+    }
     let fallback = FALLBACKS
         .iter()
         .find(|(_, names)| names.iter().any(|name| name_key(name) == family));
@@ -941,10 +952,7 @@ impl Known {
                 })
         };
         Self {
-            generic: metrics
-                .or(design)
-                .map(|pair| pair.generic)
-                .or_else(|| known_generic(&family)),
+            generic: known_generic(&family),
             free: free(metrics, Likeness::Metrics).or(free(design, Likeness::Design)),
         }
     }
@@ -2183,6 +2191,39 @@ mod tests {
         ]);
         let resolution = book.resolve(&FontRequest::new("Times New Roman CYR"));
         assert_eq!(resolution.family(), Some("DejaVu Serif"));
+    }
+
+    #[test]
+    fn a_style_word_after_a_family_with_a_substitute_or_cut_short_hides_no_kind() {
+        let generic = |name: &str| Known::of(&name_key(name), false).generic;
+        for (name, kind) in [
+            ("Cambria Bold", Some(GenericFamily::Serif)),
+            ("Georgia Bold", Some(GenericFamily::Serif)),
+            ("Gelasio Medium", Some(GenericFamily::Serif)),
+            ("Caladea Bold", Some(GenericFamily::Serif)),
+            ("Calibri Light", Some(GenericFamily::SansSerif)),
+            ("Carlito Bold", Some(GenericFamily::SansSerif)),
+            ("Courier New Bold", Some(GenericFamily::Monospace)),
+            // The first 31 characters of Segoe UI Variable Display Semibold, as Word takes
+            // them, and of a name of two style words; not of a word that is none, nor the
+            // beginning of a style word in a shorter name.
+            (
+                "Segoe UI Variable Display Semib",
+                Some(GenericFamily::SansSerif),
+            ),
+            (
+                "Century Schoolbook Cond Semibol",
+                Some(GenericFamily::Serif),
+            ),
+            ("Segoe UI Variable Display Signs", None),
+            ("Segoe UI Variable Displ Semibold", None),
+            ("Segoe UI Semib", None),
+        ] {
+            assert_eq!(generic(name), kind, "{name}");
+        }
+        // A request that gives no kind gets a font of that kind.
+        let resolution = book_with_serif_and_sans().resolve(&FontRequest::new("Cambria Bold"));
+        assert_eq!(resolution.family(), Some("Liberation Serif"));
     }
 
     #[test]
