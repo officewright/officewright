@@ -202,6 +202,7 @@ fn place(piece: &Piece) -> Option<usize> {
         PieceKind::Text { item, .. }
         | PieceKind::Tab { item, .. }
         | PieceKind::Break { item }
+        | PieceKind::CheckBox { item }
         | PieceKind::Object { item, .. } => Some(*item),
         PieceKind::Hyphen { .. } => None,
     }

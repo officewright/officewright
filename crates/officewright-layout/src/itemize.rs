@@ -13,6 +13,7 @@ use officewright_core::Pt;
 use officewright_font::{FaceId, FontFace, ScriptMetrics};
 use unicode_script::{Script, UnicodeScript};
 
+use crate::check_box::CheckBox;
 use crate::east_asian::{self, Cell};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
@@ -109,6 +110,8 @@ pub(crate) enum Item {
     /// An absolute position tab.
     PositionTab(PositionTab, RunStyleId),
     Break(BreakKind, RunStyleId),
+    /// The check box of a legacy form.
+    CheckBox(CheckBox, RunStyleId),
     /// An inline object, by its path.
     Object(InlinePath),
     /// An anchored object, by its path; it takes no room in the line.
@@ -568,6 +571,11 @@ impl Builder<'_, '_, '_> {
             Inline::Tab { style, .. } => self.item(Item::Tab(*style)),
             Inline::PositionTab { tab, style, .. } => self.item(Item::PositionTab(*tab, *style)),
             Inline::Break { kind, style, .. } => self.item(Item::Break(*kind, *style)),
+            Inline::CheckBox {
+                checked,
+                size,
+                style,
+            } => self.check_box(*checked, *size, *style),
             Inline::Object(_) => self.item(Item::Object(path)),
             Inline::Anchored(_) => self.item(Item::Anchored(path)),
             Inline::NoteReference {
@@ -628,6 +636,21 @@ impl Builder<'_, '_, '_> {
     fn item(&mut self, item: Item) {
         self.flush();
         self.out.items.push(item);
+    }
+
+    /// Adds a check box in run style `id`, of `size` or else as large as text of that style.
+    fn check_box(&mut self, checked: bool, size: Option<Pt>, id: RunStyleId) {
+        let style = self.style(id);
+        let font = StyleFont::of(&style);
+        let formatted = size.unwrap_or(font.size);
+        let (_, face) = font.face(self.fonts);
+        let face = face.as_deref().map(ShapingFace::face);
+        let check_box = CheckBox {
+            checked,
+            formatted,
+            drawn: drawn_size(&style, formatted, false, face),
+        };
+        self.item(Item::CheckBox(check_box, id));
     }
 
     /// Where the paragraph is: after the items so far and the text so far, which the
@@ -1499,6 +1522,44 @@ impl Builder<'_, '_, '_> {
     }
 }
 
+/// The font of a run style where no character tells which of its four is meant, as for a tab or
+/// a check box: that of complex scripts for complex-script or right-to-left text, else that of
+/// Latin letters.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StyleFont<'s> {
+    pub(crate) family: &'s str,
+    pub(crate) size: Pt,
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+}
+
+impl<'s> StyleFont<'s> {
+    pub(crate) fn of(style: &'s RunStyle) -> Self {
+        if style.complex_script() || style.rtl() {
+            Self {
+                family: style.fonts().complex_script(),
+                size: style.size_complex_script(),
+                bold: style.bold_complex_script(),
+                italic: style.italic_complex_script(),
+            }
+        } else {
+            Self {
+                family: style.fonts().ascii(),
+                size: style.size(),
+                bold: style.bold(),
+                italic: style.italic(),
+            }
+        }
+    }
+
+    /// The face chosen for the font, and what else was chosen with it.
+    pub(crate) fn face(self, fonts: &mut Fonts<'_>) -> (Choice, Option<Arc<ShapingFace>>) {
+        let choice = fonts.choose(self.family, self.bold, self.italic);
+        let face = choice.face.and_then(|id| fonts.face(id));
+        (choice, face)
+    }
+}
+
 /// The size text of `style` is drawn at in `face`, from the size its formatting gives:
 /// smaller for the lowercase letters of small capitals (`small`), and for superscripts and
 /// subscripts.
@@ -1606,6 +1667,7 @@ fn inline_style(inline: &Inline) -> Option<RunStyleId> {
         | Inline::Tab { style, .. }
         | Inline::PositionTab { style, .. }
         | Inline::Break { style, .. }
+        | Inline::CheckBox { style, .. }
         | Inline::NoteReference { style, .. }
         | Inline::NoteNumber { style, .. }
         | Inline::Separator { style, .. }

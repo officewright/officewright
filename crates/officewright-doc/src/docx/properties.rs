@@ -325,7 +325,7 @@ pub(crate) fn run_properties(
 
 /// An on/off property (ST_OnOff): `w:val` absent, `true`, `on` or `1` sets it, `false`,
 /// `off` or `0` clears it.
-pub(super) fn on_off(element: Element<'_>, names: &Names, report: Report<'_>) -> Option<bool> {
+pub(crate) fn on_off(element: Element<'_>, names: &Names, report: Report<'_>) -> Option<bool> {
     match element.attribute(&names.w, "val") {
         None => Some(true),
         Some(_) => on_off_attribute(element, names, "val", report),

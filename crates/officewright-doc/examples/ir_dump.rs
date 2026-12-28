@@ -200,6 +200,20 @@ fn describe(ir: &ir::Document, inline: &ir::Inline) -> String {
         ir::Inline::Symbol { font, code, .. } => format!("symbol {font} {code:04X}"),
         ir::Inline::SoftHyphen { .. } => "soft hyphen".to_owned(),
         ir::Inline::NoBreakHyphen { .. } => "no-break hyphen".to_owned(),
+        ir::Inline::CheckBox {
+            checked,
+            size,
+            style: id,
+            ..
+        } => format!(
+            "check box {}, {} {}",
+            if *checked { "on" } else { "off" },
+            size.map_or("as large as its text".to_owned(), |size| format!(
+                "{} pt",
+                size.0
+            )),
+            style(ir, *id)
+        ),
         ir::Inline::NoteReference {
             note, custom_mark, ..
         } => {

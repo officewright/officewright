@@ -2,12 +2,14 @@
 
 use std::sync::Arc;
 
+use officewright_core::Pt;
+
 use super::image::{AnchoredObject, InlineObject};
 use super::macros::{ir_struct, no_rules};
 use super::paragraph::PositionTab;
 use super::section::NumberFormat;
 use super::walk::{Check, Checker, Clamp, Clamper};
-use super::{NoteId, RunStyleId};
+use super::{NoteId, RunStyleId, rules};
 use crate::Result;
 
 /// A piece of a paragraph's content, in reading order.
@@ -70,6 +72,17 @@ pub enum Inline {
     /// A hyphen that the line does not break at.
     #[non_exhaustive]
     NoBreakHyphen {
+        /// The formatting.
+        style: RunStyleId,
+    },
+    /// The check box of a legacy form (`FORMCHECKBOX`): a square with a cross in it when it
+    /// is on, which counts in its line as a character of its size.
+    #[non_exhaustive]
+    CheckBox {
+        /// Whether it is on.
+        checked: bool,
+        /// Its size; `None` for the font size of its formatting.
+        size: Option<Pt>,
         /// The formatting.
         style: RunStyleId,
     },
@@ -196,6 +209,16 @@ impl Inline {
         Self::NoBreakHyphen { style }
     }
 
+    /// The check box of a legacy form, on or off (`checked`), of `size`, or as large as the
+    /// text of its style where that is `None`.
+    pub fn check_box(checked: bool, size: Option<Pt>, style: RunStyleId) -> Self {
+        Self::CheckBox {
+            checked,
+            size,
+            style,
+        }
+    }
+
     /// A floating object anchored here.
     pub fn anchored(object: AnchoredObject) -> Self {
         Self::Anchored(Box::new(object))
@@ -278,6 +301,13 @@ impl Check for Inline {
             | Self::NoteNumber { style }
             | Self::Separator { style }
             | Self::ContinuationSeparator { style } => checker.visit("style", style),
+            Self::CheckBox { size, style, .. } => {
+                checker.enter("size");
+                size.check(checker)?;
+                rules::non_negative_if_set(size, checker)?;
+                checker.leave();
+                checker.visit("style", style)
+            }
             Self::Object(object) => object.check(checker),
             Self::Anchored(object) => object.check(checker),
             // Any target and name can be written: the painter leaves out what a PDF
@@ -308,13 +338,14 @@ impl Check for Inline {
     }
 }
 
-// A field's result is walked into for its objects only, one field deep: a validated
-// result holds no field, and a document that was not validated cannot make the walk
+// A field's result is walked into for its objects and check boxes only, one field deep: a
+// validated result holds no field, and a document that was not validated cannot make the walk
 // recurse deeply. Drawing objects hold blocks only in a text box, which holds no text box
 // (`Clamper::enter_text_box`), so walking them is bounded.
 impl Clamp for Inline {
     fn clamp(&mut self, clamper: &mut Clamper) {
         match self {
+            Self::CheckBox { size, .. } => clamp_check_box(size, clamper),
             Self::Object(object) => object.clamp(clamper),
             Self::Anchored(object) => object.clamp(clamper),
             Self::Field(field) => {
@@ -322,6 +353,7 @@ impl Clamp for Inline {
                 for (index, inline) in field.result.iter_mut().enumerate() {
                     clamper.enter_index(index);
                     match inline {
+                        Self::CheckBox { size, .. } => clamp_check_box(size, clamper),
                         Self::Object(object) => object.clamp(clamper),
                         Self::Anchored(object) => object.clamp(clamper),
                         _ => {}
@@ -332,6 +364,15 @@ impl Clamp for Inline {
             }
             _ => {}
         }
+    }
+}
+
+/// Brings the size of a check box, if it has one of its own, within the limits of font sizes.
+fn clamp_check_box(size: &mut Option<Pt>, clamper: &mut Clamper) {
+    if let Some(size) = size {
+        clamper.enter("size");
+        rules::font_size(size, clamper);
+        clamper.leave();
     }
 }
 

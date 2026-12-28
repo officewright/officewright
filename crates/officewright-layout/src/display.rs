@@ -22,7 +22,7 @@ use crate::ir::{
     ShapeGeometry, Size, TabKind, TabLeader, TablePosition, TextBox, TextBoxAnchor, TextBoxFit,
     UnderlineKind, VerticalAnchor, VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
 };
-use crate::itemize::{Item, Itemized, TextRun, drawn_size, script_offset};
+use crate::itemize::{Item, Itemized, StyleFont, TextRun, drawn_size, script_offset};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
 use crate::links::MIN_LINK;
 use crate::metrics::{TypoRule, line_metrics};
@@ -421,8 +421,8 @@ pub(crate) struct LineItem {
     pub(crate) width: Pt,
     pub(crate) style: LineStyle,
     pub(crate) color: Color,
-    /// Whether it is an underline or a strikethrough: a line of the text, not of a border,
-    /// a bar or a shape.
+    /// Whether it is an underline, a strikethrough or a check box's: a line of the text, not
+    /// of a border, a bar or a shape.
     pub(crate) of_text: bool,
 }
 
@@ -1060,6 +1060,11 @@ impl Painting<'_, '_, '_> {
                         let tab = (*item, joins);
                         self.tab(tab, *leader, (x, width), baseline, bounds, layers);
                     }
+                    PieceKind::CheckBox { item } => {
+                        let layers = (&mut behind, &mut front);
+                        let place = (x, piece.width);
+                        self.check_box((*item, joins), place, baseline, bounds, layers);
+                    }
                     PieceKind::Object {
                         item,
                         height: Some(height),
@@ -1585,8 +1590,8 @@ impl Painting<'_, '_, '_> {
 
     /// Which of `pieces`, a line's, are in a stretch of underlined text that holds text on
     /// the baseline, neither a superscript nor a subscript: a stretch is underlined text,
-    /// hyphens and tabs one after another on the line, so a superscript split over several
-    /// runs joins the line of the text beside it whole. One pass over the line.
+    /// hyphens, tabs and check boxes one after another on the line, so a superscript split
+    /// over several runs joins the line of the text beside it whole. One pass over the line.
     fn joined_underlines(&self, pieces: &[Piece]) -> Vec<bool> {
         let items = &self.layout.itemized.items;
         let underlined: Vec<Option<&RunStyle>> = pieces
@@ -1599,10 +1604,12 @@ impl Painting<'_, '_, '_> {
                             _ => None,
                         }
                     }
-                    PieceKind::Tab { item, .. } => match items.get(*item) {
-                        Some(Item::Tab(style)) => Some(*style),
-                        _ => None,
-                    },
+                    PieceKind::Tab { item, .. } | PieceKind::CheckBox { item } => {
+                        match items.get(*item) {
+                            Some(Item::Tab(style) | Item::CheckBox(_, style)) => Some(*style),
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 };
                 id.and_then(|id| self.document.run_style(id))
@@ -1730,23 +1737,9 @@ impl Painting<'_, '_, '_> {
             .run_style(*style_id)
             .cloned()
             .unwrap_or_default();
-        let (family, formatted, bold, italic) = if style.complex_script() || style.rtl() {
-            (
-                style.fonts().complex_script().to_owned(),
-                style.size_complex_script(),
-                style.bold_complex_script(),
-                style.italic_complex_script(),
-            )
-        } else {
-            (
-                style.fonts().ascii().to_owned(),
-                style.size(),
-                style.bold(),
-                style.italic(),
-            )
-        };
-        let choice = self.fonts.choose(&family, bold, italic);
-        let face = choice.face.and_then(|id| self.fonts.face(id));
+        let font = StyleFont::of(&style);
+        let formatted = font.size;
+        let (choice, face) = font.face(self.fonts);
         let shaping = face.as_deref().map(ShapingFace::face);
         // A leader another font draws, since the tab's own lacks its character, keeps the size
         // the tab's font recommends: a hypothesis, no reference of Word shows one.
@@ -1790,14 +1783,58 @@ impl Painting<'_, '_, '_> {
             );
         }
         let look = Look {
-            family: &family,
-            bold,
-            italic,
+            family: font.family,
+            bold: font.bold,
+            italic: font.italic,
             size,
             scale: f64::from(style.scale()) / 100.0,
             color,
         };
         self.leader(look, choice, leader, x, width.0, raised, front);
+    }
+
+    /// The check box of item `item`, `span` its start and width, on `baseline`, on a line from
+    /// `bounds.0` to `bounds.1`, `joins` whether its underline joins that of text on the
+    /// baseline ([`Self::underline_place`]). It is drawn as a character of its run style would
+    /// be: in the colour of the text, raised as that is, over the style's highlight or shading,
+    /// underlined and struck out. Those are hypotheses until a Word render, since
+    /// `E-form-fields.docx` has its boxes in text with none of them.
+    fn check_box(
+        &mut self,
+        (item, joins): (usize, bool),
+        span: (f64, Pt),
+        baseline: f64,
+        bounds: (f64, f64),
+        (behind, front): (&mut Vec<DisplayItem>, &mut Vec<DisplayItem>),
+    ) {
+        let Some(&Item::CheckBox(check_box, id)) = self.layout.itemized.items.get(item) else {
+            return;
+        };
+        let style = self.document.run_style(id).cloned().unwrap_or_default();
+        let (_, face) = StyleFont::of(&style).face(self.fonts);
+        let (formatted, drawn) = (check_box.formatted, check_box.drawn);
+        let raised = baseline - rise_at(&style, formatted, face.as_deref());
+        let background = self.background_of(&style, behind, span, bounds);
+        let color = text_color(style.color(), background);
+        if let Some(face) = &face {
+            let underline_at =
+                self.underline_place(joins, &style, (formatted, drawn), (baseline, raised));
+            let full = (span.0, span.0 + span.1.0);
+            decorations(
+                face.face(),
+                ((drawn, raised), underline_at),
+                &style,
+                (&[full], full),
+                color,
+                front,
+            );
+        }
+        let at = Point {
+            x: Pt(span.0),
+            y: Pt(raised),
+        };
+        let lines = check_box.lines(at, f64::from(style.scale()) / 100.0, color);
+        front.extend(lines.into_iter().map(DisplayItem::Line));
     }
 
     /// The separator of item `item`, `span` its start and width, on `baseline`: a line

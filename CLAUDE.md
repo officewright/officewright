@@ -144,7 +144,8 @@ crates/
                         bottom inset, but not in a box whose text is laid out in another way than
                         Word's, such as vertical text), lines across their frames, inline or floating, in
                         DrawingML's preset dashes, and horizontal rules with bevelled edges, the
-                        numbers of the references of footnotes and
+                        check boxes of legacy forms, each in its line as a character of its
+                        size, the numbers of the references of footnotes and
                         endnotes (references in headers and footers show no number; those of
                         a section that starts them again on each page by the pages a layout
                         pass puts them on, laid out again until they settle, but endnotes and

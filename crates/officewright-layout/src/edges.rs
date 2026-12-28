@@ -15,7 +15,7 @@ use crate::display::{
 };
 use crate::fonts::Fonts;
 use crate::ir::{AnchoredObject, Document, Inline, ObjectContent, Paragraph, ShapeGeometry};
-use crate::itemize::Item;
+use crate::itemize::{Item, StyleFont};
 use crate::lines::{Piece, PieceKind, inline_at};
 use crate::metrics::{TypoRule, line_metrics};
 use crate::paragraph::ParagraphLayout;
@@ -83,8 +83,9 @@ impl PastEdges {
 /// From its baseline the text of a line reaches up as far as its letters ([`LETTERS`]), and
 /// down as far as the depth of its glyphs (`Line::glyph_descent`), so it counts even where its
 /// box ends within the body, as one of exact spacing whose text is lowered does (#677). Across
-/// it reaches from its first piece to its last. An inline object is measured by itself, where
-/// it is drawn ([`object_bounds`]). What draws nothing is not
+/// it reaches from its first piece to its last. A check box is part of the text and reaches up
+/// as far as its lines. An inline object is measured by itself, where it is drawn
+/// ([`object_bounds`]). What draws nothing is not
 /// measured: the line of an empty paragraph, whose depth is its mark's, one that only anchors
 /// a floating object, which has a place of its own, and the spaces that hang at a line's end.
 pub(crate) fn past_lines(
@@ -112,6 +113,9 @@ pub(crate) fn past_lines(
                 PieceKind::Text { .. } | PieceKind::Hyphen { .. } if below_edge => line.ascent.0,
                 PieceKind::Text { item, .. } | PieceKind::Hyphen { item, .. } => {
                     letters_top(document, layout, item, fonts).unwrap_or(line.ascent.0)
+                }
+                PieceKind::CheckBox { item } => {
+                    check_box_top(document, layout, item, fonts).unwrap_or(line.ascent.0)
                 }
                 PieceKind::Object {
                     item,
@@ -221,6 +225,22 @@ fn letters_top(
     let ascent = line_metrics(face.face(), run.size, TypoRule::default()).ascent;
     let style = document.run_style(run.style)?;
     Some(ascent.0 * LETTERS + rise_at(style, run.formatted_size, Some(&face)))
+}
+
+/// How far above the line's baseline the lines of the check box of item `item` of `layout`
+/// reach.
+fn check_box_top(
+    document: &Document,
+    layout: &ParagraphLayout,
+    item: usize,
+    fonts: &mut Fonts<'_>,
+) -> Option<f64> {
+    let Some(&Item::CheckBox(check_box, id)) = layout.itemized.items.get(item) else {
+        return None;
+    };
+    let style = document.run_style(id)?;
+    let (_, face) = StyleFont::of(style).face(fonts);
+    Some(check_box.top() + rise_at(style, check_box.formatted, face.as_deref()))
 }
 
 /// Moves `items`, what a table of `document` draws, by `by` onto a page of size `page`, and

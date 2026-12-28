@@ -6,7 +6,8 @@
 //! reference, by any offset or alignment, behind or in front, in any place of the stack,
 //! not wrapped or wrapped in any way on any side, with distances and with effects that may
 //! be negative; a box holds a paragraph of the piece's text, with insets and an anchor down
-//! the box the piece gives), symbols, the starts and ends of links (to a URI or a bookmark) and
+//! the box the piece gives), symbols, check boxes, on or off, of their text's size or their own,
+//! the starts and ends of links (to a URI or a bookmark) and
 //! bookmarks, named by the piece's text, floating tables (up to four, before the paragraph
 //! in the body and the header, placed as the pictures are), shapes (a line across the frame
 //! either way, or a filled rectangle with a bevel and an outline, in any dashes), tabs,
@@ -383,6 +384,14 @@ fuzz_target!(|data: &[u8]| {
                             _ => PositionTabBase::Indents,
                         });
                     Inline::position_tab(tab, style)
+                }
+                // As large as its text, or up to 2016 pt and more than Word's limit.
+                0 if body.first().is_some_and(|byte| byte & 2 != 0) => {
+                    let choice = body.first().copied().unwrap_or(0) >> 2;
+                    let size = body
+                        .get(1)
+                        .map(|&byte| f64::from(byte) * f64::from(byte) / 32.0);
+                    Inline::check_box(choice & 1 != 0, size.map(Pt), style)
                 }
                 0 => Inline::tab(style),
                 1 => Inline::soft_hyphen(style),

@@ -11,8 +11,10 @@ use std::sync::Arc;
 use officewright_core::Pt;
 
 use crate::breaks::{
-    BreakMap, Opportunity, PLACEHOLDER_BREAK, PLACEHOLDER_MARK, PLACEHOLDER_OBJECT, PLACEHOLDER_TAB,
+    BreakMap, Opportunity, PLACEHOLDER_BREAK, PLACEHOLDER_CHECK_BOX, PLACEHOLDER_MARK,
+    PLACEHOLDER_OBJECT, PLACEHOLDER_TAB,
 };
+use crate::check_box::CheckBox;
 use crate::display::{rise_at, room_past_frame};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
@@ -21,7 +23,8 @@ use crate::ir::{
     RunStyle, RunStyleId, TabKind, TabLeader,
 };
 use crate::itemize::{
-    InlinePath, Item, Itemized, TextRun, drawn_size, report_shaped, request, text_metrics,
+    InlinePath, Item, Itemized, StyleFont, TextRun, drawn_size, report_shaped, request,
+    text_metrics,
 };
 use crate::metrics::LineMetrics;
 use crate::paragraph::{BoxLayout, frame_size};
@@ -316,6 +319,8 @@ pub(crate) enum PieceKind {
     Tab { item: usize, leader: TabLeader },
     /// A break of item `item`.
     Break { item: usize },
+    /// The check box of item `item`.
+    CheckBox { item: usize },
     /// An inline object `height` high, or an anchored object or a note mark (no
     /// height), of item `item`.
     Object { item: usize, height: Option<Pt> },
@@ -348,6 +353,10 @@ enum UnitKind {
         item: usize,
         kind: BreakKind,
     },
+    /// The check box of a legacy form.
+    CheckBox {
+        item: usize,
+    },
     /// An inline object, `width` wide and `height` high.
     Object {
         item: usize,
@@ -365,6 +374,7 @@ impl UnitKind {
             Self::Glyphs { item, .. }
             | Self::Tab { item }
             | Self::Break { item, .. }
+            | Self::CheckBox { item }
             | Self::Object { item, .. }
             | Self::Zero { item } => *item,
         }
@@ -664,6 +674,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     },
                     width: Pt(0.0),
                 }),
+                Item::CheckBox(check_box, style) => units.push(Unit {
+                    range: start..start + PLACEHOLDER_CHECK_BOX.len_utf8(),
+                    kind: UnitKind::CheckBox { item: index },
+                    width: self.check_box_width(*check_box, *style),
+                }),
                 Item::Object(path) => {
                     let (width, height) = self.object_size(index, path);
                     units.push(Unit {
@@ -735,6 +750,19 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             first = end;
         }
         units
+    }
+
+    /// How wide `check_box` in run style `style` is: its room, at the width of the style's
+    /// characters (`w:w`) and with the spacing after each of them (`w:spacing`), since it
+    /// counts as one. Those two are hypotheses until a Word render.
+    fn check_box_width(&self, check_box: CheckBox, style: RunStyleId) -> Pt {
+        let style = self.document.run_style(style);
+        let stretch = style.map_or(1.0, |style| f64::from(style.scale()) / 100.0);
+        let scale = Scale {
+            per_unit: check_box.room().0 * stretch,
+            letter_spacing: style.map_or(Pt(0.0), RunStyle::letter_spacing),
+        };
+        Pt(scale.per_unit + cluster_spacing(1, scale))
     }
 
     /// The width and height the inline object of item `item`, at `path`, takes: the size of
@@ -1908,6 +1936,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             self.overflow_reported = true;
             let what = match kind {
                 UnitKind::Object { .. } => "an inline object",
+                UnitKind::CheckBox { .. } => "a check box",
                 _ => "a character",
             };
             self.fonts.report_once(
@@ -2132,7 +2161,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             .enumerate()
             .rposition(|(index, unit)| match unit.kind {
                 UnitKind::Tab { .. } => hanging_tab.is_none_or(|tab| index < tab),
-                UnitKind::Object { .. } => shows(self.itemized, unit),
+                UnitKind::Object { .. } | UnitKind::CheckBox { .. } => shows(self.itemized, unit),
                 UnitKind::Glyphs { .. } => shows(self.itemized, unit) && !self.is_space_unit(unit),
                 UnitKind::Break { .. } | UnitKind::Zero { .. } => false,
             })
@@ -2473,6 +2502,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     let glyphs = self.glyph_descent(*item);
                     extent.add(metrics, self.position(*item), glyphs);
                 }
+                PieceKind::CheckBox { item } => {
+                    text |= self.add_check_box(*item, &mut extent);
+                }
                 // A tab gives its line no height of its own, whatever its font and size, with a
                 // leader or without one, and a line of tabs alone is as tall as an empty line
                 // (`E-tab-line-height.docx`, cases 01 to 15, in mode 15; #687, #801; the same
@@ -2802,6 +2834,27 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             .map_or(Pt(0.0), |style| style.position())
     }
 
+    /// Adds the check box `item` to `extent`, and returns whether there is one. It counts as
+    /// text of its size in the font of its run style: Word's reference of `E-form-fields.docx`
+    /// gives a line of 11 pt text with a box of 20 pt (`w:size` 40, cases 19 and 20) the height
+    /// of 20 pt text, and one with a box of 10 pt (cases 17 and 18) that of the text.
+    fn add_check_box(&mut self, item: usize, extent: &mut Extent) -> bool {
+        let Some(&Item::CheckBox(check_box, id)) = self.itemized.items.get(item) else {
+            return false;
+        };
+        let style = self.document.run_style(id).cloned().unwrap_or_default();
+        let (face, _, choice) = self.style_face(id);
+        let face = face.as_deref();
+        let metrics = |size| text_metrics(face, choice.cell, choice.line_height, size);
+        let drawn = metrics(check_box.drawn);
+        extent.add(
+            metrics(check_box.formatted),
+            style.position(),
+            drawn_descent(&style, drawn, face, check_box.formatted),
+        );
+        true
+    }
+
     /// The vertical metrics of text in run style `id`, in the face of its first font.
     fn style_metrics(&mut self, id: RunStyleId) -> LineMetrics {
         let (face, size, choice) = self.style_face(id);
@@ -2863,25 +2916,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// with the face.
     fn style_face(&mut self, id: RunStyleId) -> (Option<Arc<ShapingFace>>, Pt, Choice) {
         let style = self.document.run_style(id).cloned().unwrap_or_default();
-        let complex = style.complex_script() || style.rtl();
-        let (family, size, bold, italic) = if complex {
-            (
-                style.fonts().complex_script(),
-                style.size_complex_script(),
-                style.bold_complex_script(),
-                style.italic_complex_script(),
-            )
-        } else {
-            (
-                style.fonts().ascii(),
-                style.size(),
-                style.bold(),
-                style.italic(),
-            )
-        };
-        let choice = self.fonts.choose(family, bold, italic);
-        let face = choice.face.and_then(|id| self.fonts.face(id));
-        (face, size, choice)
+        let font = StyleFont::of(&style);
+        let (choice, face) = font.face(self.fonts);
+        (face, font.size, choice)
     }
 }
 
@@ -3368,6 +3405,7 @@ fn push_piece(
             item,
             leader: TabLeader::None,
         },
+        UnitKind::CheckBox { item } => PieceKind::CheckBox { item },
         UnitKind::Object { item, height } => PieceKind::Object {
             item,
             height: Some(height),
@@ -3402,6 +3440,7 @@ pub(crate) fn break_text(itemized: &Itemized) -> (String, Vec<usize>) {
             Item::Text(run) => text.push_str(itemized.text.get(run.range.clone()).unwrap_or("")),
             Item::Tab(_) | Item::PositionTab(..) => text.push(PLACEHOLDER_TAB),
             Item::Break(..) => text.push(PLACEHOLDER_BREAK),
+            Item::CheckBox(..) => text.push(PLACEHOLDER_CHECK_BOX),
             Item::Object(_) => text.push(PLACEHOLDER_OBJECT),
             Item::NoteReference(..) | Item::Separator(..) => text.push(PLACEHOLDER_MARK),
             // An anchored object takes no room and does not change where lines end.
@@ -3451,7 +3490,7 @@ fn stretches(ch: char) -> bool {
     ch == ' '
 }
 
-/// Whether `unit` shows on its line: it takes room, or it is glyphs that are drawn all
+/// Whether `unit` shows on its line: it takes room, or it is a check box or glyphs, drawn all
 /// the same. Those are glyphs with an advance of their own that letter spacing
 /// (`w:spacing`) condenses to no width, and glyphs of a character that is not default
 /// ignorable but has no advance in its font, such as a combining mark on its own or a
@@ -3462,6 +3501,7 @@ fn stretches(ch: char) -> bool {
 /// too.
 fn shows(itemized: &Itemized, unit: &Unit) -> bool {
     unit.width.0 > 0.0
+        || matches!(unit.kind, UnitKind::CheckBox { .. })
         || matches!(&unit.kind, UnitKind::Glyphs { run, glyphs, text, .. }
             if design_advance(run, glyphs) > 0
                 || itemized
@@ -3537,6 +3577,7 @@ fn item_style(itemized: &Itemized, item: usize) -> Option<RunStyleId> {
         Item::Tab(style)
         | Item::PositionTab(_, style)
         | Item::Break(_, style)
+        | Item::CheckBox(_, style)
         | Item::NoteReference(_, style)
         | Item::Separator(_, style) => Some(*style),
         Item::Object(_) | Item::Anchored(_) => None,
