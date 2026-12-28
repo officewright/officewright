@@ -1,8 +1,9 @@
+use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::io::Write;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{fs, io};
 
 use officewright_core::{PageSize, Pt};
 use officewright_font::SubsetBudget;
@@ -328,6 +329,31 @@ impl Document {
     /// and named destinations, which the layout engine draws, fail it when a link goes to
     /// a name that no page adds or two destinations have one name.
     pub fn write_to(&self, out: impl Write) -> Result<()> {
+        let (images, page_images) = self.images();
+        self.write(images, &page_images, out, MAX_XREF_OFFSET)
+    }
+
+    /// The images of the pages, each once, in the order the pages first use it, and for each
+    /// page the index of each of its image resources.
+    fn images(&self) -> (Vec<&Image>, Vec<Vec<usize>>) {
+        let mut images = Numbered::default();
+        let page_images = self.pages.iter().map(|page| {
+            let page_images = page.images.things().iter();
+            page_images.map(|image| images.number(&image)).collect()
+        });
+        let page_images = page_images.collect();
+        (images.into_things(), page_images)
+    }
+
+    /// [`write_to`](Self::write_to) with the document's [`images`](Self::images), each
+    /// dropped once it is written, and objects that start at byte `most` at the latest.
+    fn write<I: Borrow<Image>>(
+        &self,
+        images: Vec<I>,
+        page_images: &[Vec<usize>],
+        out: impl Write,
+        most: u64,
+    ) -> Result<()> {
         if self.pages.is_empty() {
             return Err(Error::NoPages);
         }
@@ -362,17 +388,13 @@ impl Document {
                     .collect()
             })
             .collect();
-        // The same for images.
-        let mut images = Numbered::default();
-        let page_images: Vec<Vec<usize>> = self
-            .pages
-            .iter()
-            .map(|page| {
-                let page_images = page.images.things().iter();
-                page_images.map(|image| images.number(&image)).collect()
-            })
-            .collect();
-        let images: &[&Image] = images.things();
+        // The last image starts after the data of the others, which can be gigabytes more than
+        // the document takes in memory when their pixels are written uncompressed.
+        let before_last = images.iter().rev().skip(1);
+        let before_last = before_last.map(|image| image.borrow().data_len(self.compression));
+        if before_last.fold(0, u64::saturating_add) > most {
+            return Err(Error::TooLarge);
+        }
 
         // Everything is prepared before anything is written, so an error leaves `out`
         // untouched. First the text and runs of the page drawn last, which give the last
@@ -428,9 +450,9 @@ impl Document {
         // The images' objects are only numbered here: making them cannot fail, so each is
         // made as it is written, and the images are never all copied at once.
         let mut image_objects = Vec::with_capacity(images.len());
-        for image in images {
+        for image in &images {
             image_objects.push(next_object);
-            next_object += image.object_count();
+            next_object += image.borrow().object_count();
         }
         // Then the annotation of each link, page by page, and the name tree of the named
         // destinations.
@@ -474,7 +496,7 @@ impl Document {
         // Replacement text in marked content (§14.9.4) and 16-bit image samples (§8.9.5.1)
         // need PDF 1.5; everything else PDF 1.4. The comment's bytes above 127 tell
         // transfer tools the file is binary (§7.5.2).
-        let pdf_15 = actual_text || images.iter().any(|image| image.needs_pdf_15());
+        let pdf_15 = actual_text || images.iter().any(|image| image.borrow().needs_pdf_15());
         let version = if pdf_15 { "1.5" } else { "1.4" };
         out.put(format!("%PDF-{version}\n").as_bytes())?;
         out.put(b"%\xE2\xE3\xCF\xD3\n")?;
@@ -509,7 +531,7 @@ impl Document {
             .pages
             .iter()
             .zip(&page_fonts)
-            .zip(&page_images)
+            .zip(page_images)
             .enumerate()
         {
             let page_id = page_object(i);
@@ -574,8 +596,8 @@ impl Document {
             out.put_object(id, object)?;
             id += 1;
         }
-        for (image, &first) in images.iter().zip(&image_objects) {
-            for object in image.objects(first, self.compression) {
+        for (image, &first) in images.into_iter().zip(&image_objects) {
+            for object in image.borrow().objects(first, self.compression) {
                 offsets.push(out.written);
                 out.put_object(id, &object)?;
                 id += 1;
@@ -602,7 +624,7 @@ impl Document {
         let size = offsets.len() + 1;
         out.put(format!("xref\n0 {size}\n0000000000 65535 f\r\n").as_bytes())?;
         for offset in offsets {
-            if offset > MAX_XREF_OFFSET {
+            if offset > most {
                 return Err(Error::TooLarge);
             }
             // Each entry is exactly 20 bytes, including its two-byte end-of-line (§7.5.4).
@@ -627,21 +649,57 @@ impl Document {
         Ok(bytes)
     }
 
+    #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
+    /// The document as a PDF file in memory, as [`to_bytes`](Self::to_bytes) returns it.
+    /// Each image is dropped once it is written, so that the images are not held twice.
+    ///
+    /// # Errors
+    ///
+    /// As [`write_to`](Self::write_to).
+    ///
+    /// ```
+    /// use officewright_pdf::{Document, PageSize};
+    ///
+    /// let mut doc = Document::new();
+    /// doc.add_page(PageSize::A4)?;
+    /// let bytes = doc.to_bytes()?;
+    /// assert_eq!(doc.into_bytes()?, bytes);
+    /// # Ok::<(), officewright_pdf::Error>(())
+    /// ```
+    pub fn into_bytes(self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.write_dropping(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// [`write_to`](Self::write_to), with each image dropped once it is written.
+    fn write_dropping(mut self, out: impl Write) -> Result<()> {
+        let (images, page_images) = self.images();
+        let images = images.into_iter().cloned().collect();
+        for page in &mut self.pages {
+            page.images = Numbered::default();
+        }
+        self.write(images, &page_images, out, MAX_XREF_OFFSET)
+    }
+
     /// Writes the document as a PDF file at `path`, replacing any existing file.
     ///
-    /// The file is generated in memory first, so a document error never touches `path`;
-    /// an I/O error while writing can leave a partial file.
+    /// The file is written as it is made, so that it takes no memory. A document error
+    /// never touches `path`; an I/O error while writing can leave a partial file.
     ///
     /// # Errors
     ///
     /// As [`write_to`](Self::write_to), and [`Error::Write`] if the file cannot be written.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
-        let bytes = self.to_bytes()?;
-        fs::write(path, bytes).map_err(|source| Error::Write {
-            path: path.to_path_buf(),
-            source,
-        })
+        self.write_to(NewFile { path, file: None })
+            .map_err(|error| match error {
+                Error::Io(source) => Error::Write {
+                    path: path.to_path_buf(),
+                    source,
+                },
+                error => error,
+            })
     }
 }
 
@@ -1242,6 +1300,27 @@ pub(crate) fn push_string(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b')');
 }
 
+/// A file that is made, or emptied if there is one at its path, when the first bytes are
+/// written to it: a document that cannot be written leaves the file there as it is.
+struct NewFile<'a> {
+    path: &'a Path,
+    file: Option<BufWriter<File>>,
+}
+
+impl Write for NewFile<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            none => none.insert(BufWriter::new(File::create(self.path)?)),
+        };
+        file.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), Write::flush)
+    }
+}
+
 /// Counts the bytes written, so object offsets can go into the cross-reference table.
 struct CountingWriter<W> {
     inner: W,
@@ -1269,6 +1348,8 @@ impl<W: Write> CountingWriter<W> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::StandardFont;
 
@@ -2016,6 +2097,95 @@ mod tests {
         hello().save(&path).unwrap();
         assert_eq!(fs::read(&path).unwrap(), hello().to_bytes().unwrap());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drops_each_image_once_it_is_written() {
+        /// Counts the images there still are each time an image's data comes by.
+        struct Watch<'a, F>(&'a [F], &'a mut Vec<usize>);
+
+        impl<F: Fn() -> bool> Write for Watch<'_, F> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if bytes.windows(14).any(|found| found == b"/Subtype /Imag") {
+                    self.1.push(self.0.iter().filter(|there| there()).count());
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut doc = Document::new();
+        let mut images = Vec::new();
+        for page in 0..2 {
+            let page_of = doc.add_page(PageSize::A4).unwrap();
+            // The second image of the first page is the first of the second.
+            for shade in page..page + 2 {
+                let pixels = crate::Pixels::gray(1, 1, vec![shade]);
+                let image = Image::from_pixels(pixels, &mut crate::ImageAllowance::default());
+                let image = image.unwrap();
+                let side = Pt(10.0);
+                page_of
+                    .draw_image(&image, Pt(0.0), Pt(0.0), side, side)
+                    .unwrap();
+                images.push(image.watch());
+            }
+        }
+        let bytes = doc.to_bytes().unwrap();
+        assert_eq!(doc.clone().into_bytes().unwrap(), bytes);
+        let mut left = Vec::new();
+        doc.write_dropping(Watch(&images, &mut left)).unwrap();
+        assert_eq!(left, [3, 2, 1]);
+    }
+
+    #[test]
+    fn a_document_that_cannot_be_written_leaves_the_file_as_it_is() {
+        let dir =
+            std::env::temp_dir().join(format!("officewright-pdf-kept-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kept.pdf");
+        fs::write(&path, "kept").unwrap();
+        assert!(matches!(Document::new().save(&path), Err(Error::NoPages)));
+        assert_eq!(fs::read(&path).unwrap(), b"kept");
+        // The size limit too, where the images alone pass it.
+        let image = |shade: u8| {
+            let pixels = crate::Pixels::gray(100, 100, vec![shade; 10_000]);
+            Image::from_pixels(pixels, &mut crate::ImageAllowance::default()).unwrap()
+        };
+        let mut doc = Document::new();
+        doc.set_compression(Compression::None);
+        let page = doc.add_page(PageSize::A4).unwrap();
+        for shade in 0..3 {
+            let side = Pt(10.0);
+            page.draw_image(&image(shade), Pt(0.0), Pt(0.0), side, side)
+                .unwrap();
+        }
+        let write = |most: u64| {
+            let file = NewFile {
+                path: &path,
+                file: None,
+            };
+            let (images, page_images) = doc.images();
+            doc.write(images, &page_images, file, most)
+        };
+        assert!(matches!(write(19_999), Err(Error::TooLarge)));
+        assert_eq!(fs::read(&path).unwrap(), b"kept");
+        // The last image does not count: it may start at the limit, if nothing else is before.
+        assert!(matches!(write(20_000), Err(Error::TooLarge)));
+        assert!(fs::read(&path).unwrap().starts_with(b"%PDF"));
+        write(30_000).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), doc.to_bytes().unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn names_the_file_whose_disk_is_full() {
+        let error = hello().save("/dev/full").unwrap_err();
+        assert!(matches!(error, Error::Write { .. }));
+        assert_eq!(error.to_string(), "cannot write /dev/full");
     }
 
     #[test]

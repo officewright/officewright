@@ -783,6 +783,28 @@ impl Image {
         matches!(self.inner.encoding, Encoding::Png { bits: 16, .. })
     }
 
+    /// Tells whether the image is still held somewhere.
+    #[cfg(test)]
+    pub(crate) fn watch(&self) -> impl Fn() -> bool + use<> {
+        let image = Arc::downgrade(&self.inner);
+        move || image.strong_count() > 0
+    }
+
+    /// The bytes of data that the image's objects hold in a PDF, or some fewer.
+    pub(crate) fn data_len(&self, compression: Compression) -> u64 {
+        let plane = |plane: &Plane| match compression {
+            Compression::Flate => plane.data.room(),
+            Compression::None => plane.data.len(),
+        };
+        let bytes = match &self.inner.encoding {
+            Encoding::Jpeg { end, .. } => end.unwrap_or(self.inner.source.len()),
+            Encoding::JpegPart { cut, .. } => cut.data.len(),
+            Encoding::Png { data, .. } => data.len(),
+            Encoding::Decoded { samples, .. } => plane(samples),
+        };
+        u64::try_from(bytes).unwrap_or(u64::MAX)
+    }
+
     /// How many objects the image takes in a PDF: one, and one more for a soft mask or for
     /// the form that clips a part of a JPEG file.
     pub(crate) fn object_count(&self) -> usize {
