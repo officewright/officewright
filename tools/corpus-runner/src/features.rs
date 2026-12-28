@@ -1,9 +1,7 @@
 //! Which entries of the layout's report degrade a required feature, for gate row 12. The
 //! required features are those the release criterion of Milestone 4 names: all of phase 1
 //! of the plan and, of phase 2, footnotes and endnotes, picture cropping and rotation by
-//! 90 degrees, basic text boxes and hyperlinks; but numbers in words in languages other
-//! than English and German, and borders of paragraphs in styles other than single, thick
-//! and double, are not required of the first release. The rest of phase 2 and what the plan
+//! 90 degrees, basic text boxes and hyperlinks. The rest of phase 2 and what the plan
 //! leaves for later degrade with an entry and are not required; nor is what phase 1 lays
 //! out otherwise on purpose and reports, such as floating tables laid out in the text.
 //!
@@ -30,16 +28,8 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 161] = [
+pub const MESSAGES: [(&str, Option<&str>); 162] = [
     // Paragraphs: borders and shading (phase 1).
-    // Not required of the first release: phase 1 of the plan names single, thick and double
-    // borders only. Outside documents have others: thinThickSmallGap in 17 of 2,275,
-    // thickThinSmallGap in 16 (#862).
-    (
-        "paragraph borders are not drawn yet in styles other than",
-        None,
-    ),
-    // Required: borders in notes and beside the paragraph (w:bar).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
     // Footnotes and endnotes (phase 2, required).
@@ -102,10 +92,17 @@ pub const MESSAGES: [(&str, Option<&str>); 161] = [
         "spacing between table cells is laid out as none",
         Some("tables"),
     ),
-    // Fields: PAGE, NUMPAGES and SECTIONPAGES (phase 1), and the formats of numbers.
-    // Not required of the first release: numbers in words in languages other than English
-    // and German, in fields, lists and notes; 0 of 2,313 outside documents have them.
-    ("numbers in words and ordinals in languages", None),
+    // Fields: PAGE, NUMPAGES and SECTIONPAGES (phase 1), and the formats of numbers;
+    // list and note numbers in words first, before the line that matches them all.
+    (
+        "list numbers in words and ordinals in languages",
+        Some("lists"),
+    ),
+    (
+        "note numbers in words and ordinals in languages",
+        Some("notes"),
+    ),
+    ("numbers in words and ordinals in languages", Some("fields")),
     (
         "a page field in the body text shows the number",
         Some("fields"),
@@ -327,17 +324,8 @@ mod tests {
     fn the_messages_of_today_are_classed() {
         let cases = [
             (
-                "paragraph borders are not drawn yet in notes",
+                "paragraph borders are not drawn yet",
                 Class::Required("paragraph borders"),
-            ),
-            (
-                "paragraph borders are not drawn yet beside the paragraph (w:bar)",
-                Class::Required("paragraph borders"),
-            ),
-            (
-                "paragraph borders are not drawn yet in styles other than single, thick and \
-                 double: such a border is drawn as a plain line of its kind",
-                Class::NotRequired,
             ),
             (
                 "endnotes are not laid out yet: their texts are left out",
@@ -621,17 +609,12 @@ mod tests {
             (
                 "list numbers in words and ordinals in languages other than English and \
                  German are written in English",
-                Class::NotRequired,
-            ),
-            (
-                "note numbers in words and ordinals in languages other than English and \
-                 German are written in English",
-                Class::NotRequired,
+                Class::Required("lists"),
             ),
             (
                 "numbers in words and ordinals in languages other than English and German \
                  are written in English",
-                Class::NotRequired,
+                Class::Required("fields"),
             ),
             (
                 "right-to-left text is laid out from left to right, its characters in the \

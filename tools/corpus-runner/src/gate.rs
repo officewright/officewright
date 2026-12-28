@@ -2276,58 +2276,6 @@ mod tests {
         assert_eq!(document("Terms"), BTreeSet::new());
     }
 
-    /// Row 12 classes what the layout says of borders of paragraphs in other styles than
-    /// single, thick and double, and of numbers in words in other languages than English and
-    /// German, as degrading no required feature. A bar beside the paragraph and a pattern of
-    /// stripes degrade one, and English numbers have no entry.
-    #[test]
-    fn the_entries_about_border_styles_and_numbers_in_words_are_classed() {
-        let classes = |properties: &str, run: &str| -> Vec<features::Class> {
-            unsupported(&format!("<w:p><w:pPr>{properties}</w:pPr>{run}</w:p>"))
-                .iter()
-                .map(|entry| features::classify("feature-unsupported", entry))
-                .collect()
-        };
-        let text = "<w:r><w:t>A</w:t></w:r>";
-        let border = |side: &str, style: &str| {
-            format!(
-                r#"<w:pBdr><w:{side} w:val="{style}" w:sz="12" w:space="1" w:color="auto"/></w:pBdr>"#
-            )
-        };
-        let page = |language: &str| {
-            format!(
-                r#"<w:fldSimple w:instr=" PAGE \* CardText "><w:r><w:rPr><w:lang w:val="{language}"/></w:rPr><w:t>1</w:t></w:r></w:fldSimple>"#
-            )
-        };
-        let required = features::Class::Required;
-        for (properties, run, expected) in [
-            (
-                border("top", "thinThickSmallGap"),
-                text.to_owned(),
-                vec![features::Class::NotRequired],
-            ),
-            (border("top", "double"), text.to_owned(), vec![]),
-            (
-                border("bar", "single"),
-                text.to_owned(),
-                vec![required("paragraph borders")],
-            ),
-            (
-                r#"<w:shd w:val="horzStripe" w:color="auto" w:fill="auto"/>"#.to_owned(),
-                text.to_owned(),
-                vec![required("shading")],
-            ),
-            (
-                String::new(),
-                page("fr-FR"),
-                vec![features::Class::NotRequired],
-            ),
-            (String::new(), page("en-US"), vec![]),
-        ] {
-            assert_eq!(classes(&properties, &run), expected, "{properties}{run}");
-        }
-    }
-
     /// A finding counts as new only where main checked the same thing: fonts where main
     /// checked fonts, content where it checked content.
     #[test]
