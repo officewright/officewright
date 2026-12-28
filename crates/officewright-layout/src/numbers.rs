@@ -20,7 +20,9 @@ const MAX_LETTERS: u32 = 30;
 /// The largest number written as a Roman numeral, its thousands as repeated `M`: Word
 /// writes 32767 as thirty-two `M` and `DCCLXVII`, and gives its error text from 32768 on,
 /// in capitals and small letters alike (`E-number-formats-roman`, cases 11 and 12, #707).
-/// The longest numeral is that of 31888, 43 letters.
+/// The references show it for the switches `\* ROMAN` and `\* roman` only: that a page
+/// number in the format of its section stops at the same number, with the same text, is a
+/// hypothesis. No numeral is longer than 43 letters (31888).
 const MAX_ROMAN: u32 = 32_767;
 
 /// The largest number written in hex. Word writes 32768 as `8000` and 65536 as its error
@@ -874,8 +876,8 @@ mod tests {
     }
 
     /// Roman numerals as Word's references write them: `E-number-formats-roman` at its
-    /// cases 01, 04, 09, 11, 12 and 18, `E-number-formats-limits` at 64999, 65000 and
-    /// 100000 (#707).
+    /// cases 01, 04, 09, 11, 12 and 18, `E-number-formats-limits`, which has capitals
+    /// only, at 64999, 65000 and 100000 (#707).
     #[test]
     fn roman_numerals_stop_after_32767() {
         let cases = [
