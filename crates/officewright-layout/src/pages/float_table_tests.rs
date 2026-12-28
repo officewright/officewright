@@ -1702,18 +1702,26 @@ fn floating_tables_that_may_not_overlap_and_do_are_reported() {
     };
     let reports = |at, may, apart| {
         let (pages, in_body) = body(|style| blocks(style, at, may, apart));
-        // Both are drawn at their places all the same.
+        // Those of different paragraphs are drawn at their places all the same.
         assert_eq!(tables(&pages[0]).len(), 2);
-        assert_eq!(tables(&pages[0])[1][..2], [at.0, at.1]);
+        if apart {
+            assert_eq!(tables(&pages[0])[1][..2], [at.0, at.1]);
+        }
         let (_, in_header) =
             header_page(CompatMode::Word2013, |style| blocks(style, at, may, apart));
         let has = |report: &[(String, String)]| report.iter().any(|(_, m)| m == NOT_APART);
-        assert_eq!(has(&in_body), has(&in_header), "{at:?} {may:?} {apart}");
+        // Those of a header are not moved.
+        if apart {
+            assert_eq!(has(&in_body), has(&in_header), "{at:?} {may:?} {apart}");
+        }
         has(&in_body)
     };
+    // Those of one paragraph are moved apart.
+    assert!(!reports((120.0, 70.0), (false, true), false));
+    assert!(!reports((120.0, 70.0), (true, false), false));
+    assert!(reports((120.0, 70.0), (false, true), true));
+    assert!(reports((120.0, 70.0), (true, false), true));
     for apart in [false, true] {
-        assert!(reports((120.0, 70.0), (false, true), apart));
-        assert!(reports((120.0, 70.0), (true, false), apart));
         assert!(!reports((120.0, 70.0), (true, true), apart));
         // Beside it and under it, edge to edge.
         assert!(!reports((150.0, 70.0), (false, false), apart));
@@ -1721,6 +1729,75 @@ fn floating_tables_that_may_not_overlap_and_do_are_reported() {
         assert!(!reports((120.0, 80.0), (false, false), apart));
         assert!(!reports((120.0, 40.0), (false, false), apart));
     }
+}
+
+#[test]
+fn a_table_that_may_not_overlap_the_one_before_it_moves_right_or_under_it() {
+    // The Word sweep's floating tables, rules 2 to 4. The first table is from 50 to 100
+    // across and 60 to 80 down, in a column from 20 to 280; the second, 50 wide, has 5 of
+    // distance left of its text and the first 3 right of it.
+    let places = |at: (f64, f64), may: (bool, bool), wide: f64| {
+        let (pages, _) = body(|style| {
+            let first = on_page(50.0, 60.0)
+                .with_allow_overlap(may.0)
+                .with_distances(Insets::default().with_right(Pt(3.0)));
+            let second = on_page(at.0, at.1)
+                .with_allow_overlap(may.1)
+                .with_distances(Insets::default().with_left(Pt(5.0)));
+            vec![
+                floating(style, (50.0, 20.0), first),
+                line(style, ""),
+                floating(style, (wide, 20.0), second),
+                line(style, "A"),
+            ]
+        });
+        assert_eq!(tables(&pages[0])[1][..2], [at.0, at.1], "parted");
+        let (pages, _) = body(|style| {
+            let first = on_page(50.0, 60.0)
+                .with_allow_overlap(may.0)
+                .with_distances(Insets::default().with_right(Pt(3.0)));
+            let second = on_page(at.0, at.1)
+                .with_allow_overlap(may.1)
+                .with_distances(Insets::default().with_left(Pt(5.0)));
+            vec![
+                floating(style, (50.0, 20.0), first),
+                floating(style, (wide, 20.0), second),
+                line(style, "A"),
+            ]
+        });
+        let second = tables(&pages[0])[1];
+        [second[0], second[1]]
+    };
+    for may in [(false, true), (true, false), (false, false)] {
+        // It overlaps: it goes right of the first, at its own height.
+        assert_eq!(places((60.0, 70.0), may, 50.0), [108.0, 70.0]);
+        // As it does when only the distances meet: 3 and 5 are between the two.
+        assert_eq!(places((104.0, 70.0), may, 50.0), [108.0, 70.0]);
+        // No room in the column right of the first: under it, at the column's edge.
+        assert_eq!(places((60.0, 70.0), may, 200.0), [25.0, 80.0]);
+        // Under it edge to edge, or past the distances, it stays.
+        assert_eq!(places((60.0, 80.0), may, 50.0), [60.0, 80.0]);
+        assert_eq!(places((108.0, 70.0), may, 50.0), [108.0, 70.0]);
+    }
+    assert_eq!(places((60.0, 70.0), (true, true), 50.0), [60.0, 70.0]);
+}
+
+#[test]
+fn floating_tables_of_one_position_with_no_paragraph_between_them_stand_one_under_another() {
+    // The Word sweep's floating tables, rule 1.
+    let (pages, _) = body(|style| {
+        vec![
+            floating(style, (50.0, 20.0), on_page(100.0, 60.0)),
+            floating(style, (50.0, 10.0), on_page(100.0, 60.0)),
+            floating(style, (50.0, 10.0), on_page(100.0, 60.0)),
+            line(style, "A"),
+        ]
+    });
+    let found: Vec<[f64; 2]> = tables(&pages[0])
+        .iter()
+        .map(|table| [table[0], table[1]])
+        .collect();
+    assert_eq!(found, [[100.0, 60.0], [100.0, 80.0], [100.0, 90.0]]);
 }
 
 #[test]

@@ -243,33 +243,94 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }))
     }
 
-    /// Where `tables` go on the current page when the top of their paragraph is at `top`.
+    /// Where `tables`, those of one paragraph, go on the current page when the top of their
+    /// paragraph is at `top`: each at its position ([`display::table_position`]), but for
+    /// these, as the Word sweep's floating tables, rules 1 to 4, show Word to move them:
+    ///
+    /// - a table with no paragraph between it and the one before it and the same position
+    ///   goes right under that one, as Word makes the two one table (that theirs share a
+    ///   border is not drawn);
+    /// - where one of two may not overlap (`w:tblOverlap`), the second, when it overlaps the
+    ///   first down the page and, with the distances of both, across, goes right of it, at
+    ///   the same height, and where it has no room in the column there, under it, at the
+    ///   column's edge (one case; that the column and not the page is the limit is a
+    ///   hypothesis).
+    ///
+    /// One so moved past the foot of the page ends on it, as one at a position too low does,
+    /// which no Word render shows for a moved table.
+    ///
+    /// The first [`MAX_EXCLUSIONS`] tables are looked at, as many as text goes around.
     pub(super) fn table_places(&self, tables: &[FloatingTable], top: f64) -> Vec<TablePlace> {
         let Some(page) = self.current_page_box() else {
             return Vec::new();
         };
-        tables
-            .iter()
-            .map(|table| {
-                let (left, right) = table.edges;
-                let height = table.drawn.height.0;
-                let place = |height: f64| {
-                    display::table_position(&table.position, &page, (left, right, height), top)
-                };
-                let at = place(height);
-                TablePlace {
-                    at,
-                    exclusion: Exclusion::around_table(
-                        (at.0 + left, at.0 + right),
-                        (at.1, at.1 + height),
-                        table.position.distances(),
-                    ),
-                    frame: TableFrame::new(&table.position, at, (left, right), height),
-                    raised: at.1 < place(0.0).1 - super::EPSILON,
-                    top: place(0.0).1,
+        let [column_start, _, column_end, _] = page.margins;
+        let mut places: Vec<TablePlace> = Vec::with_capacity(tables.len());
+        for (number, table) in tables.iter().enumerate() {
+            let (left, right) = table.edges;
+            let height = table.drawn.height.0;
+            let place = |height: f64| {
+                display::table_position(&table.position, &page, (left, right, height), top)
+            };
+            let mut at = place(height);
+            let mut raised = at.1 < place(0.0).1 - super::EPSILON;
+            let position_top = place(0.0).1;
+            let own = at.1;
+            let before = number
+                .checked_sub(1)
+                .and_then(|before| Some((tables.get(before)?, places.get(before)?)));
+            let joined = before.filter(|(before, _)| {
+                before.index + 1 == table.index && before.position == table.position
+            });
+            if let Some((_, before)) = joined {
+                at = (before.at.0, before.frame.ends.1);
+            } else if number < MAX_EXCLUSIONS {
+                let distances = table.position.distances();
+                // Each move takes the table right of or under another: down past one for
+                // good, so the moves end.
+                while let Some((other, placed)) =
+                    tables.iter().zip(&places).find(|(other, placed)| {
+                        let (sides, ends) = (placed.frame.sides, placed.frame.ends);
+                        let apart = other.position.distances();
+                        !(table.position.allow_overlap() && placed.frame.may_overlap)
+                            && meet((at.1, at.1 + height), ends)
+                            && at.0 + left - distances.left().0
+                                < sides.1 + apart.right().0 - super::EPSILON
+                            && at.0 + right > sides.0 + super::EPSILON
+                    })
+                {
+                    let beside = placed.frame.sides.1
+                        + other.position.distances().right().0
+                        + distances.left().0;
+                    if beside + (right - left) <= column_end + super::EPSILON {
+                        at.0 = beside - left;
+                    } else {
+                        at = (
+                            column_start + distances.left().0 - left,
+                            placed.frame.ends.1,
+                        );
+                    }
                 }
-            })
-            .collect()
+            }
+            // A table moved down ends on the page, as one at a position too low does, though
+            // it runs over the one it was moved under there.
+            if at.1 > own && at.1 + height > page.height {
+                at.1 = (page.height - height).max(own.min(0.0));
+                raised = true;
+            }
+            places.push(TablePlace {
+                at,
+                exclusion: Exclusion::around_table(
+                    (at.0 + left, at.0 + right),
+                    (at.1, at.1 + height),
+                    table.position.distances(),
+                ),
+                frame: TableFrame::new(&table.position, at, (left, right), height),
+                raised,
+                top: position_top + (at.1 - own),
+            });
+        }
+        places
     }
 
     /// The current page's box, by the section it started in, for what is in its current area.
