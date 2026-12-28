@@ -21,7 +21,9 @@ use std::fmt;
 /// - Word requires white space after the field's name and nowhere else (MS-OI29500
 ///   §17.16.1(a)). The name therefore ends at white space, and an argument without quotes
 ///   also at a general formatting switch written against it: `\#0\*Upper` is the switch
-///   `\#` with the argument `0` and the switch `\*` with the argument `Upper`.
+///   `\#` with the argument `0` and the switch `\*` with the argument `Upper`. A backslash
+///   before anything else stays in the argument, which may be a path such as `C:\dir`: what
+///   Word makes of a switch such as `\h` there is not known.
 /// - Word allows at most 10 formatting and 10 other switches in a field, and one picture
 ///   switch (`\@` or `\#`), before the others (MS-OI29500 §17.16.1(b), (c)). What it does
 ///   with an instruction past them is not known: it is read as written.

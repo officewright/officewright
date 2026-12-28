@@ -50,6 +50,20 @@ fn shown(inlines: &[ir::Inline]) -> String {
     text
 }
 
+/// A field with `inner` in its result.
+fn around(inner: &str) -> String {
+    format!(
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>QUOTE</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>{inner}<w:r><w:fldChar w:fldCharType="end"/></w:r>"#
+    )
+}
+
+/// `inside` as the fallback of an alternative whose choice no reader knows.
+fn fallback(inside: &str) -> String {
+    format!(
+        r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:none="urn:none" Requires="none"/><mc:Fallback>{inside}</mc:Fallback></mc:AlternateContent>"#
+    )
+}
+
 /// What a paragraph with `field` between "a" and "b" shows, and the entries of the report.
 fn shown_with_report(field: &str) -> (String, Vec<String>) {
     let body = format!("<w:p>{}{field}{}</w:p>", text_run("a"), text_run("b"));
@@ -76,10 +90,22 @@ fn a_drop_down_list_shows_its_chosen_entry() {
         (index("default", "2"), three, "Charlie"),
         (both("0", "1"), three, "Alpha"),
         (both("2", "1"), three, "Charlie"),
-        // An index of no entry, or no index at all, counts as missing.
+        // A result that names no entry, and a value that is no index, count as missing.
         (both("3", "1"), three, "Bravo"),
-        (both("-1", "7"), three, "Alpha"),
-        (both(" 2", "x"), three, "Alpha"),
+        (both("3", "x"), three, "Alpha"),
+        (both(" 2", "-1"), three, "Alpha"),
+        // A default past the entries is an empty entry (MS-OI29500 2.1.516 a).
+        (index("default", "3"), three, EN_SPACES),
+        (both("-1", "7"), three, EN_SPACES),
+        (both("1", "7"), three, "Bravo"),
+        // The first of several counts, and what an alternative holds is read.
+        (index("result", "1") + &index("result", "2"), three, "Bravo"),
+        (
+            index("default", "2") + &index("default", "1"),
+            three,
+            "Charlie",
+        ),
+        (fallback(&index("result", "1")), three, "Bravo"),
         (String::new(), &[], EN_SPACES),
         (index("result", "1"), &["Alpha", ""], ""),
         // Word reads 25 entries.
@@ -125,14 +151,53 @@ fn only_a_field_with_the_name_and_the_data_of_a_drop_down_list_shows_an_entry() 
 fn a_drop_down_list_shows_no_entry_inside_another_field_or_a_hidden_run() {
     let data = list("", &["Alpha"]);
     let field = form("FORMDROPDOWN", &data, Some(""), "");
-    let around = |inner: &str| {
-        format!(
-            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>QUOTE</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>{inner}<w:r><w:fldChar w:fldCharType="end"/></w:r>"#
-        )
-    };
     assert_eq!(shown_with_report(&around(&field)).0, "ab");
     let hidden = form("FORMDROPDOWN", &data, Some(""), "<w:vanish/>");
     assert_eq!(shown_with_report(&hidden).0, "ab");
+}
+
+#[test]
+fn a_form_field_inside_another_field_shows_no_stored_result() {
+    // MS-OI29500 2.1.473 a and 2.1.474 a.
+    let stored = text_run("Stored");
+    let check_box = form("FORMCHECKBOX", "<w:checkBox/>", Some(&stored), "");
+    let drop_down = form("FORMDROPDOWN", &list("", &["Alpha"]), Some(&stored), "");
+    for field in [check_box, drop_down] {
+        let inside = around(&(text_run("[") + &field + &text_run("]")));
+        assert_eq!(
+            shown_with_report(&inside),
+            ("a[]b".to_owned(), Vec::new()),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn the_data_are_those_the_name_of_the_field_asks_for() {
+    let drop_down = list("", &["Alpha"]);
+    let both = format!("<w:checkBox/>{drop_down}");
+    for data in [both, fallback(&drop_down)] {
+        let field = form("FORMDROPDOWN", &data, None, "");
+        assert_eq!(
+            shown_with_report(&field),
+            ("aAlphab".to_owned(), Vec::new()),
+            "{data}"
+        );
+    }
+}
+
+#[test]
+fn a_check_box_that_ends_in_the_next_paragraph_is_reported() {
+    let field = form("FORMCHECKBOX", "<w:checkBox/>", Some("SPLIT"), "");
+    let (open_field, end) = field.split_once("SPLIT").unwrap();
+    let simple = format!(r#"<w:fldSimple w:instr="QUOTE">{open_field}</w:fldSimple>"#);
+    // Inside the simple field Word draws no box.
+    assert_eq!(shown_with_report(&simple), ("ab".to_owned(), Vec::new()));
+    let body = format!("<w:p>{open_field}</w:p><w:p>{end}</w:p>");
+    let translation = translate(&open(&body));
+    let report = translation.left_out();
+    let entries: Vec<&str> = report.iter().map(|entry| entry.message()).collect();
+    assert_eq!(entries, [CHECK_BOXES]);
 }
 
 #[test]
@@ -158,6 +223,30 @@ fn the_entry_has_the_style_of_the_field() {
         panic!("one text");
     };
     assert!(translation.document().run_style(*style).unwrap().bold());
+}
+
+#[test]
+fn a_stored_result_gives_the_entry_no_style_and_does_not_hide_it() {
+    let data = list("", &["Alpha"]);
+    let stored = r"<w:r><w:rPr><w:b/><w:vanish/></w:rPr><w:t>Stored</w:t></w:r>";
+    let field = form("FORMDROPDOWN", &data, Some(stored), "<w:i/>");
+    let translation = translate(&open(&format!("<w:p>{field}</w:p>")));
+    let [ir::Inline::Text { text, style, .. }] = paragraphs(&translation)[0].inlines() else {
+        panic!("one text");
+    };
+    let style = translation.document().run_style(*style).unwrap();
+    assert_eq!(&**text, "Alpha");
+    assert!(style.italic() && !style.bold());
+}
+
+#[test]
+fn formatting_that_an_entry_loses_is_reported() {
+    let border = r#"<w:shadow/><w:bdr w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#;
+    let text = format!("<w:r><w:rPr>{border}</w:rPr><w:t>Alpha</w:t></w:r>");
+    let (_, expected) = shown_with_report(&text);
+    assert!(!expected.is_empty());
+    let field = form("FORMDROPDOWN", &list("", &["Alpha"]), None, border);
+    assert_eq!(shown_with_report(&field), ("aAlphab".to_owned(), expected));
 }
 
 #[test]

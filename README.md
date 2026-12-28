@@ -109,7 +109,8 @@ The main things not laid out yet:
   are shown by, which are drawn as grey boxes, and the outlines and colour adjustments of
   pictures;
 - fields other than page numbers and page counts, which show the result stored in the
-  document, and page numbers in table header rows repeated on later pages or in a table
+  document, but for the drop-down lists of legacy forms, which show their chosen entry, and
+  their check boxes, which are left out, and page numbers in table header rows repeated on later pages or in a table
   row cut across pages, which show the number of one page.
 
 Of this list, the report names everything but links

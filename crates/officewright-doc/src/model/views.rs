@@ -856,25 +856,28 @@ pub(crate) struct FormField<'a> {
 #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
 // reason: only the translation into the layout IR reads it.
 impl<'a> FormField<'a> {
-    /// What the data say the field is, if it is one that Word draws from them.
-    pub(crate) fn kind(self) -> Option<FormKind> {
+    /// The form fields that the data are for, of those that Word draws from them: one, as
+    /// Word writes them.
+    pub(crate) fn kinds(self) -> Vec<FormKind> {
         let names = &self.document.names;
         let children = |element: Element<'a>| element.children_through_alternates(names.mc);
         children(self.document.element(self.element))
             .filter(|data| data.is(&names.w, "ffData"))
             .flat_map(children)
-            .find_map(|child| match child.local_in(&names.w)? {
+            .filter_map(|child| match child.local_in(&names.w)? {
                 "checkBox" => Some(FormKind::CheckBox),
                 "ddList" => Some(FormKind::DropDown(self.chosen_entry(child).map(Into::into))),
                 _ => None,
             })
+            .collect()
     }
 
     /// The entry a drop-down list shows (`w:ddList`): the one chosen (`w:result`), else its
     /// default (`w:default`), else the first, each counted from 0
-    /// (`word-rules/E-form-fields.docx`, cases 28 to 35). An index that names none
-    /// of its entries is taken as missing, a hypothesis until a Word render. Word reads the
-    /// first 25 entries (MS-OI29500, on Part 1, §17.16.9).
+    /// (`word-rules/E-form-fields.docx`, cases 28 to 35). None is an empty entry, which a
+    /// default past the entries gives in Word (MS-OI29500 2.1.516 a). A result that names no
+    /// entry and a value that is no index are taken as missing, a hypothesis until a Word
+    /// render. Word reads the first 25 entries (MS-OI29500, on Part 1, §17.16.9).
     fn chosen_entry(self, list: Element<'a>) -> Option<&'a str> {
         let names = &self.document.names;
         let (mut result, mut default) = (None, None);
@@ -894,8 +897,7 @@ impl<'a> FormField<'a> {
         let entry = |index: usize| entries.get(index).copied();
         result
             .and_then(entry)
-            .or_else(|| default.and_then(entry))
-            .or_else(|| entry(0))
+            .or_else(|| entry(default.unwrap_or(0)))
     }
 }
 
@@ -905,7 +907,7 @@ impl<'a> FormField<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FormKind {
     CheckBox,
-    /// A drop-down list, with its chosen entry, if it has any.
+    /// A drop-down list, with its chosen entry, if that is not empty.
     DropDown(Option<Box<str>>),
 }
 

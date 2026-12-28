@@ -57,7 +57,7 @@ impl<'a> Translator<'a> {
                 match stack.pop() {
                     Some((_, Close::Fields(open))) => {
                         while content.fields.len() > open {
-                            content.end();
+                            self.end_field(&mut content);
                         }
                     }
                     Some((_, Close::Link)) => content.push(ir::Inline::link_end()),
@@ -88,7 +88,7 @@ impl<'a> Translator<'a> {
                 },
                 Inline::SimpleField(field) => {
                     let open = content.fields.len();
-                    content.begin(mark, None);
+                    content.begin(mark, Vec::new());
                     content.instruction(field.instruction());
                     self.separate(&mut content);
                     stack.push((Box::new(field.inlines()), Close::Fields(open)));
@@ -115,7 +115,9 @@ impl<'a> Translator<'a> {
                 },
             }
         }
-        content.finish()
+        let (inlines, ended) = content.finish();
+        self.report_check_box(ended);
+        inlines
     }
 
     /// The content of one run.
@@ -166,21 +168,18 @@ impl<'a> Translator<'a> {
                 }
                 RunContent::FieldChar(FieldCharKind::Begin) => {
                     // A hidden form field shows nothing, whatever its data.
-                    let form = match detail {
-                        Detail::FormField(field) if !format.hidden() => field.kind(),
-                        _ => None,
+                    let forms = match detail {
+                        Detail::FormField(field) if !format.hidden() => field.kinds(),
+                        _ => Vec::new(),
                     };
-                    content.begin(style, form);
+                    // The entry of a drop-down list is drawn in the format of this mark.
+                    shows |= forms
+                        .iter()
+                        .any(|form| matches!(form, FormKind::DropDown(_)));
+                    content.begin(style, forms);
                 }
                 RunContent::FieldChar(FieldCharKind::Separate) => self.separate(content),
-                RunContent::FieldChar(FieldCharKind::End) => {
-                    if content.end() == Ended::CheckBox {
-                        self.report_once(
-                            Once::FormCheckBox,
-                            "check boxes of legacy forms (FORMCHECKBOX) are not drawn, here and wherever else the document has them",
-                        );
-                    }
-                }
+                RunContent::FieldChar(FieldCharKind::End) => self.end_field(content),
                 RunContent::NoBreakHyphen => {
                     shows = true;
                     content.push(ir::Inline::no_break_hyphen(style));
@@ -283,6 +282,22 @@ impl<'a> Translator<'a> {
             self.report_once(
                 Once::RaisedObject,
                 "a picture or an object in the line of a raised or lowered run (w:position) is drawn on the baseline, here and wherever else the document has one",
+            );
+        }
+    }
+
+    /// A field's end.
+    fn end_field(&mut self, content: &mut Content) {
+        let ended = content.end();
+        self.report_check_box(ended);
+    }
+
+    /// Reports the check box that a field was, if it was one: Word draws the box.
+    fn report_check_box(&mut self, ended: Ended) {
+        if ended == Ended::CheckBox {
+            self.report_once(
+                Once::FormCheckBox,
+                "check boxes of legacy forms (FORMCHECKBOX) are not drawn, here and wherever else the document has them",
             );
         }
     }
@@ -446,16 +461,17 @@ struct Content {
 /// A field being read.
 enum Frame {
     /// Between its beginning and its separator: its instruction, whether it was cut at
-    /// [`MAX_INSTRUCTION`], the style it began in, and what its form field data say it is.
+    /// [`MAX_INSTRUCTION`], the style it began in, and the form fields it has data for.
     Instruction {
         text: String,
         cut: bool,
         style: ir::RunStyleId,
-        form: Option<FormKind>,
+        forms: Vec<FormKind>,
     },
     /// Its result, from `start` in [`Content::results`], the style of a value the layout
     /// computes: that of the result's first inline that has one, else the one it began
-    /// in, whether the result is a link, which ends with it, and the form field it is.
+    /// in, whether the result is a link, which ends with it, and the form field it is,
+    /// which keeps the style it began in.
     Result {
         kind: ir::FieldKind,
         format: Option<ir::NumberFormat>,
@@ -468,23 +484,24 @@ enum Frame {
 }
 
 /// What Word shows for the drop-down list of a form without entries: five en spaces, as wide
-/// as an empty text input (`word-rules/E-form-fields.docx`, cases 38, 39 and 43).
-const NO_ENTRY: &str = "\u{2002}\u{2002}\u{2002}\u{2002}\u{2002}";
+/// as an empty text input (`word-rules/E-form-fields.docx`, cases 38, 39 and 43). That the
+/// empty entry of a list whose default is past its entries is as wide is a hypothesis.
+const EMPTY_ENTRY: &str = "\u{2002}\u{2002}\u{2002}\u{2002}\u{2002}";
 
 /// What a field was that has ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ended {
-    /// A check box of a form, outside any field's instruction. Word draws the box itself,
-    /// which the IR has no place for.
+    /// A check box of a form, outside any other field. Word draws the box itself, which the
+    /// IR has no place for.
     CheckBox,
     /// Another field, or a stray end.
     Other,
 }
 
-/// `form`, if it is the field `instruction` names. Word writes both alike; that it reads the
-/// data of no other field is a hypothesis until a Word render.
-fn form_named(instruction: &FieldInstruction, form: Option<FormKind>) -> Option<FormKind> {
-    form.filter(|form| {
+/// The first of `forms` that is the field `instruction` names. Word writes the data of that
+/// field alone; that it reads the data of no other is a hypothesis until a Word render.
+fn form_named(instruction: &FieldInstruction, forms: Vec<FormKind>) -> Option<FormKind> {
+    forms.into_iter().find(|form| {
         instruction.name().eq_ignore_ascii_case(match form {
             FormKind::CheckBox => "FORMCHECKBOX",
             FormKind::DropDown(_) => "FORMDROPDOWN",
@@ -593,13 +610,13 @@ impl Content {
         }
     }
 
-    fn begin(&mut self, style: ir::RunStyleId, form: Option<FormKind>) {
+    fn begin(&mut self, style: ir::RunStyleId, forms: Vec<FormKind>) {
         self.instructions.push(self.fields.len());
         self.fields.push(Frame::Instruction {
             text: String::new(),
             cut: false,
             style,
-            form,
+            forms,
         });
     }
 
@@ -620,7 +637,7 @@ impl Content {
             text,
             cut,
             style,
-            form,
+            forms,
         }) = self.fields.last_mut()
         else {
             // A separator outside an instruction is stray; Word ignores it.
@@ -635,7 +652,8 @@ impl Content {
             None => Separated::Other,
         };
         let style = *style;
-        let form = form_named(&instruction, form.take());
+        let form = form_named(&instruction, std::mem::take(forms));
+        let takes_style = form.is_none();
         let start = self.results.len();
         if let Some(top) = self.fields.last_mut() {
             *top = Frame::Result {
@@ -649,7 +667,9 @@ impl Content {
             };
         }
         self.instructions.pop();
-        self.unstyled.push(self.fields.len().saturating_sub(1));
+        if takes_style {
+            self.unstyled.push(self.fields.len().saturating_sub(1));
+        }
         separated
     }
 
@@ -663,19 +683,21 @@ impl Content {
 
     /// Ends the innermost field, and says what it was. The drop-down list of a form shows its
     /// chosen entry, and a check box no text, whatever the document stores as their result, as
-    /// in Word (`word-rules/E-form-fields.docx`, cases 22, 23 and 28 to 39).
+    /// in Word (`word-rules/E-form-fields.docx`, cases 22, 23 and 28 to 39). The entry has the
+    /// style the field began in, whatever that of a stored result: a hypothesis, since the
+    /// cases have one format throughout.
     fn end(&mut self) -> Ended {
         let at = self.fields.len().saturating_sub(1);
         let (kind, format, case, start, style, form) = match self.fields.pop() {
             // An end without a beginning is stray.
             None => return Ended::Other,
             Some(Frame::Instruction {
-                text, style, form, ..
+                text, style, forms, ..
             }) => {
                 self.instructions.pop();
                 let instruction = FieldInstruction::parse(&text);
                 let (kind, format) = computed(&instruction);
-                let form = form_named(&instruction, form);
+                let form = form_named(&instruction, forms);
                 (kind, format, case_of(&instruction), None, style, form)
             }
             Some(Frame::Result {
@@ -698,7 +720,7 @@ impl Content {
             }
         };
         let ended = match form {
-            Some(FormKind::CheckBox) if self.instructions.is_empty() => Ended::CheckBox,
+            Some(FormKind::CheckBox) if self.fields.is_empty() => Ended::CheckBox,
             _ => Ended::Other,
         };
         match self.fields.last() {
@@ -708,13 +730,11 @@ impl Content {
                     Some(start) => self.results.drain(start..).collect(),
                     None => Vec::new(),
                 };
-                // Word shows no entry in the result of another field (MS-OI29500, on Part 1,
-                // §17.16.5.21), so only the outermost field looks for one.
                 if let Some(form) = form {
                     result.retain(shows_nothing);
                     self.out.append(&mut result);
                     if let FormKind::DropDown(entry) = form {
-                        self.text(entry.as_deref().unwrap_or(NO_ENTRY), style);
+                        self.text(entry.as_deref().unwrap_or(EMPTY_ENTRY), style);
                     }
                     return ended;
                 }
@@ -735,8 +755,15 @@ impl Content {
                 ));
                 self.out.extend(marks);
             }
-            // Inside another field's result, the result stays where it is, part of it.
-            Some(Frame::Result { .. }) => {}
+            // Inside another field's result, the result stays where it is, part of it; that of
+            // a form field Word does not show there (MS-OI29500 2.1.473 a, 2.1.474 a).
+            Some(Frame::Result { .. }) => {
+                if let (Some(_), Some(start)) = (form, start) {
+                    let stored = self.results.split_off(start.min(self.results.len()));
+                    self.results
+                        .extend(stored.into_iter().filter(shows_nothing));
+                }
+            }
             // Inside an instruction, its result is part of that instruction, as Word reads
             // `{ HYPERLINK "mailto:{ MERGEFIELD Email }" }`, and is not shown.
             Some(Frame::Instruction { .. }) => {
@@ -761,18 +788,24 @@ impl Content {
 
     /// The inlines, with every field still open closed: a field that ends in a later
     /// paragraph keeps the result it has here, and the rest of that result reads as plain
-    /// content there.
-    fn finish(mut self) -> Vec<ir::Inline> {
-        while !self.fields.is_empty() {
+    /// content there. Besides, what the outermost of these fields is.
+    fn finish(mut self) -> (Vec<ir::Inline>, Ended) {
+        let mut ended = Ended::Other;
+        while let Some(field) = self.fields.last_mut() {
             // A form field that ends in a later paragraph may hold its result there.
-            if let Some(Frame::Instruction { form, .. } | Frame::Result { form, .. }) =
-                self.fields.last_mut()
-            {
-                *form = None;
-            }
+            let form = match field {
+                Frame::Instruction { text, forms, .. } => {
+                    form_named(&FieldInstruction::parse(text), std::mem::take(forms))
+                }
+                Frame::Result { form, .. } => form.take(),
+            };
+            ended = match form {
+                Some(FormKind::CheckBox) => Ended::CheckBox,
+                _ => Ended::Other,
+            };
             self.end();
         }
-        self.out
+        (self.out, ended)
     }
 }
 
@@ -800,7 +833,7 @@ fn style_of(inline: &ir::Inline) -> Option<ir::RunStyleId> {
 /// The names the general formatting switches (`\*`) of a field give, in their order: the
 /// argument right after each, up to a quote or another switch written against it, since Word
 /// asks for white space after the field's name only (MS-OI29500 2.1.453 a). A `\*` without a
-/// name gives none.
+/// name gives none: a hypothesis, since Word may write an error text for it.
 fn formats(instruction: &FieldInstruction) -> impl Iterator<Item = &str> {
     let tokens = instruction.tokens();
     tokens

@@ -293,6 +293,11 @@ mod tests {
                 Class::Required("notes"),
             ),
             (
+                "check boxes of legacy forms (FORMCHECKBOX) are not drawn, here and wherever else \
+                 the document has them",
+                Class::NotRequired,
+            ),
+            (
                 "notes that start their numbers again on each page but that no page lays out \
                  are numbered through their section",
                 Class::Required("notes"),
