@@ -709,7 +709,8 @@ pub(super) struct ParagraphLevel {
     /// the hanging one, which the style does not give, from the level. What the naming
     /// style inherits does not come before it: `Listcheckbox` there, based on `ListBullet`
     /// with a list of its own, has its level's. Hypothesis until a Word render: what a
-    /// style based on the naming one gives counts as the naming one's.
+    /// style based on the naming one gives counts as the naming one's, as LibreOffice reads
+    /// it too (its `testParaListRightIndent.docx`).
     above_list: Indentation,
     frame: Option<Frame>,
 }
