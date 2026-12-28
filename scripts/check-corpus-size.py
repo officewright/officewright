@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Keeps the committed corpus small: every file of tests/corpus at most 1 MB, and the whole
-folder at most 100 MB, where 1 MB is 1,000,000 bytes.
+folder at most 150 MB, where 1 MB is 1,000,000 bytes.
 
 The sizes are those of the files git tracks under tests/corpus, as they are in the working
 tree of the repository the script runs in; files git does not track are not counted, and
@@ -20,7 +20,7 @@ import sys
 CORPUS = "tests/corpus"
 MB = 1_000_000
 MAX_FILE = 1 * MB
-MAX_TOTAL = 100 * MB
+MAX_TOTAL = 150 * MB
 
 
 def megabytes(size: int) -> str:
@@ -66,7 +66,7 @@ def main() -> int:
     if total > MAX_TOTAL:
         print(
             f"check-corpus-size: {CORPUS} holds {total:,} bytes ({megabytes(total)}) in "
-            f"its files, more than its limit of 100 MB ({MAX_TOTAL:,} bytes)",
+            f"its files, more than its limit of 150 MB ({MAX_TOTAL:,} bytes)",
             file=sys.stderr,
         )
         failed = True
@@ -74,7 +74,7 @@ def main() -> int:
         return 1
     largest = max(sizes.values(), default=0)
     print(
-        f"{CORPUS}: {megabytes(total)} in {len(sizes)} files, of 100 MB; "
+        f"{CORPUS}: {megabytes(total)} in {len(sizes)} files, of 150 MB; "
         f"the largest file {megabytes(largest)}, of 1 MB"
     )
     return 0

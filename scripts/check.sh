@@ -159,7 +159,7 @@ beside "typos" typos
 beside "taplo" env RUST_LOG=warn taplo fmt --check
 beside "shellcheck" shellcheck scripts/*.sh .githooks/pre-commit
 beside "actionlint" actionlint
-beside "committed corpus: each file at most 1 MB, tests/corpus at most 100 MB" \
+beside "committed corpus: each file at most 1 MB, tests/corpus at most 150 MB" \
 	"$python" -B scripts/check-corpus-size.py
 beside "committed files: no Python bytecode, no home directory paths" scripts/check-added-files.sh
 beside "tests of the scripts (tests/scripts)" \

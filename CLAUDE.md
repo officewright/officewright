@@ -186,7 +186,7 @@ scripts/check-added-files.sh  refuses Python bytecode and files naming a home di
                         parts (DOCX, PDF streams) or at UTF-16 text: documents brought in through
                         scripts/corpus-import.py and scripts/import-public-docs.py are checked there
 scripts/check-corpus-size.py  refuses a file of tests/corpus larger than 1 MB and a tests/corpus larger than
-                        100 MB (1 MB = 1,000,000 bytes; the files git tracks, as they are in the working tree)
+                        150 MB (1 MB = 1,000,000 bytes; the files git tracks, as they are in the working tree)
 scripts/merge-main.py   merges main into a PR's branch whose only conflict is baseline.json, measures the merge
                         and main, checks the losses and the gate table, and prints the line for the PR
                         (Review process, step 3; Linux)
@@ -242,7 +242,7 @@ Unit and snapshot tests (`insta`) cover small handcrafted inputs. Real-world cor
 
 ### Corpora
 
-- Committed, `tests/corpus/`: small files (each at most 1 MB, at most 100 MB in all, where 1 MB is 1,000,000 bytes: the sizes of the files git tracks there, as they are in the working tree; `scripts/check-corpus-size.py` checks both in check.sh) chosen for edge cases. Only files whose license allows redistribution; each listed in `SOURCES.md` with origin and license. Never commit personal, customer or copyrighted documents.
+- Committed, `tests/corpus/`: small files (each at most 1 MB, at most 150 MB in all, where 1 MB is 1,000,000 bytes: the sizes of the files git tracks there, as they are in the working tree; `scripts/check-corpus-size.py` checks both in check.sh) chosen for edge cases. Only files whose license allows redistribution; each listed in `SOURCES.md` with origin and license. Never commit personal, customer or copyrighted documents.
 - External, `corpus-ext/`, downloaded by `scripts/fetch-corpus.sh` from the manifest `scripts/corpus-ext.tsv`, used in nightly runs only. Git sources are pinned by commit SHA and fetched as shallow, sparse, partial clones, so git verifies their content (GitHub does not guarantee stable checksums for generated archives, and a sparse clone fetches only the test data); archives are pinned by SHA-256.
   - Apache POI `test-data` (Apache-2.0): DOC, DOCX, XLS, XLSX, PPT, PPTX edge cases.
   - pdf.js `test/pdfs` (Apache-2.0), qpdf test files (Apache-2.0), PDFium testing corpus (BSD-3-Clause): broken and unusual PDFs.
@@ -424,7 +424,7 @@ cargo fmt --check and cargo clippy -D warnings on the fuzz/ workspace (Linux/mac
 cargo deny check && cargo machete
 cargo package --list -p officewright-pdf, -font, -layout, -cli: no third-party data in the published crates
 & typos; taplo fmt --check; shellcheck scripts/*.sh .githooks/pre-commit; actionlint
-& scripts/check-corpus-size.py: every file of tests/corpus at most 1 MB, tests/corpus at most 100 MB
+& scripts/check-corpus-size.py: every file of tests/corpus at most 1 MB, tests/corpus at most 150 MB
 & scripts/check-added-files.sh: no tracked Python bytecode, no file naming a home directory
 & tests/scripts (Python unittest): check-added-files.sh, check-corpus-size.py, merge-main.py, nightly.sh's parts, the
   pre-commit hook, and check.sh's CORPUS_JOBS and the steps it runs beside others
