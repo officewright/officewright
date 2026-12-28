@@ -554,11 +554,11 @@ fn a_footnote_is_over_the_floating_tables_of_its_own_column_only() {
 }
 
 /// Numbers of a fixed sequence.
-struct Numbers(u64);
+pub(super) struct Numbers(pub(super) u64);
 
 impl Numbers {
     /// One below `end`.
-    fn below(&mut self, end: usize) -> usize {
+    pub(super) fn below(&mut self, end: usize) -> usize {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -566,7 +566,7 @@ impl Numbers {
         (self.0 >> 33) as usize % end
     }
 
-    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+    pub(super) fn pick<T: Copy>(&mut self, from: &[T]) -> T {
         from[self.below(from.len())]
     }
 }

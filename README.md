@@ -133,8 +133,8 @@ The main things not laid out yet:
   text cannot all be drawn, such as one with right-to-left text;
 - fields other than page numbers and page counts, which show the result stored in the
   document, but for the drop-down lists of legacy forms, which show their chosen entry, and
-  their check boxes, which are left out, and page numbers in table header rows repeated on later pages or in a table
-  row cut across pages, which show the number of one page.
+  their check boxes, which are left out, and page numbers in a table row cut across pages, which
+  show the number of one page.
 
 Of this list, the report names everything but table borders of several lines
 ([#862](https://github.com/officewright/officewright/issues/862)) and the rows of a table

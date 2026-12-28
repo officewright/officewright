@@ -26,7 +26,7 @@ use crate::report::LayoutReport;
 use crate::shape::Shaper;
 use crate::testing::{book, minimal};
 
-fn setup() -> PageSetup {
+pub(super) fn setup() -> PageSetup {
     PageSetup::new(PageSize::new(Pt(300.0), Pt(200.0))).with_margins(
         Margins::default()
             .with_top(Pt(20.0))
@@ -48,11 +48,11 @@ fn spaced(before: f64, after: f64) -> ParagraphProps {
         )
 }
 
-fn exact() -> ParagraphProps {
+pub(super) fn exact() -> ParagraphProps {
     spaced(0.0, 0.0)
 }
 
-fn paragraph(style: RunStyleId, inlines: Vec<Inline>, props: ParagraphProps) -> Block {
+pub(super) fn paragraph(style: RunStyleId, inlines: Vec<Inline>, props: ParagraphProps) -> Block {
     Paragraph::new(style)
         .with_props(props)
         .with_inlines(inlines)
@@ -77,7 +77,7 @@ fn one_line_each(style: RunStyleId, count: usize) -> Vec<Block> {
 }
 
 /// `count` words `AAAA`, a space between each two.
-fn words(count: usize, style: RunStyleId) -> Inline {
+pub(super) fn words(count: usize, style: RunStyleId) -> Inline {
     Inline::text(vec!["AAAA"; count].join(" "), style)
 }
 
@@ -87,7 +87,7 @@ fn two() -> Columns {
 }
 
 /// Columns of the widths `widths`, 20 apart.
-fn wide(widths: &[f64]) -> Columns {
+pub(super) fn wide(widths: &[f64]) -> Columns {
     Columns::default().with_widths(widths.iter().map(|&width| {
         Column::default()
             .with_width(Pt(width))
@@ -113,7 +113,7 @@ fn document_in(
     document
 }
 
-fn document(make: impl FnOnce(RunStyleId, &mut Document) -> Vec<Section>) -> Document {
+pub(super) fn document(make: impl FnOnce(RunStyleId, &mut Document) -> Vec<Section>) -> Document {
     document_in(CompatMode::Word2013, make)
 }
 
@@ -139,7 +139,7 @@ fn lay(document: &Document) -> (Paginated, Vec<String>) {
 
 /// [`lay`] for a document whose footnotes go on over pages without text, which
 /// `check_pages` does not count.
-fn lay_unchecked(document: &Document) -> (Paginated, Vec<String>) {
+pub(super) fn lay_unchecked(document: &Document) -> (Paginated, Vec<String>) {
     let book = book(vec![minimal()]);
     let mut fonts = Fonts::new(&book);
     let mut shaper = Shaper::new();
@@ -181,7 +181,7 @@ fn run_of(first: usize, count: usize, top: f64) -> Filled {
 }
 
 /// The texts `page` draws, each with where it starts.
-fn texts(page: &Page) -> Vec<(String, f64, f64)> {
+pub(super) fn texts(page: &Page) -> Vec<(String, f64, f64)> {
     page.items
         .iter()
         .filter_map(|item| match item {
@@ -661,7 +661,10 @@ fn a_long_paragraph_is_laid_out_again_for_columns_of_another_width_up_to_a_bound
             &document,
             (&mut fonts, &mut shaper),
             1000,
-            ((usize::MAX, usize::MAX, usize::MAX), (0, budget)),
+            (
+                (usize::MAX, usize::MAX, usize::MAX),
+                (0, budget, super::MAX_NUMBERED),
+            ),
             Vec::new,
         )
         .expect("pages");
@@ -1295,7 +1298,7 @@ fn with_notes(
 }
 
 /// A line that references `note`, with a custom mark, which draws nothing.
-fn referencing(style: RunStyleId, note: NoteId) -> Block {
+pub(super) fn referencing(style: RunStyleId, note: NoteId) -> Block {
     let inlines = vec![
         Inline::text("A", style),
         Inline::note_reference(note, true, style),
@@ -1595,7 +1598,10 @@ fn a_long_footnote_is_laid_out_again_for_columns_of_another_width_up_to_a_bound(
             &document,
             (&mut fonts, &mut shaper),
             1000,
-            ((usize::MAX, usize::MAX, usize::MAX), (0, budget)),
+            (
+                (usize::MAX, usize::MAX, usize::MAX),
+                (0, budget, super::MAX_NUMBERED),
+            ),
             Vec::new,
         )
         .expect("pages");
@@ -1707,7 +1713,7 @@ fn footnotes_beneath_the_text_of_a_column_are_so_as_its_section_says() {
 }
 
 #[test]
-fn a_page_number_in_a_footnote_that_goes_on_to_another_page_is_reported() {
+fn a_page_number_in_a_footnote_over_columns_is_that_of_the_page_it_stands_on() {
     // A note of a paragraph of `before` words, the number of its page, if it has one, and
     // `after` words, in lines of four words; or with the number in a table between them. Six
     // lines of it are below its line, seven in the second column, and what is left is on
@@ -1750,25 +1756,30 @@ fn a_page_number_in_a_footnote_that_goes_on_to_another_page_is_reported() {
             ]
         });
         let (laid, messages) = lay_unchecked(&document);
-        let reported = messages
+        assert!(!messages.iter().any(|m| m.contains("page number")));
+        // The numbers each page shows.
+        laid.pages
             .iter()
-            .any(|m| m.contains("a page number in a footnote"));
-        (laid.pages.len(), reported)
+            .map(|page| {
+                let texts = texts(page).into_iter().map(|(text, ..)| text);
+                texts.collect::<String>().replace(['A', ' '], "")
+            })
+            .collect::<Vec<String>>()
     };
     // In the part on page 2, in its text or in a table.
-    assert_eq!(case(76, Some(false), 4, two()), (2, true));
-    assert_eq!(case(60, Some(true), 4, two()), (2, true));
-    assert_eq!(case(76, None, 4, two()), (2, false));
+    assert_eq!(case(76, Some(false), 4, two()), ["1", "2"]);
+    assert_eq!(case(60, Some(true), 4, two()), ["", "2"]);
+    assert_eq!(case(76, None, 4, two()), ["", ""]);
     // In the part on its first page, in either column, it is that page's, however many the
     // note goes on to.
-    assert_eq!(case(8, Some(false), 70, two()), (2, false));
-    assert_eq!(case(8, Some(true), 70, two()), (2, false));
-    assert!(!case(40, Some(false), 100, two()).1);
+    assert_eq!(case(8, Some(false), 70, two()), ["11", ""]);
+    assert_eq!(case(8, Some(true), 70, two()), ["1", ""]);
+    assert_eq!(case(40, Some(false), 100, two()), ["11", "", ""]);
     // Over the columns of one page alone, the number is that page's.
-    assert_eq!(case(40, Some(false), 0, two()), (1, false));
+    assert_eq!(case(40, Some(false), 0, two()), ["11"]);
     // The same in one column, of lines of eight words, six on its page.
-    assert_eq!(case(8, Some(false), 70, Columns::default()), (2, false));
-    assert_eq!(case(76, Some(false), 4, Columns::default()), (2, true));
+    assert_eq!(case(8, Some(false), 70, Columns::default()), ["11", ""]);
+    assert_eq!(case(76, Some(false), 4, Columns::default()), ["1", "2"]);
 }
 
 /// A line that ends in a break.

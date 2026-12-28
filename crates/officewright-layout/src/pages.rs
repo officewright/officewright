@@ -24,7 +24,7 @@ use crate::ir::{
     MAX_TABLE_DEPTH, NoteKind, PageSetup, PageVerticalAlign, Paragraph, ParagraphProps, Row,
     Section, SectionStart, Table, VerticalReference, Wrap,
 };
-use crate::itemize::{self, FieldValues, Item};
+use crate::itemize::{self, FieldValues, Item, PageNumber};
 use crate::lines::{Line, LineEnd, PieceKind, inline_at};
 use crate::lists::{Counters, Label};
 use crate::notes::NoteNumbers;
@@ -48,6 +48,9 @@ mod float_column_tests;
 mod float_table_tests;
 mod float_tables;
 mod footnotes;
+mod page_numbers;
+#[cfg(test)]
+mod page_numbers_tests;
 #[cfg(test)]
 mod wrap_tests;
 
@@ -62,6 +65,7 @@ use endnotes::Endnotes;
 use float_tables::{CutTable, FloatingTable, FrameTable, PageTable, TableFrame, TablePlace};
 pub(crate) use footnotes::references_footnote;
 use footnotes::{AreaNotes, NoteLayouts, Specials, Waiting};
+use page_numbers::{MAX_NUMBERED, NUMBERED_SHARE};
 
 /// Lengths closer than this are equal, so that lines that reach the bottom of the body
 /// but for rounding still fit.
@@ -459,6 +463,13 @@ struct Laid<S> {
     /// The most layouts of one footnote held at a time.
     #[cfg(test)]
     note_layouts_held: usize,
+    /// How many paragraphs and tables of footnotes were laid out again for the number of a
+    /// page they go on to.
+    #[cfg(test)]
+    numbered: usize,
+    /// The most of them that the layout of a footnote for a page held.
+    #[cfg(test)]
+    numbered_held: usize,
 }
 
 /// Lays out the body of every section of `document` on pages, at most `max_pages` of
@@ -549,7 +560,7 @@ fn paginate_with<S: PageSink>(
         document,
         (fonts, shaper),
         max_pages,
-        (budgets, (MAX_WRAP_LAID, MAX_COLUMN_LAID)),
+        (budgets, (MAX_WRAP_LAID, MAX_COLUMN_LAID, MAX_NUMBERED)),
         sink,
     )
 }
@@ -557,15 +568,16 @@ fn paginate_with<S: PageSink>(
 /// [`paginate_with`], laying the body's paragraphs out again around floating objects at
 /// most `max_wrap_laid` in a pass, by [`paragraph_cost`], and for columns of another width
 /// at most `max_column_laid` and [`COLUMN_LAID_SHARE`] times the text of the body; its
-/// footnotes at most that and [`NOTE_LAID_SHARE`] times their own text.
+/// footnotes at most that and [`NOTE_LAID_SHARE`] times their own text, and for the numbers
+/// of the pages they go on to at most `max_numbered` and [`NUMBERED_SHARE`] times it.
 fn paginate_wrapping<S: PageSink>(
     document: &Document,
     (fonts, shaper): (&mut Fonts<'_>, &mut Shaper),
     max_pages: usize,
-    ((max_frame_drawn, max_frame_laid, max_table_redrawn), (max_wrap_laid, max_column_laid)): (
-        (usize, usize, usize),
-        (usize, usize),
-    ),
+    (
+        (max_frame_drawn, max_frame_laid, max_table_redrawn),
+        (max_wrap_laid, max_column_laid, max_numbered),
+    ): ((usize, usize, usize), (usize, usize, usize)),
     mut sink: impl FnMut() -> S,
 ) -> Result<Laid<S>> {
     let (flow, spent) = flow(document, fonts)?;
@@ -582,14 +594,18 @@ fn paginate_wrapping<S: PageSink>(
     let before = fonts.mark();
     let mut pass = 1;
     // Notes of the body's text and its cells go on to pages of another width too.
-    let max_note_laid = document
+    let note_cost = document
         .notes()
         .iter()
         .filter(|note| note.kind() == NoteKind::Footnote)
         .map(|note| layout_cost(document, note.blocks()))
-        .fold(0, usize::saturating_add)
+        .fold(0, usize::saturating_add);
+    let max_note_laid = note_cost
         .saturating_mul(NOTE_LAID_SHARE)
         .saturating_add(max_column_laid);
+    let max_numbered = note_cost
+        .saturating_mul(NUMBERED_SHARE)
+        .saturating_add(max_numbered);
     let max_column_laid = if document
         .sections()
         .iter()
@@ -629,6 +645,10 @@ fn paginate_wrapping<S: PageSink>(
             headers_laid: 0,
             #[cfg(test)]
             note_layouts_held: 0,
+            #[cfg(test)]
+            numbered: 0,
+            #[cfg(test)]
+            numbered_held: 0,
             headers_copied: 0,
             cursor: 0.0,
             above: None,
@@ -643,6 +663,7 @@ fn paginate_wrapping<S: PageSink>(
             laid_columns: laid_columns(document, &flow),
             column_budget: max_column_laid,
             note_budget: max_note_laid,
+            number_budget: max_numbered,
             frame_laid_budget: max_frame_laid,
             totals: totals.clone(),
             notes: Arc::clone(&notes),
@@ -706,6 +727,10 @@ fn paginate_wrapping<S: PageSink>(
                 headers_laid: pager.headers_laid,
                 #[cfg(test)]
                 note_layouts_held: pager.note_layouts_held,
+                #[cfg(test)]
+                numbered: pager.numbered,
+                #[cfg(test)]
+                numbered_held: pager.numbered_held,
                 headers_copied: pager.headers_copied,
             });
         }
@@ -815,7 +840,6 @@ fn field_past_first_page(layout: &ParagraphLayout, first: Option<&Page>, index: 
 /// The last line of `layout` in which a `PAGE` field shows text: one of its text, or one of
 /// a text box it shows, which is where the object that shows the box is.
 fn last_page_field(layout: &ParagraphLayout) -> Option<usize> {
-    let shows = |fields: &[Range<usize>]| fields.iter().any(|field| !field.is_empty());
     // Lines hold the drawn text in order: a field starts in the first line whose text ends
     // after its start.
     let in_text = layout
@@ -836,16 +860,7 @@ fn last_page_field(layout: &ParagraphLayout) -> Option<usize> {
                 })
                 .unwrap_or(layout.lines.len().saturating_sub(1))
         });
-    let boxes: HashSet<usize> = layout
-        .boxes
-        .iter()
-        .filter(|laid| {
-            laid.paragraphs
-                .iter()
-                .any(|(_, inner, _)| shows(&inner.itemized.page_fields))
-        })
-        .map(|laid| laid.item)
-        .collect();
+    let boxes = box_fields(layout);
     if boxes.is_empty() {
         return in_text;
     }
@@ -855,6 +870,21 @@ fn last_page_field(layout: &ParagraphLayout) -> Option<usize> {
         )
     });
     in_text.max(in_box)
+}
+
+/// The items of `layout` that show a text box in which a `PAGE` field shows text.
+fn box_fields(layout: &ParagraphLayout) -> HashSet<usize> {
+    let shows = |fields: &[Range<usize>]| fields.iter().any(|field| !field.is_empty());
+    layout
+        .boxes
+        .iter()
+        .filter(|laid| {
+            laid.paragraphs
+                .iter()
+                .any(|(_, inner, _)| shows(&inner.itemized.page_fields))
+        })
+        .map(|laid| laid.item)
+        .collect()
 }
 
 /// Whether `paragraph` has a `PAGE` field, whose value depends on the page it lands on: in
@@ -1222,14 +1252,15 @@ struct Checkpoint {
     at_top: bool,
 }
 
-/// A table's header rows as they are repeated on the pages it goes on to: whether they
-/// have a `PAGE` field, their layout, made once, whether one of them was cut over pages,
-/// so that they take more than a page's body and are never repeated, and whether they
-/// were left off the current page for taking more than its body. Their height, the room
-/// they leave and what drawing them costs are checked before they are copied onto a page,
-/// so that header rows that are not repeated cost nothing more on the pages after.
+/// A table's header rows as they are repeated on the pages it goes on to: what laying them
+/// out again for the number of a page costs, by [`layout_cost`], where they have a `PAGE`
+/// field; their layout, made once, or with such a field for each number; whether one of them
+/// was cut over pages, so that they take more than a page's body and are never repeated; and
+/// whether they were left off the current page for taking more than its body. Their height,
+/// the room they leave and what drawing them costs are checked before they are copied onto a
+/// page, so that header rows that are not repeated cost nothing more on the pages after.
 struct Repeats {
-    page_field: bool,
+    numbered: Option<usize>,
     laid: Option<LaidHeader>,
     cut: bool,
     too_tall: bool,
@@ -1254,19 +1285,23 @@ enum HeaderRows {
 }
 
 /// Header rows laid out: each band, the height of all with the border below the last,
-/// and what drawing them costs by [`drawn`], with the line below them
-/// ([`Prepared::header_line_cells`]).
+/// what drawing them costs by [`drawn`], with the line below them
+/// ([`Prepared::header_line_cells`]), what their `PAGE` fields show, and what of the budget
+/// of table rows drawn again laying them out for that has taken, which drawing them on its
+/// page takes less.
 struct LaidHeader {
     bands: Vec<Drawn>,
     height: f64,
     drawn: usize,
+    number: PageNumber,
+    paid: usize,
 }
 
 impl Repeats {
-    /// For the header rows `rows` of a table.
-    fn new(rows: &[Row]) -> Self {
+    /// For the header rows `rows` of a table of `document`.
+    fn new(document: &Document, rows: &[Row]) -> Self {
         Self {
-            page_field: rows_have_page_field(rows),
+            numbered: rows_have_page_field(rows).then(|| rows_cost(document, rows)),
             laid: None,
             cut: false,
             too_tall: false,
@@ -1339,6 +1374,13 @@ struct Pager<'d, 'f, 'b, S> {
     /// The most layouts of one footnote held at a time.
     #[cfg(test)]
     note_layouts_held: usize,
+    /// How many paragraphs and tables of footnotes were laid out again for the number of a
+    /// page they go on to.
+    #[cfg(test)]
+    numbered: usize,
+    /// The most of them that the layout of a footnote for a page held.
+    #[cfg(test)]
+    numbered_held: usize,
     /// The top of what comes next on the current page: under the last line placed,
     /// without the space below it.
     cursor: f64,
@@ -1379,6 +1421,9 @@ struct Pager<'d, 'f, 'b, S> {
     /// What the footnotes may still be laid out again for areas of another width that they
     /// go on to, by [`layout_cost`]. Not kept at checkpoints either.
     note_budget: usize,
+    /// What the footnotes may still be laid out again for the numbers of the pages they go on
+    /// to, by [`paragraph_cost`]. Not kept at checkpoints either.
+    number_budget: usize,
     /// The page counts of the pass before, for `NUMPAGES` and `SECTIONPAGES`.
     totals: Totals,
     /// The numbers of the notes, which the references show.
@@ -2979,7 +3024,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let cell_notes = footnotes::has_footnote(self.document, table, 0);
         let count = prepared.band_count();
         let header = prepared.header_bands();
-        let mut repeats = Repeats::new(prepared.header_rows());
+        let mut repeats = Repeats::new(self.document, prepared.header_rows());
         // The areas of its first piece and of its last yet.
         let mut first_place = None;
         let mut last_place = None;
@@ -3334,6 +3379,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             bands,
             height,
             drawn,
+            number: values.number(),
+            paid: 0,
         });
         height
     }
@@ -3375,9 +3422,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// Puts the header bands `0..header` of `prepared`, table `index` of the flow, at
     /// the top of the page it goes on to before band `band`, laid out in `laid` when it is
     /// not yet, as its pieces from `pieces` on; returns whether it did. They are laid out
-    /// once, so that a `PAGE` field in them shows the number of the page they were laid
-    /// out for (reported), and drawn on every page within what table rows may draw again.
-    /// They are not repeated on a page they alone take more than (`repeats.too_tall`), nor
+    /// once, or where they have a `PAGE` field once for each page number, so that they show
+    /// that of their page, and take the height they have with it (a hypothesis until a Word
+    /// render, as no reference has one there), and drawn on every page, within what table
+    /// rows may draw again. The columns keep the widths they have from the table's start.
+    /// They are not repeated on a page they alone take more than (`repeats.too_tall`), with
+    /// the number they were laid out for last or with that of the page, nor
     /// on one where they leave no room for the least of the band after them (reported): a
     /// hypothesis until a Word render, as such a page would hold them and a row running off
     /// it.
@@ -3407,16 +3457,25 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         if repeats.laid.is_none() {
             self.lay_out_header(prepared, repeats, section);
         }
-        let height = repeats.laid.as_ref().map_or(0.0, |laid| laid.height);
-        if height > room {
+        let too_tall = |repeats: &Repeats| repeats.laid.as_ref().is_some_and(|l| l.height > room);
+        // Laid out again with this page's number only where they had room with that before, so
+        // that those never repeated are not on every page.
+        let paid = if too_tall(repeats) {
+            true
+        } else {
+            self.number_header(prepared, repeats, section)
+        };
+        if too_tall(repeats) {
             repeats.too_tall = true;
             return Ok(HeaderRows::LeftOut);
         }
+        let height = repeats.laid.as_ref().map_or(0.0, |laid| laid.height);
         // Past what table rows may draw again, the row is not measured under them either.
-        if repeats
-            .laid
-            .as_ref()
-            .is_some_and(|laid| laid.drawn > self.table_budget)
+        if !paid
+            || repeats
+                .laid
+                .as_ref()
+                .is_some_and(|laid| laid.drawn.saturating_sub(laid.paid) > self.table_budget)
         {
             self.table_budget = 0;
             self.report_header_rows_left_out();
@@ -3484,15 +3543,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok(HeaderRows::LeftOut);
         };
         self.cursor = top;
-        if repeats.page_field {
-            self.fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                prepared.location(),
-                "a PAGE field in table header rows repeated on later pages shows the number \
-                 of the page they were first laid out for"
-                    .to_owned(),
-            );
-        }
         for drawn in bands {
             let drawn = (drawn, prepared);
             self.put_band((index, *pieces), drawn, self.cursor, true, None);
@@ -3501,11 +3551,44 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         Ok(HeaderRows::Repeated)
     }
 
+    /// Lays the header rows of `prepared` out again where their `PAGE` fields show another
+    /// number than that of the current page, one of section `section`: taken from what table
+    /// rows may still draw again, as it is done on every page. Returns whether that was
+    /// enough.
+    fn number_header(
+        &mut self,
+        prepared: &Prepared<'d, '_>,
+        repeats: &mut Repeats,
+        section: usize,
+    ) -> bool {
+        let (Some(cost), Some(laid)) = (repeats.numbered, &repeats.laid) else {
+            return true;
+        };
+        if laid.number == self.field_values(section).number() {
+            return true;
+        }
+        // What they hold may be more than their content costs, such as the labels of lists.
+        let held = laid.bands.iter().map(|band| band.held);
+        let cost = held.fold(0, usize::saturating_add).max(cost);
+        let Some(left) = self.table_budget.checked_sub(cost) else {
+            return false;
+        };
+        self.table_budget = left;
+        self.lay_out_header(prepared, repeats, section);
+        if let Some(laid) = &mut repeats.laid {
+            laid.paid = cost;
+        }
+        true
+    }
+
     /// A copy of the header rows of `repeats` for a page, taken from what table rows may
     /// still draw again; `None` past it.
-    fn copy_header(&mut self, repeats: &Repeats) -> Option<Vec<Drawn>> {
-        let laid = repeats.laid.as_ref()?;
-        self.table_budget = self.table_budget.checked_sub(laid.drawn)?;
+    fn copy_header(&mut self, repeats: &mut Repeats) -> Option<Vec<Drawn>> {
+        let laid = repeats.laid.as_mut()?;
+        let paid = std::mem::take(&mut laid.paid);
+        self.table_budget = self
+            .table_budget
+            .checked_sub(laid.drawn.saturating_sub(paid))?;
         self.headers_copied += 1;
         Some(laid.bands.clone())
     }
@@ -3938,6 +4021,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             notes: Arc::clone(&self.notes),
             note: self.endnote.and_then(Endnote::note),
             of_endnotes: false,
+            earlier: Vec::new(),
         }
     }
 
@@ -4745,14 +4829,15 @@ fn inline_cost(document: &Document, inline: &Inline, boxes: bool) -> usize {
 
 /// [`layout_cost`] of `table`.
 fn table_cost(document: &Document, table: &Table) -> usize {
-    table
-        .rows()
-        .iter()
+    rows_cost(document, table.rows()).saturating_add(table.grid().len())
+}
+
+/// [`layout_cost`] of the rows `rows` of a table.
+fn rows_cost(document: &Document, rows: &[Row]) -> usize {
+    rows.iter()
         .flat_map(|row| row.cells())
         .map(|cell| layout_cost(document, cell.blocks()).saturating_add(1))
-        .fold(0, usize::saturating_add)
-        .saturating_add(table.rows().len())
-        .saturating_add(table.grid().len())
+        .fold(rows.len(), usize::saturating_add)
 }
 
 /// The page `setup` gives, numbered `number`, as floating objects are positioned on it.
@@ -5254,11 +5339,9 @@ mod tests {
     }
 
     #[test]
-    fn repeated_header_rows_are_laid_out_once_and_drawn_within_what_page_headers_may_draw() {
-        // Header rows are laid out once to be repeated, so that a `PAGE` field in them
-        // shows the number of the page they were laid out for, and that is reported.
-        // Twenty rows after a header row with a `PAGE` field: "1" on page 1, as the table
-        // starts there, then "2" on pages 2 and 3.
+    fn repeated_header_rows_show_the_number_of_their_page_within_what_table_rows_may_draw() {
+        // Twenty rows after a header row with a `PAGE` field: it shows the number of each of
+        // the three pages the table is on.
         let numbered = |budgets: (usize, usize, usize)| {
             let document = document(|style| {
                 let header = Row::default().with_header(true).with_cells(vec![
@@ -5294,19 +5377,19 @@ mod tests {
             (firsts, messages(&fonts.into_report()))
         };
         let left_out = "table header rows are not repeated past";
-        let field = "a PAGE field in table header rows repeated";
         let has = |report: &[String], start: &str| {
             report.iter().any(|message| message.starts_with(start))
         };
         let shown = |texts: [&str; 3]| texts.map(|text| Some(text.to_owned())).to_vec();
         let all = (MAX_FRAME_DRAWN, MAX_FRAME_LAID, tables::MAX_TABLE_REDRAWN);
         let (firsts, report) = numbered(all);
-        assert_eq!(firsts, shown(["1", "2", "2"]));
-        assert!(has(&report, field) && !has(&report, left_out), "{report:?}");
+        assert_eq!(firsts, shown(["1", "2", "3"]));
+        assert!(!report.iter().any(|m| m.contains("PAGE")), "{report:?}");
+        assert!(!has(&report, left_out), "{report:?}");
         // They draw within a budget of their own, not that of page headers and footers:
         // with none for those, they are repeated all the same.
         let (firsts, _) = numbered((0, MAX_FRAME_LAID, tables::MAX_TABLE_REDRAWN));
-        assert_eq!(firsts, shown(["1", "2", "2"]));
+        assert_eq!(firsts, shown(["1", "2", "3"]));
         // Past what table rows may draw again, they are not repeated, and that is
         // reported: with nothing to draw, not on page 2.
         let (firsts, report) = numbered((MAX_FRAME_DRAWN, MAX_FRAME_LAID, 0));
@@ -6148,7 +6231,8 @@ mod tests {
     #[test]
     fn header_rows_that_are_not_repeated_cost_nothing_on_the_pages_after() {
         // Header rows are laid out to be repeated once, however many pages they are
-        // repeated on, and copied onto each of those pages only. Header rows too tall for
+        // repeated on, or once for each of those pages where they have a `PAGE` field, and
+        // copied onto those pages only. Header rows too tall for
         // a page are not copied, nor laid out again for every page, even with a `PAGE`
         // field: once one of them was cut over pages they are not laid out at all, and
         // otherwise once. Each case: the header rows, then 40 rows of a line.
@@ -6182,6 +6266,16 @@ mod tests {
         };
         // A header row of a line, repeated on five pages.
         assert_eq!(repeated(&header(1), false), (6, 1, 5));
+        // The same with the number of the page.
+        let number = |style: RunStyleId| {
+            let field = Inline::Field(crate::ir::Field::new(FieldKind::Page, style));
+            let line = Paragraph::new(style)
+                .with_props(spacing(0.0, 0.0))
+                .with_inlines([field]);
+            let cell = Cell::default().with_blocks([line.into()]);
+            vec![Row::default().with_header(true).with_cells([cell])]
+        };
+        assert_eq!(repeated(&number, false), (6, 5, 5));
         // Laid out once more for the table's start below a line, whether its rows start
         // the table together: that layout is the one repeated.
         assert_eq!(repeated(&header(1), true), (6, 1, 5));

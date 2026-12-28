@@ -62,7 +62,8 @@ thread_local! {
 
 /// The most that table rows draw again on later pages, on all pages together, as page
 /// headers' budget counts it: the cells' shading and borders of the pieces of rows cut
-/// over pages after their first, and the header rows repeated. A cut row draws its cells
+/// over pages after their first, and the header rows repeated, which count what laying them
+/// out again for the number of their page costs where that is more. A cut row draws its cells
 /// again on every page it reaches, so a short row of many lines would otherwise draw that
 /// many times over; past it a cut row's later pieces are drawn without their cells'
 /// shading and borders, and header rows are not repeated, which is reported.

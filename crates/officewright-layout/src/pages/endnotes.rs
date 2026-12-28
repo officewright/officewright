@@ -367,7 +367,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let Some(first) = notice.first() else {
             return Ok(());
         };
-        let needed = stack_space(self.document, None, first) + notice.height;
+        let needed = stack_space(self.document, None, first) + notice.height();
         // Where nothing but their separator is above them on the page, they fit no better on
         // the next: a first line that does not fit above the notice goes there in its place,
         // as does a table, whose rows may not be cut for it.
@@ -457,7 +457,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let space = stack_space(self.document, None, first);
         let top = self.cursor + space;
         let bottom = self.text_bottom()? + self.notice_room();
-        if top + notice.height > bottom + EPSILON {
+        if top + notice.height() > bottom + EPSILON {
             self.fonts.report_once(
                 ReportKind::Overflow,
                 &first.location,
@@ -469,7 +469,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
         if self.put_continuation(&notice, (top, space)) {
             if let Some(page) = self.pages.last_mut() {
-                page.notice_bottom = Some(Pt(top + notice.height));
+                page.notice_bottom = Some(Pt(top + notice.height()));
             }
         }
         Ok(())
@@ -484,7 +484,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok(());
         };
         if self.put_continuation(&separator, (self.cursor, 0.0)) {
-            let room = separator.height + trailing_space(self.document, last);
+            let room = separator.height() + trailing_space(self.document, last);
             self.cursor += room;
             if let Some(page) = self.pages.last_mut() {
                 page.under_separator = Some(Pt(room));
@@ -520,7 +520,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let Some((items, floats)) = self.painted(laid, span, origin, page_box) else {
             return false;
         };
-        let meets = |band: &Exclusion| band.meets(y, y + laid.height);
+        let meets = |band: &Exclusion| band.meets(y, y + laid.height());
         let over = self.pages.last().is_some_and(|page| {
             page.exclusions.iter().any(meets)
                 || page.frame_tables.iter().any(|table| meets(&table.band))

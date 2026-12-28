@@ -127,6 +127,7 @@ pub(crate) fn lay_out_with(
         tools,
         (location, fields),
         (true, false, None),
+        Vec::new(),
     )
 }
 
@@ -146,6 +147,30 @@ pub(crate) fn lay_out_around(
         tools,
         (location, fields),
         (true, false, Some(around)),
+        Vec::new(),
+    )
+}
+
+/// [`lay_out_with`] for a paragraph whose lines `kept` stand on pages before: those stay as
+/// they are, and only the text after them is broken into lines, from exactly where they end.
+/// `fields` gives the `PAGE` fields on them the values they show (`FieldValues::earlier`),
+/// so that their text is the same in both layouts.
+pub(crate) fn lay_out_rest(
+    document: &Document,
+    paragraph: (&Paragraph, Option<&Label>),
+    width: Pt,
+    tools: (&mut Fonts<'_>, &mut Shaper),
+    (location, fields): (&Location, &FieldValues),
+    kept: Vec<Line>,
+) -> ParagraphLayout {
+    lay_out_paragraph(
+        document,
+        paragraph,
+        width,
+        tools,
+        (location, Some(fields)),
+        (true, false, None),
+        kept,
     )
 }
 
@@ -166,6 +191,7 @@ pub(crate) fn lay_out_in_cell(
         tools,
         (location, fields),
         (true, true, None),
+        Vec::new(),
     )
 }
 
@@ -173,7 +199,8 @@ pub(crate) fn lay_out_in_cell(
 /// holds, as it does but in a text box: no box is laid out in a box, which
 /// `Document::validate` refuses, so that a document that was not validated cannot make the
 /// layout recurse without bound. `cell` says the paragraph is in a table cell, `around`
-/// what floating objects its lines go around.
+/// what floating objects its lines go around, `kept` its lines that stay as an earlier
+/// layout has them.
 fn lay_out_paragraph(
     document: &Document,
     (paragraph, label): (&Paragraph, Option<&Label>),
@@ -181,6 +208,7 @@ fn lay_out_paragraph(
     (fonts, shaper): (&mut Fonts<'_>, &mut Shaper),
     (location, fields): (&Location, Option<&FieldValues>),
     (boxes, cell, around): (bool, bool, Option<&Around<'_>>),
+    kept: Vec<Line>,
 ) -> ParagraphLayout {
     let itemized = itemize_with(
         document,
@@ -190,6 +218,13 @@ fn lay_out_paragraph(
         fields,
     );
     let shaped = shape_runs(document, &itemized, fonts, shaper, location);
+    // The fields of a text box count apart from those of the paragraph's text.
+    let in_boxes = fields
+        .filter(|fields| boxes && !fields.earlier.is_empty())
+        .map(|fields| FieldValues {
+            earlier: Vec::new(),
+            ..fields.clone()
+        });
     // Before the lines, which are as tall as the frames of the boxes in them.
     let laid = if boxes {
         lay_out_boxes(
@@ -197,7 +232,7 @@ fn lay_out_paragraph(
             paragraph,
             &itemized,
             (fonts, shaper),
-            (location, fields),
+            (location, in_boxes.as_ref().or(fields)),
         )
     } else {
         Vec::new()
@@ -213,7 +248,12 @@ fn lay_out_paragraph(
         // Only a text box's paragraphs are laid out without their boxes.
         in_box: !boxes,
     };
-    let lines = Breaker::new(input, &itemized, &shaped, fonts, shaper).lines();
+    let breaker = Breaker::new(input, &itemized, &shaped, fonts, shaper);
+    let lines = if kept.is_empty() {
+        breaker.lines()
+    } else {
+        breaker.lines_from(kept)
+    };
     // Word hyphenates only where a line wraps, in a paragraph that does not suppress it, in a
     // document that asks for it (Part 1 §17.3.1.34, §17.15.1.10), so the entry names the
     // first paragraph with such a line: a document whose paragraphs all suppress it, or
@@ -323,6 +363,7 @@ fn lay_out_box(
             (fonts, shaper),
             (location, fields),
             (false, false, None),
+            Vec::new(),
         );
         if layout
             .itemized
@@ -834,6 +875,7 @@ mod tests {
                 (&mut fonts, &mut shaper),
                 (&location, None),
                 (boxes, false, None),
+                Vec::new(),
             );
             assert_eq!(layout.lines.len(), lines, "boxes {boxes}");
         }
