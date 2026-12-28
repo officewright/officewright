@@ -26,11 +26,12 @@ const INSETS: [f64; 4] = [91_440.0, 45_720.0, 91_440.0, 45_720.0];
 
 /// The properties of a `v:textbox`'s `style` that Word reads and the readers take
 /// (MS-OI29500, Part 4, §19.1.2.22(h)).
-const TEXT_BOX_STYLE: [&str; 5] = [
+const TEXT_BOX_STYLE: [&str; 6] = [
     "layout-flow",
     "mso-layout-flow-alt",
     "mso-fit-shape-to-text",
     "mso-next-textbox",
+    "mso-wrap-style",
     "v-text-anchor",
 ];
 
@@ -269,9 +270,21 @@ impl<'a> TextBox<'a> {
 
     /// Whether the box asks for text taller than it to be cut at its bottom (`wps:bodyPr`'s
     /// `vertOverflow` `clip` or `ellipsis`), rather than run on past it as `overflow`, the
-    /// default, has it.
+    /// default, says. Word cuts it off by default too, as its reference of
+    /// `word-rules/E-textbox-anchor.docx` shows.
     pub fn clips_overflow(self) -> bool {
-        clips_overflow(
+        self.overflow() != Overflow::RunsOn
+    }
+
+    /// Whether the box asks for an ellipsis where its text is cut (`vertOverflow`
+    /// `ellipsis`).
+    #[cfg(feature = "pdf")]
+    pub(crate) fn ends_in_ellipsis(self) -> bool {
+        self.overflow() == Overflow::Ellipsis
+    }
+
+    fn overflow(self) -> Overflow {
+        overflow(
             self.shape,
             self.vml(),
             &self.document.names,
@@ -376,6 +389,20 @@ impl<'a> TextBox<'a> {
             Some(_) => vml_shaped(self.shape, self.shape_type(), names, &mut |_, _, _| {}),
             None => drawing_shaped(self.shape, names),
         }
+    }
+
+    /// Whether its text wraps at the width of the box: not where `wps:bodyPr` has `wrap`
+    /// `none`, or the `style` of the VML shape or its `v:textbox` `mso-wrap-style:none`. The
+    /// layout wraps it all the same.
+    // reason: only the translation into the layout IR asks for it.
+    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+    pub(crate) fn wraps_text(self) -> bool {
+        wraps_text(
+            self.shape,
+            self.vml(),
+            &self.document.names,
+            &mut |_, _, _| {},
+        )
     }
 
     /// Whether it has a shadow, a reflection, a glow, soft edges or a 3-D effect: in its
@@ -654,7 +681,8 @@ pub(crate) fn check(holder: Element<'_>, names: &Names, report: Report<'_>) {
         insets(shape, vml, names, report);
         vertical_anchor(shape, vml, names, report);
         grows_to_fit(shape, vml, names, report);
-        clips_overflow(shape, vml, names, report);
+        wraps_text(shape, vml, names, report);
+        overflow(shape, vml, names, report);
         rotation(shape, vml, names, report);
         text_direction(shape, vml, names, report);
         is_word_art(shape, vml, names, report);
@@ -793,7 +821,7 @@ fn body<'a>(shape: Element<'a>, names: &Names) -> Option<Element<'a>> {
 }
 
 /// The declarations of a `v:textbox`'s `style` that the readers take.
-fn text_box_style<'a>(text_box: Element<'a>) -> Style<'a, 5> {
+fn text_box_style<'a>(text_box: Element<'a>) -> Style<'a, 6> {
     Style::new(
         "textbox",
         text_box.attribute(&[None], "style").unwrap_or_default(),
@@ -906,14 +934,42 @@ fn grows_to_fit(
     }
 }
 
-fn clips_overflow(
+fn wraps_text(
     shape: Element<'_>,
     vml: Option<Element<'_>>,
     names: &Names,
     report: Report<'_>,
 ) -> bool {
+    let wraps = |value: &str| match value {
+        "square" => Some(true),
+        "none" => Some(false),
+        _ => None,
+    };
+    match vml {
+        Some(text_box) => vml::shape_style(shape)
+            .read("mso-wrap-style", wraps, report)
+            .or_else(|| text_box_style(text_box).read("mso-wrap-style", wraps, report)),
+        None => body(shape, names).and_then(|body| value(body, names, "wrap", wraps, report)),
+    }
+    .unwrap_or(true)
+}
+
+/// What a text box asks for where its text is taller than it (ST_TextVertOverflowType).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Overflow {
+    RunsOn,
+    Ellipsis,
+    Clip,
+}
+
+fn overflow(
+    shape: Element<'_>,
+    vml: Option<Element<'_>>,
+    names: &Names,
+    report: Report<'_>,
+) -> Overflow {
     if vml.is_some() {
-        return false;
+        return Overflow::RunsOn;
     }
     body(shape, names)
         .and_then(|body| {
@@ -922,14 +978,15 @@ fn clips_overflow(
                 names,
                 "vertOverflow",
                 |value| match value {
-                    "overflow" => Some(false),
-                    "ellipsis" | "clip" => Some(true),
+                    "overflow" => Some(Overflow::RunsOn),
+                    "ellipsis" => Some(Overflow::Ellipsis),
+                    "clip" => Some(Overflow::Clip),
                     _ => None,
                 },
                 report,
             )
         })
-        .unwrap_or(false)
+        .unwrap_or(Overflow::RunsOn)
 }
 
 fn rotation(

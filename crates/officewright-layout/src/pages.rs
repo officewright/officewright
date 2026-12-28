@@ -2585,9 +2585,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 // The first line's box reaches up through the space laid out above it, as
                 // where the page draws the object (`Painting::paint_with_space_before`).
                 let anchor = (body.left.0, (top - space, top + height), top - space);
-                let at = display::float_position(object, &page_box, anchor);
+                let size = layout.frame_size(item, object.size());
+                let at = display::float_position(self.document, (object, size), &page_box, anchor);
                 if exclusions.len() < MAX_EXCLUSIONS {
-                    if let Some(exclusion) = Exclusion::within(object, at, points) {
+                    if let Some(exclusion) =
+                        Exclusion::within(self.document, object, (size, at), points)
+                    {
                         points = points.saturating_sub(exclusion.outline_points());
                         exclusions.push(exclusion);
                     }
@@ -15578,15 +15581,409 @@ mod tests {
                     vec![floating_box(text_box, (100.0, 60.0), (50.0, 40.0))],
                 )])
             });
-            let (laid, _) = laid(&document, 10);
-            let drawn = drawing(&laid.expect("pages").pages[0]);
+            let (laid, report) = laid(&document, 10);
+            let mut drawn = drawing(&laid.expect("pages").pages[0]);
+            // Text that overflows is cut off at the bottom inset, 95 pt down the page, and
+            // nowhere else on it.
+            let mut reported = Vec::new();
+            if count == 3 {
+                assert_eq!(drawn.remove(0), "clip -1534 -1544 3268 1639");
+                assert_eq!(drawn.pop().as_deref(), Some("end clip"));
+                reported.push(CUT_BOX.to_owned());
+            }
             assert_eq!(
                 drawn.first().map(String::as_str),
                 Some(format!("text A 60 {baseline}").as_str()),
                 "{anchor:?}, {count} lines: {drawn:?}"
             );
             assert_eq!(drawn.len(), count, "{drawn:?}");
+            assert_eq!(overflows(&report), reported);
         }
+    }
+
+    const CUT_BOX: &str = "text taller than its text box is cut off at the box's bottom inset";
+    const CUT_LINKS: &str = "links that a text box cuts off at its bottom inset are left out";
+
+    #[test]
+    fn a_text_box_cuts_off_what_reaches_below_its_bottom_inset() {
+        // The insets take 10 pt down of a box at 40: what is cut, the clip's bottom, and
+        // whether it is reported.
+        let cases = [
+            // Two lines fill the box to its inset; four go past it, the first two lines
+            // of which end above it.
+            (50.0, vec![2], None, false),
+            (50.0, vec![4], Some(85.0), true),
+            // What reaches less past it than shows is not cut off.
+            (49.97, vec![2], None, false),
+            // A line across the inset is cut through.
+            (45.0, vec![2], Some(80.0), true),
+            // Insets that leave no room cut nothing off.
+            (8.0, vec![1], None, false),
+            // Only an empty paragraph reaches past the inset: no text is cut off.
+            (30.0, vec![1, 0], Some(65.0), false),
+        ];
+        for (height, paragraphs, cut, reported) in cases {
+            let document = document(|style| {
+                let blocks = paragraphs.iter().map(|&count| match count {
+                    0 => holding(style, Vec::new()),
+                    count => lines(style, count, spacing(0.0, 0.0)),
+                });
+                let object = floating_box(
+                    text_box(blocks.collect()).with_outline(Some(crate::ir::Border::default())),
+                    (100.0, height),
+                    (50.0, 40.0),
+                );
+                one_section(vec![holding(style, vec![object])])
+            });
+            let (laid, report) = laid(&document, 10);
+            let drawn = drawing(&laid.expect("pages").pages[0]);
+            let clip = drawn.iter().find_map(|item| item.strip_prefix("clip "));
+            let bottom = clip.map(|clip| {
+                let numbers: Vec<f64> = clip.split(' ').map(|n| n.parse().unwrap()).collect();
+                numbers[1] + numbers[3]
+            });
+            assert_eq!(bottom, cut, "{height}: {drawn:?}");
+            let expected: &[&str] = if reported { &[CUT_BOX] } else { &[] };
+            assert_eq!(overflows(&report), expected, "{height}");
+            // The outline is drawn whole, after the clip has ended.
+            if cut.is_some() {
+                let end = drawn.iter().position(|item| item == "end clip").unwrap();
+                assert!(drawn[..end].iter().all(|item| !item.starts_with("line ")));
+                assert_eq!(drawn.len() - end, 5, "{drawn:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_box_s_lines_that_are_cut_off_are_not_past_the_page_s_edge() {
+        // The page ends at 200. The box from 150 on ends its text at 185: its third and
+        // fourth line, from 195 on, would reach past the page, but show nowhere.
+        let document = document(|style| {
+            let text_box = text_box(vec![lines(style, 4, spacing(0.0, 0.0))]);
+            let object = floating_box(text_box, (100.0, 40.0), (50.0, 150.0));
+            one_section(vec![holding(style, vec![object])])
+        });
+        let (_, report) = laid(&document, 10);
+        assert_eq!(overflows(&report), [CUT_BOX]);
+    }
+
+    #[test]
+    fn a_box_fitted_to_its_text_is_laid_out_as_one_written_as_tall_as_its_text_needs() {
+        use crate::ir::{
+            AnchorVerticalAlign, AnchoredObject, HorizontalAnchor, InlineObject, LinkTarget,
+            ObjectContent, Size, TextBox, TextBoxFit, VerticalAnchor, VerticalPlacement,
+            VerticalReference, Wrap, WrapPoint,
+        };
+        // Text of `count` lines of 20 pt with 4 pt before and 6 after, in insets of 5 pt:
+        // the frame is 20 pt taller than the lines.
+        let filled = |style, count, fit| {
+            text_box(vec![lines(style, count, spacing(4.0, 6.0))])
+                .with_fill(Some(officewright_core::Color::rgb(200, 200, 200)))
+                .with_fit(fit)
+        };
+        let sized = |height| Size::new(Pt(60.0), Pt(height));
+        let floating = |text_box: TextBox, height, vertical: VerticalAnchor| {
+            let content = ObjectContent::text_box(text_box);
+            AnchoredObject::new(
+                content,
+                sized(height),
+                HorizontalAnchor::default(),
+                vertical,
+            )
+        };
+        let aligned = |align| {
+            VerticalAnchor::default()
+                .with_relative_to(VerticalReference::Margin)
+                .with_placement(VerticalPlacement::Align(align))
+        };
+        type Place<'a> = &'a dyn Fn(TextBox, f64) -> Vec<Inline>;
+        let on_its_line: Place<'_> = &|text_box, height| {
+            let content = ObjectContent::text_box(text_box);
+            vec![Inline::Object(InlineObject::new(content, sized(height)))]
+        };
+        let places: [(&str, Place<'_>); 8] = [
+            ("on its line", on_its_line),
+            // Its frame reaches above the page, which is reported.
+            ("on a line of exact height", on_its_line),
+            ("floating", &|text_box, height| {
+                let anchor = VerticalAnchor::default();
+                vec![Inline::anchored(floating(text_box, height, anchor))]
+            }),
+            ("at the bottom of the margins", &|text_box, height| {
+                let anchor = aligned(AnchorVerticalAlign::Bottom);
+                vec![Inline::anchored(floating(text_box, height, anchor))]
+            }),
+            ("wrapped square, centred", &|text_box, height| {
+                let object = floating(text_box, height, aligned(AnchorVerticalAlign::Center));
+                vec![Inline::anchored(object.with_wrap(Wrap::Square))]
+            }),
+            ("wrapped top and bottom", &|text_box, height| {
+                let object = floating(text_box, height, VerticalAnchor::default());
+                vec![Inline::anchored(object.with_wrap(Wrap::TopAndBottom))]
+            }),
+            // Its outline is a triangle over the frame, whose slope follows the frame's height.
+            ("wrapped tight", &|text_box, height| {
+                let object = floating(text_box, height, VerticalAnchor::default());
+                let corners = [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+                let outline = corners.map(|(x, y)| WrapPoint::default().with_x(x).with_y(y));
+                let object = object.with_wrap(Wrap::Tight).with_wrap_polygon(outline);
+                vec![Inline::anchored(object)]
+            }),
+            ("in a link", &|text_box, height| {
+                let object = floating(text_box, height, VerticalAnchor::default());
+                vec![
+                    Inline::link_start(LinkTarget::Uri("https://example.com/".to_owned())),
+                    Inline::anchored(object),
+                    Inline::link_end(),
+                ]
+            }),
+        ];
+        for (name, place) in places {
+            let pages = |count, height, fit| {
+                let document = document(|style| {
+                    let props = if name.ends_with("exact height") {
+                        spacing(0.0, 0.0)
+                    } else {
+                        ParagraphProps::default()
+                    };
+                    let mut inlines = place(filled(style, count, fit), height);
+                    // Lines from the top of the page down past its middle.
+                    inlines.push(Inline::text("A ".repeat(150), style));
+                    let anchor = Paragraph::new(style)
+                        .with_props(props)
+                        .with_inlines(inlines);
+                    let after = vec![anchor.into(), lines(style, 6, spacing(0.0, 0.0))];
+                    one_section(after)
+                });
+                let (laid, report) = laid(&document, 10);
+                let pages = laid.expect("pages").pages;
+                let drawn: Vec<Vec<String>> = pages.iter().map(drawing).collect();
+                (drawn, report)
+            };
+            for (count, needed) in [(1, 40.0), (3, 80.0)] {
+                let (expected, as_expected) = pages(count, needed, TextBoxFit::Cut);
+                for written in [2.0, 30.0, 250.0] {
+                    let (drawn, report) = pages(count, written, TextBoxFit::ToText);
+                    assert_eq!(drawn, expected, "{name}: {count} lines, written {written}");
+                    assert_eq!(report, as_expected, "{name}: {count} lines");
+                    let (as_written, _) = pages(count, written, TextBoxFit::Cut);
+                    assert_ne!(as_written, expected, "{name}: {count} lines");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_footer_s_box_fitted_to_its_text_reaches_as_far_down_as_its_text_needs() {
+        use crate::ir::TextBoxFit;
+        // From 150 pt down the page its one line needs 30 pt, past the body's end at 175:
+        // what stands under the body ends above it, as above one written so tall.
+        let footer_top = |height, fit| {
+            let document = document(|style| {
+                let text_box = text_box(vec![lines(style, 1, spacing(0.0, 0.0))]);
+                let object = floating_box(text_box.with_fit(fit), (60.0, height), (100.0, 150.0));
+                let footer =
+                    HeaderFooterSet::default().with_primary(vec![holding(style, vec![object])]);
+                let page = setup();
+                let margins = page.margins().with_bottom(Pt(25.0)).with_footer(Pt(5.0));
+                vec![
+                    Section::new(page.with_margins(margins))
+                        .with_footers(footer)
+                        .with_blocks([lines(style, 1, spacing(0.0, 0.0))]),
+                ]
+            });
+            let (laid, _) = laid(&document, 10);
+            laid.expect("pages").pages[0].footer_top.0
+        };
+        assert_eq!(footer_top(30.0, TextBoxFit::Cut), 150.0);
+        assert_eq!(footer_top(2.0, TextBoxFit::ToText), 150.0);
+        assert_ne!(footer_top(2.0, TextBoxFit::Cut), 150.0);
+    }
+
+    #[test]
+    fn a_box_without_text_or_with_a_table_is_as_tall_as_written_and_cuts_nothing_off() {
+        // Fitted to its text: tables in boxes are not drawn, so how tall one makes its box is
+        // not known. The lines beside the table are taller than the box.
+        let table = crate::ir::Table::default()
+            .with_grid([Pt(20.0)])
+            .with_rows([crate::ir::Row::default().with_cells([crate::ir::Cell::default()])]);
+        for with_table in [false, true] {
+            let document = document(|style| {
+                let mut blocks = Vec::new();
+                if with_table {
+                    blocks.push(Block::Table(table.clone()));
+                    blocks.push(lines(style, 6, spacing(0.0, 0.0)));
+                }
+                let text_box = text_box(blocks)
+                    .with_fill(Some(officewright_core::Color::rgb(200, 200, 200)))
+                    .with_fit(crate::ir::TextBoxFit::ToText);
+                let object = floating_box(text_box, (100.0, 90.0), (50.0, 40.0));
+                one_section(vec![holding(style, vec![object])])
+            });
+            let (laid, report) = laid(&document, 10);
+            let drawn = drawing(&laid.expect("pages").pages[0]);
+            assert_eq!(drawn[0], "rect 50 40 100 90", "{with_table}: {drawn:?}");
+            assert!(
+                drawn.iter().all(|item| !item.starts_with("clip ")),
+                "{drawn:?}"
+            );
+            assert_eq!(overflows(&report), Vec::<String>::new(), "{with_table}");
+        }
+    }
+
+    #[test]
+    fn text_taller_than_a_box_that_lets_it_run_on_is_drawn_whole() {
+        use crate::ir::TextBoxFit;
+        // Four lines of 20 pt in a filled box of 50 pt: cut off they are drawn in a clip and
+        // reported; running on they are drawn as in a box tall enough.
+        let pages = |height, fit| {
+            let document = document(|style| {
+                let text_box = text_box(vec![lines(style, 4, spacing(0.0, 0.0))])
+                    .with_fill(Some(officewright_core::Color::rgb(200, 200, 200)))
+                    .with_fit(fit);
+                let object = floating_box(text_box, (100.0, height), (50.0, 40.0));
+                one_section(vec![holding(style, vec![object])])
+            });
+            let (laid, report) = laid(&document, 10);
+            let mut drawn = drawing(&laid.expect("pages").pages[0]);
+            let frame = drawn.remove(0);
+            (frame, drawn, overflows(&report).len())
+        };
+        let (frame, whole, reported) = pages(90.0, TextBoxFit::Cut);
+        assert_eq!((frame.as_str(), reported), ("rect 50 40 100 90", 0));
+        let written = "rect 50 40 100 50".to_owned();
+        let running = pages(50.0, TextBoxFit::RunsOn);
+        assert_eq!(running, (written.clone(), whole.clone(), 0));
+        let (frame, cut, reported) = pages(50.0, TextBoxFit::Cut);
+        assert_eq!((frame, cut.len(), reported), (written, whole.len() + 2, 1));
+    }
+
+    #[test]
+    fn a_text_box_whose_insets_leave_no_room_cuts_nothing_off() {
+        // One line of 20 pt in a box of 50 pt; what its insets leave of it, and the clips that
+        // the line is drawn in.
+        for (room, clips) in [(10.0, 1), (0.5, 1), (0.0, 0), (-10.0, 0)] {
+            let document = document(|style| {
+                let insets = crate::ir::Insets::default()
+                    .with_top(Pt(25.0))
+                    .with_bottom(Pt(25.0 - room));
+                let text_box = text_box(vec![lines(style, 1, spacing(0.0, 0.0))]);
+                let text_box = text_box.with_insets(insets);
+                let object = floating_box(text_box, (100.0, 50.0), (50.0, 40.0));
+                one_section(vec![holding(style, vec![object])])
+            });
+            let (laid, report) = laid(&document, 10);
+            let laid = laid.expect("pages");
+            let clip = |item: &&DisplayItem| matches!(item, DisplayItem::PushClip { .. });
+            let found = laid.pages[0].items.iter().filter(clip).count();
+            assert_eq!((found, overflows(&report).len()), (clips, clips), "{room}");
+        }
+    }
+
+    #[test]
+    fn a_text_box_does_not_take_for_cut_off_links_what_is_none_of_its_links() {
+        use crate::ir::{LinkTarget, ObjectContent, Size};
+        let link = || Inline::link_start(LinkTarget::Uri("https://example.com/".to_owned()));
+        // A box of 50 pt in the line, cut off 20 pt above the baseline; the link before it
+        // starts below that.
+        let before = document(|style| {
+            let insets = crate::ir::Insets::default().with_bottom(Pt(20.0));
+            let text_box = text_box(vec![lines(style, 3, spacing(0.0, 0.0))]).with_insets(insets);
+            let object = Inline::Object(crate::ir::InlineObject::new(
+                ObjectContent::text_box(text_box),
+                Size::new(Pt(100.0), Pt(50.0)),
+            ));
+            let text = Inline::text("A", style);
+            let inlines = vec![link(), text, Inline::link_end(), object];
+            let above = lines(style, 3, spacing(0.0, 0.0));
+            one_section(vec![above, holding(style, inlines)])
+        });
+        // Below the cut, a link over a box that is too narrow for one.
+        let narrow = document(|style| {
+            let mut inlines = vec![Inline::text("A", style)];
+            for _ in 0..2 {
+                inlines.push(Inline::line_break(BreakClear::None, style));
+                inlines.push(Inline::text("A", style));
+            }
+            let speck = Inline::Object(crate::ir::InlineObject::new(
+                ObjectContent::text_box(crate::ir::TextBox::new()),
+                Size::new(Pt(0.005), Pt(5.0)),
+            ));
+            inlines.extend([link(), speck, Inline::link_end()]);
+            let text_box = text_box(vec![holding(style, inlines)]);
+            let object = floating_box(text_box, (100.0, 50.0), (50.0, 40.0));
+            one_section(vec![holding(style, vec![object])])
+        });
+        for (name, document) in [("before", before), ("narrow", narrow)] {
+            let (laid, report) = laid(&document, 10);
+            let laid = laid.expect("pages");
+            let link = |item: &DisplayItem| matches!(item, DisplayItem::Link { .. });
+            assert!(laid.pages[0].items.iter().any(link), "{name}");
+            assert_eq!(overflows(&report), [CUT_BOX], "{name}");
+        }
+    }
+
+    #[test]
+    fn each_text_box_that_cuts_text_off_is_reported_and_so_are_the_links_it_cuts_off() {
+        use crate::ir::LinkTarget;
+        // Boxes with room for two lines of 20 pt, each in a paragraph of its own. The link of
+        // the third box is on its second line, that of the fourth on its third, which is cut
+        // off, and that of the fifth across the inset, which leaves 5 pt of it.
+        let document = document(|style| {
+            let linked = |before: usize, after: usize| {
+                let mut inlines = vec![Inline::text("A", style)];
+                for line in 1..=before + after {
+                    inlines.push(Inline::line_break(crate::ir::BreakClear::None, style));
+                    if line == before {
+                        inlines.push(Inline::link_start(LinkTarget::Uri(
+                            "https://example.com/".to_owned(),
+                        )));
+                    }
+                    inlines.push(Inline::text("A", style));
+                    if line == before {
+                        inlines.push(Inline::link_end());
+                    }
+                }
+                Paragraph::new(style)
+                    .with_props(spacing(0.0, 0.0))
+                    .with_inlines(inlines)
+                    .into()
+            };
+            let boxed = |block: Block, height| {
+                let object = floating_box(text_box(vec![block]), (100.0, height), (50.0, 40.0));
+                holding(style, vec![object])
+            };
+            one_section(vec![
+                boxed(lines(style, 3, spacing(0.0, 0.0)), 50.0),
+                boxed(lines(style, 2, spacing(0.0, 0.0)), 50.0),
+                boxed(linked(1, 2), 50.0),
+                boxed(linked(2, 0), 50.0),
+                boxed(linked(2, 0), 55.0),
+                boxed(linked(2, 0), 50.0),
+            ])
+        });
+        let (_, report) = laid(&document, 10);
+        let found: Vec<(String, String)> = report
+            .entries()
+            .iter()
+            .filter(|entry| entry.kind() == ReportKind::Overflow)
+            .map(|entry| (entry.location().to_string(), entry.message().to_owned()))
+            .collect();
+        let at = |block: usize, message: &str| {
+            (format!("sections[0].blocks[{block}]"), message.to_owned())
+        };
+        assert_eq!(
+            found,
+            [
+                at(0, CUT_BOX),
+                at(2, CUT_BOX),
+                at(3, CUT_BOX),
+                at(3, CUT_LINKS),
+                at(4, CUT_BOX),
+                at(5, CUT_BOX),
+                at(5, CUT_LINKS),
+            ]
+        );
     }
 
     #[test]
@@ -22231,7 +22628,8 @@ mod tests {
             let text = Paragraph::new(small)
                 .with_props(spacing(0.0, 0.0))
                 .with_inlines(numbers_in_words(small, 30_000));
-            let text_box = text_box(vec![text.into()]);
+            // Fitted to its text, so that none is cut off.
+            let text_box = text_box(vec![text.into()]).with_fit(crate::ir::TextBoxFit::ToText);
             vec![floating_box(text_box, (260.0, 20.0), (20.0, 20.0))]
         });
         assert_eq!(boxed, ((0..10).collect(), left_out.clone()));

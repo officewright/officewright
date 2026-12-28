@@ -347,7 +347,9 @@ impl<'a> Translator<'a> {
         let in_text_box = std::mem::replace(&mut self.in_text_box, true);
         let inside = text_box.width().unwrap_or_default().0 - insets.left().0 - insets.right().0;
         let outer = std::mem::replace(&mut self.text_width, Pt(inside.max(0.0)));
+        let (gaps, apart) = (self.gaps, self.apart);
         let blocks = self.blocks(text_box.blocks());
+        let fit = text_box_fit(text_box, self.gaps == gaps, self.apart != apart);
         self.text_width = outer;
         self.in_text_box = in_text_box;
         self.path.truncate(depth);
@@ -356,6 +358,7 @@ impl<'a> Translator<'a> {
                 .with_blocks(blocks)
                 .with_insets(insets)
                 .with_anchor(anchor)
+                .with_fit(fit)
                 .with_fill(fill)
                 .with_outline(outline),
         )
@@ -401,9 +404,9 @@ impl<'a> Translator<'a> {
                 "a text box's shadow, reflection, glow, soft edges or 3-D effect (a:effectLst, a:scene3d, a:sp3d, or v:shadow) is not drawn, here and wherever else the document has one",
             ),
             (
-                Once::TextBoxClip,
-                TextBox::clips_overflow,
-                "text taller than a text box that cuts it off at its bottom (vertOverflow clip or ellipsis) runs on past the box, here and wherever else the document has some",
+                Once::TextBoxEllipsis,
+                TextBox::ends_in_ellipsis,
+                "text taller than a text box that ends it in an ellipsis (vertOverflow ellipsis) is cut off at its bottom without one, here and wherever else the document has some",
             ),
         ];
         for (once, has, message) in features {
@@ -817,6 +820,31 @@ fn wrap_side(side: Option<WrapSide>) -> ir::WrapSide {
         Some(WrapSide::Right) => ir::WrapSide::Right,
         Some(WrapSide::Largest) => ir::WrapSide::Largest,
         Some(WrapSide::BothSides) | None => ir::WrapSide::BothSides,
+    }
+}
+
+/// How tall the frame of `text_box` is, whose text is `whole` in the IR or lacks something of
+/// Word's, and may keep `apart` paragraphs that Word joins. Word cuts off or fits the text as it
+/// lays it out itself. Where ours is laid out otherwise, its height says nothing of Word's: the
+/// frame keeps the height written, and no text is cut off. That is so for a chain of boxes,
+/// whose text is all in the first, vertical text, columns, WordArt, text that does not wrap and
+/// paragraphs kept apart; and, for a box fitted to its text, where something is left out or the
+/// box is shaped, since Word keeps the text inside the shape.
+fn text_box_fit(text_box: TextBox<'_>, whole: bool, apart: bool) -> ir::TextBoxFit {
+    let otherwise = apart
+        || !text_box.wraps_text()
+        || text_box.is_linked()
+        || text_box.text_direction() != TextBoxDirection::Horizontal
+        || text_box.columns() > 1
+        || text_box.is_word_art();
+    if otherwise {
+        ir::TextBoxFit::RunsOn
+    } else if !text_box.grows_to_fit() {
+        ir::TextBoxFit::Cut
+    } else if whole && !text_box.is_shaped() {
+        ir::TextBoxFit::ToText
+    } else {
+        ir::TextBoxFit::RunsOn
     }
 }
 

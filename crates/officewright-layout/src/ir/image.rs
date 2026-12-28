@@ -64,7 +64,10 @@ ir_struct! {
         /// The rotation clockwise, in degrees (`a:xfrm`'s `rot` counts 60000 to a degree,
         /// clockwise as in Word, MS-OI29500 2.1.1283 a). A negative value turns
         /// counter-clockwise; nothing brings it within a turn. What the crop leaves is
-        /// mirrored first and turned then, about the centre of the frame.
+        /// mirrored first and turned then, about the centre of the frame. One turned by about a
+        /// quarter takes the room of its turned frame, of the same centre, in its line and from
+        /// the text around it, in Word 2010's mode and later. An EMF or WMF picture is drawn
+        /// upright and not mirrored, and takes the room of its upright frame.
         copy rotation: f64 => with_rotation;
         /// Whether the picture is mirrored left to right.
         copy flip_horizontal: bool => with_flip_horizontal;
@@ -155,6 +158,8 @@ ir_struct! {
         /// (`wps:bodyPr`'s `anchor`; in VML, `v-text-anchor` in the style of the
         /// `v:textbox` or, where Word writes it, of its shape).
         copy anchor: TextBoxAnchor = TextBoxAnchor::Top => with_anchor;
+        /// How tall the frame is, and what becomes of text taller than it.
+        copy fit: TextBoxFit = TextBoxFit::Cut => with_fit;
         /// The colour the box is filled with, behind its text; `None` for none.
         copy fill: Option<Color> = None => with_fill;
         /// The line drawn along the frame, centred on it; `None` for none. Its `space` and
@@ -171,11 +176,37 @@ impl TextBox {
     }
 }
 
+/// How tall the frame of a text box is, and what becomes of text taller than the room inside
+/// its insets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TextBoxFit {
+    /// The frame is as tall as the object that shows the box says, and text taller than the
+    /// room is cut off at the bottom inset. Word's render of
+    /// `word-rules/E-textbox-anchor.docx` (cases 04 to 06) shows that text is cut off,
+    /// though the default of `vertOverflow` is `overflow`, and that the frame is not where;
+    /// that the inset is, not the end of the last whole line, is a hypothesis, and so is that
+    /// a box whose insets leave no room cuts nothing off.
+    #[default]
+    Cut,
+    /// The frame is as tall as the text needs, whatever the object says (`a:spAutoFit`; in
+    /// VML, `mso-fit-shape-to-text` in the style of the `v:textbox`): the text with the
+    /// insets above and below it, which hold the reach of the outline into the frame.
+    /// Word's render of `word-rules/E-textbox-autofit.docx` shows it (cases 01, 02 and 04).
+    /// A box that holds a table, which is not drawn yet, or no paragraph is taken as
+    /// [`RunsOn`](Self::RunsOn).
+    ToText,
+    /// The frame is as tall as the object says, and text taller than the room runs on past
+    /// its bottom. For a box whose text is not laid out here as Word lays it out, such as
+    /// vertical text drawn across or text that Word does not wrap: to cut it off would hide text that Word shows.
+    RunsOn,
+}
+
 /// Where the text of a text box is down the box (ST_TextAnchoringType, without `just` and
-/// `dist`, which the producer passes as `Center` and `Top`). Text taller than the box
-/// starts at its top and runs on past its bottom. Hypotheses until Word renders rule
-/// documents for them: centred text has half the room the text leaves in the box above it,
-/// and bottom text all of it.
+/// `dist`, which the producer passes as `Center` and `Top`). Centred text has half the room
+/// the text leaves in the box above it, and bottom text all of it. Text taller than the room
+/// inside the insets starts at its top with every anchor. Word's render of
+/// `word-rules/E-textbox-anchor.docx` shows all three.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TextBoxAnchor {
@@ -247,7 +278,8 @@ ir_struct! {
         /// The size of its frame (`wp:extent`).
         copy size: Size => with_size;
         /// How far effects such as shadows reach beyond the frame on each side
-        /// (`wp:effectExtent`); the object takes this much more room in the line. Word
+        /// (`wp:effectExtent`), beyond the turned frame of a picture that takes the room of
+        /// that ([`Picture::rotation`]); the object takes this much more room in the line. Word
         /// adds `l`, `r` and `t` at the left, right and top, where the standard says
         /// bottom (MS-OI29500 2.1.1352 a).
         copy effect_extent: Insets => with_effect_extent;
@@ -441,7 +473,8 @@ ir_struct! {
     /// as shares of the frame's width and height from its top left corner. Office reads a
     /// wrapping polygon's points in a space of 21600 by 21600 over the frame (MS-OI29500's
     /// notes on ECMA-376 Part 1, §20.4.2.9 and §20.4.2.14), so that the producer passes
-    /// `x / 21600` and `y / 21600`. A point may lie outside the frame.
+    /// `x / 21600` and `y / 21600`. A point may lie outside the frame. The outline of a picture
+    /// turns as the picture is drawn turned.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct WrapPoint {
         /// Across, 0 at the frame's left edge and 1 at its right.
@@ -668,6 +701,7 @@ no_rules!(
     AnchorHorizontalAlign,
     AnchorVerticalAlign,
     TextBoxAnchor,
+    TextBoxFit,
     Wrap,
     WrapSide
 );
