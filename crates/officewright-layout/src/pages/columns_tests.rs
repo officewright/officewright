@@ -14,19 +14,19 @@ use super::{Page, Paginated, paginate, paginate_wrapping};
 use crate::display::{DisplayItem, LineStyle};
 use crate::fonts::Fonts;
 use crate::ir::{
-    AnchoredObject, Block, Border, BorderSide, BreakClear, Cell, Column, Columns, CompatFlag,
-    CompatMode, Document, DocumentSettings, Field, FieldKind, HorizontalAnchor,
-    HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, Inline, Insets, LineSpacing,
-    Margins, Note, NoteId, NoteKind, NotePosition, NoteProps, NoteSeparators, ObjectContent,
-    PageSetup, Paragraph, ParagraphProps, Picture, PreferredWidth, Row, RunFonts, RunStyle,
-    RunStyleId, Section, SectionStart, Size, Spacing, Table, TableBorders, TableLayout, TableProps,
-    VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
+    AnchoredObject, Block, Border, BorderSide, BreakClear, Cell, Column, Columns, CompatMode,
+    Document, DocumentSettings, Field, FieldKind, HorizontalAnchor, HorizontalPlacement,
+    HorizontalReference, ImageData, ImageFormat, Inline, Insets, LineSpacing, Margins, Note,
+    NoteId, NoteKind, NotePosition, NoteProps, NoteSeparators, ObjectContent, PageSetup, Paragraph,
+    ParagraphProps, Picture, PreferredWidth, Row, RunFonts, RunStyle, RunStyleId, Section,
+    SectionStart, Size, Spacing, Table, TableBorders, TableLayout, TableProps, VerticalAnchor,
+    VerticalPlacement, VerticalReference, Wrap,
 };
 use crate::report::LayoutReport;
 use crate::shape::Shaper;
 use crate::testing::{book, minimal};
 
-fn setup() -> PageSetup {
+pub(super) fn setup() -> PageSetup {
     PageSetup::new(PageSize::new(Pt(300.0), Pt(200.0))).with_margins(
         Margins::default()
             .with_top(Pt(20.0))
@@ -37,7 +37,7 @@ fn setup() -> PageSetup {
 }
 
 /// Exact lines of 20 pt, `before` above and `after` below, without widow control.
-fn spaced(before: f64, after: f64) -> ParagraphProps {
+pub(super) fn spaced(before: f64, after: f64) -> ParagraphProps {
     ParagraphProps::default()
         .with_widow_control(false)
         .with_spacing(
@@ -48,11 +48,11 @@ fn spaced(before: f64, after: f64) -> ParagraphProps {
         )
 }
 
-fn exact() -> ParagraphProps {
+pub(super) fn exact() -> ParagraphProps {
     spaced(0.0, 0.0)
 }
 
-fn paragraph(style: RunStyleId, inlines: Vec<Inline>, props: ParagraphProps) -> Block {
+pub(super) fn paragraph(style: RunStyleId, inlines: Vec<Inline>, props: ParagraphProps) -> Block {
     Paragraph::new(style)
         .with_props(props)
         .with_inlines(inlines)
@@ -60,7 +60,7 @@ fn paragraph(style: RunStyleId, inlines: Vec<Inline>, props: ParagraphProps) -> 
 }
 
 /// A paragraph of `count` lines of `A`.
-fn lines(style: RunStyleId, count: usize, props: ParagraphProps) -> Block {
+pub(super) fn lines(style: RunStyleId, count: usize, props: ParagraphProps) -> Block {
     let mut inlines = Vec::new();
     for line in 0..count {
         if line > 0 {
@@ -72,22 +72,22 @@ fn lines(style: RunStyleId, count: usize, props: ParagraphProps) -> Block {
 }
 
 /// `count` paragraphs of a line.
-fn one_line_each(style: RunStyleId, count: usize) -> Vec<Block> {
+pub(super) fn one_line_each(style: RunStyleId, count: usize) -> Vec<Block> {
     (0..count).map(|_| lines(style, 1, exact())).collect()
 }
 
 /// `count` words `AAAA`, a space between each two.
-fn words(count: usize, style: RunStyleId) -> Inline {
+pub(super) fn words(count: usize, style: RunStyleId) -> Inline {
     Inline::text(vec!["AAAA"; count].join(" "), style)
 }
 
 /// Two columns of 120, 20 apart: from 20 to 140 and from 160 to 280.
-fn two() -> Columns {
+pub(super) fn two() -> Columns {
     Columns::default().with_count(2).with_spacing(Pt(20.0))
 }
 
 /// Columns of the widths `widths`, 20 apart.
-fn wide(widths: &[f64]) -> Columns {
+pub(super) fn wide(widths: &[f64]) -> Columns {
     Columns::default().with_widths(widths.iter().map(|&width| {
         Column::default()
             .with_width(Pt(width))
@@ -97,7 +97,7 @@ fn wide(widths: &[f64]) -> Columns {
 
 /// A document of the test font at 10 pt with the sections `make` gives, in compatibility
 /// mode `mode`.
-fn document_in(
+pub(super) fn document_in(
     mode: CompatMode,
     make: impl FnOnce(RunStyleId, &mut Document) -> Vec<Section>,
 ) -> Document {
@@ -113,7 +113,7 @@ fn document_in(
     document
 }
 
-fn document(make: impl FnOnce(RunStyleId, &mut Document) -> Vec<Section>) -> Document {
+pub(super) fn document(make: impl FnOnce(RunStyleId, &mut Document) -> Vec<Section>) -> Document {
     document_in(CompatMode::Word2013, make)
 }
 
@@ -130,7 +130,7 @@ fn in_columns(columns: Columns, make: impl FnOnce(RunStyleId) -> Vec<Block>) -> 
 
 /// `document` laid out, which must hold what the layout relies on
 /// (`fuzzing::check_pages`), and the messages of the report.
-fn lay(document: &Document) -> (Paginated, Vec<String>) {
+pub(super) fn lay(document: &Document) -> (Paginated, Vec<String>) {
     #[cfg(feature = "fuzzing")]
     crate::fuzzing::check_pages(&book(vec![minimal()]), document, 10_000)
         .expect("pages as they should be");
@@ -139,7 +139,7 @@ fn lay(document: &Document) -> (Paginated, Vec<String>) {
 
 /// [`lay`] for a document whose footnotes go on over pages without text, which
 /// `check_pages` does not count.
-fn lay_unchecked(document: &Document) -> (Paginated, Vec<String>) {
+pub(super) fn lay_unchecked(document: &Document) -> (Paginated, Vec<String>) {
     let book = book(vec![minimal()]);
     let mut fonts = Fonts::new(&book);
     let mut shaper = Shaper::new();
@@ -155,9 +155,9 @@ fn messages(report: &LayoutReport) -> Vec<String> {
 }
 
 /// What is in an area: the parts of paragraphs, each with its lines and its top.
-type Filled = Vec<(usize, Range<usize>, f64)>;
+pub(super) type Filled = Vec<(usize, Range<usize>, f64)>;
 
-fn filled(page: &Page) -> Vec<Filled> {
+pub(super) fn filled(page: &Page) -> Vec<Filled> {
     (0..page.areas.len())
         .map(|area| {
             page.area_fragments(area)
@@ -174,14 +174,14 @@ fn areas(document: &Document) -> Vec<Vec<Filled>> {
 }
 
 /// `count` paragraphs of a line from paragraph `first`, from `top` down.
-fn run_of(first: usize, count: usize, top: f64) -> Filled {
+pub(super) fn run_of(first: usize, count: usize, top: f64) -> Filled {
     (0..count)
         .map(|n| (first + n, 0..1, top + 20.0 * n as f64))
         .collect()
 }
 
 /// The texts `page` draws, each with where it starts.
-fn texts(page: &Page) -> Vec<(String, f64, f64)> {
+pub(super) fn texts(page: &Page) -> Vec<(String, f64, f64)> {
     page.items
         .iter()
         .filter_map(|item| match item {
@@ -691,7 +691,12 @@ fn a_long_paragraph_is_laid_out_again_for_columns_of_another_width_up_to_a_bound
 
 /// A picture of `size` in `document`, `across` from its column's start and at its
 /// paragraph's top, wrapped as `wrap` says.
-fn picture(document: &mut Document, size: (f64, f64), across: f64, wrap: Wrap) -> Inline {
+pub(super) fn picture(
+    document: &mut Document,
+    size: (f64, f64),
+    across: f64,
+    wrap: Wrap,
+) -> Inline {
     let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
     Inline::anchored(
         AnchoredObject::new(
@@ -727,7 +732,7 @@ fn with_picture(size: (f64, f64), across: f64, wrap: Wrap, count: usize) -> Docu
     })
 }
 
-fn pictures(page: &Page) -> Vec<(f64, f64)> {
+pub(super) fn pictures(page: &Page) -> Vec<(f64, f64)> {
     page.items
         .iter()
         .filter_map(|item| match item {
@@ -794,7 +799,7 @@ fn a_floating_object_keeps_text_out_of_the_columns_it_reaches_into() {
 
 /// A table of `rows` rows of one cell of one line over a column 100 pt wide, the first a
 /// header row.
-fn table(style: RunStyleId, rows: usize) -> Block {
+pub(super) fn table(style: RunStyleId, rows: usize) -> Block {
     let row = |n: usize| {
         let text = if n == 0 { "B" } else { "A" };
         Row::default().with_header(n == 0).with_cells(vec![
@@ -1269,7 +1274,7 @@ const LINEAR: std::time::Duration = std::time::Duration::from_secs(10);
 /// A document of Word 2013 and later with the sections `make` gives from the text's style:
 /// its footnotes, whose texts are `notes` lines long each, are under an exact 20 pt line of
 /// the separator, and going on under one of the continuation separator.
-fn with_notes(
+pub(super) fn with_notes(
     notes: &[usize],
     make: impl FnOnce(RunStyleId, &[NoteId]) -> Vec<Section>,
 ) -> Document {
@@ -1295,7 +1300,7 @@ fn with_notes(
 }
 
 /// A line that references `note`, with a custom mark, which draws nothing.
-fn referencing(style: RunStyleId, note: NoteId) -> Block {
+pub(super) fn referencing(style: RunStyleId, note: NoteId) -> Block {
     let inlines = vec![
         Inline::text("A", style),
         Inline::note_reference(note, true, style),
@@ -1304,7 +1309,7 @@ fn referencing(style: RunStyleId, note: NoteId) -> Block {
 }
 
 /// The lines `page` draws, by where they start and end across and where they are down it.
-fn drawn_lines(page: &Page) -> Vec<(f64, f64, f64)> {
+pub(super) fn drawn_lines(page: &Page) -> Vec<(f64, f64, f64)> {
     page.items
         .iter()
         .filter_map(|item| match item {
@@ -1315,14 +1320,14 @@ fn drawn_lines(page: &Page) -> Vec<(f64, f64, f64)> {
 }
 
 /// Where the lines of text `page` draws start, by column and down it.
-fn places(page: &Page) -> Vec<(f64, f64)> {
+pub(super) fn places(page: &Page) -> Vec<(f64, f64)> {
     let mut places: Vec<(f64, f64)> = texts(page).iter().map(|&(_, x, y)| (x, y)).collect();
     places.sort_by(|a, b| a.partial_cmp(b).expect("finite places"));
     places
 }
 
 /// `count` baselines from that of the line whose top is `top`, across at `x`.
-fn down(x: f64, top: f64, count: usize) -> Vec<(f64, f64)> {
+pub(super) fn down(x: f64, top: f64, count: usize) -> Vec<(f64, f64)> {
     (0..count)
         .map(|n| (x, top + 16.0 + 20.0 * n as f64))
         .collect()
@@ -1334,8 +1339,8 @@ const NOTES_APART: &str = "footnotes in columns stand in the column of their ref
 
 #[test]
 fn each_section_in_columns_with_footnotes_is_reported() {
-    // Sections of two lines, each with a note: in two columns, in one, in two, and in two that
-    // a continuous section joins to the next, so that they are laid out in one.
+    // Sections of two lines, each with a note: in two columns, in one, and in two, the last on
+    // the page of the next section.
     let document = with_notes(&[1; 8], |style, notes| {
         let section = |start, columns: Columns, notes: &[NoteId]| {
             let blocks: Vec<Block> = notes.iter().map(|&note| referencing(style, note)).collect();
@@ -1362,7 +1367,7 @@ fn each_section_in_columns_with_footnotes_is_reported() {
         .filter(|entry| entry.message() == NOTES_APART)
         .map(|entry| entry.location().to_string())
         .collect();
-    assert_eq!(places, ["sections[0]", "sections[2]"]);
+    assert_eq!(places, ["sections[0]", "sections[2]", "sections[3]"]);
 }
 
 #[test]
@@ -1643,47 +1648,6 @@ fn a_long_footnote_is_laid_out_again_for_columns_of_another_width_up_to_a_bound(
 }
 
 #[test]
-fn columns_a_continuous_section_follows_are_reported_as_not_balanced() {
-    // A line and a column break, then lines: eight fill the second column of the first page,
-    // and the others are on the next, whose columns Word balances before a continuous
-    // section, as the break is not on it.
-    let report = |after: usize, start, flag: Option<_>| {
-        let mode = flag.unwrap_or(CompatMode::Word2013);
-        let mut settings = DocumentSettings::default().with_compat_mode(mode);
-        if flag.is_some() {
-            let other = CompatFlag::Other("noColumnBalance".to_owned());
-            settings = settings.with_compat_flags([other]);
-        }
-        let mut document = Document::new(settings);
-        let style = document
-            .add_run_style(RunStyle::default().with_fonts(RunFonts::new("Officewright Test")));
-        let mut blocks = vec![broken_line(style, Inline::column_break)];
-        blocks.extend(one_line_each(style, after));
-        document.add_section(
-            Section::new(setup())
-                .with_columns(two())
-                .with_blocks(blocks),
-        );
-        document.add_section(
-            Section::new(setup())
-                .with_start(start)
-                .with_blocks(one_line_each(style, 1)),
-        );
-        let (_, messages) = lay(&document);
-        messages.iter().any(|m| m.contains("not balanced"))
-    };
-    let below = SectionStart::Continuous;
-    assert!(report(10, below, None));
-    assert!(report(10, below, Some(CompatMode::Word2013)));
-    // Before Word 2013 the option against it, one line, a break on the page, another start:
-    // Word balances nothing.
-    assert!(!report(10, below, Some(CompatMode::Word2010)));
-    assert!(!report(9, below, None));
-    assert!(!report(8, below, None));
-    assert!(!report(10, SectionStart::NextPage, None));
-}
-
-#[test]
 fn footnotes_beneath_the_text_of_a_column_are_so_as_its_section_says() {
     // A line and a column break in the first column, then a line that references a note of
     // one line: right below its line, or at the foot of its column.
@@ -1772,7 +1736,7 @@ fn a_page_number_in_a_footnote_that_goes_on_to_another_page_is_reported() {
 }
 
 /// A line that ends in a break.
-fn broken_line(style: RunStyleId, line_end: fn(RunStyleId) -> Inline) -> Block {
+pub(super) fn broken_line(style: RunStyleId, line_end: fn(RunStyleId) -> Inline) -> Block {
     paragraph(
         style,
         vec![Inline::text("A", style), line_end(style)],
@@ -1781,14 +1745,10 @@ fn broken_line(style: RunStyleId, line_end: fn(RunStyleId) -> Inline) -> Block {
 }
 
 #[test]
-fn columns_that_a_continuous_section_break_joins_are_laid_out_in_one() {
+fn a_continuous_section_keeps_its_page_unless_a_break_ends_the_one_before() {
     // Two sections of a line, the first with a break after it where one is given: the width of
-    // the area each paragraph is in, page by page, and what the report says of columns.
-    // `E-rule-cell-width.docx`, `E-columns-fill.docx` and `E-columns-start.docx`.
-    const JOINED: &str = "text in columns that a continuous section break joins to another \
-                          section is laid out in one column";
-    const NEW_PAGE: &str = "a continuous section with another page size or other margins, or \
-                            after columns, starts on a new page";
+    // the area each paragraph is in, page by page (`E-rule-cell-width.docx`,
+    // `E-columns-fill.docx` and `E-columns-start.docx`).
     type End = Option<fn(RunStyleId) -> Inline>;
     let case = |(first, end): (Columns, End), (second, start, page): (Columns, _, PageSetup)| {
         let document = document(|style, _| {
@@ -1805,83 +1765,38 @@ fn columns_that_a_continuous_section_break_joins_are_laid_out_in_one() {
             ]
         });
         let (laid, messages) = lay(&document);
+        assert!(messages.is_empty(), "{messages:?}");
         let width = |page: &Page, area: usize| page.areas[area].body.width.0;
-        let widths: Vec<Vec<f64>> = laid
-            .pages
-            .iter()
-            .map(|page| page.fragments.iter().map(|f| width(page, f.area)).collect())
-            .collect();
-        let said: Vec<&str> = [JOINED, NEW_PAGE]
-            .into_iter()
-            .filter(|said| messages.iter().any(|message| message == said))
-            .collect();
-        (widths, said)
+        let widths = |page: &Page| page.fragments.iter().map(|f| width(page, f.area)).collect();
+        laid.pages.iter().map(widths).collect::<Vec<Vec<f64>>>()
     };
     let one = Columns::default;
     let below = |columns: Columns| (columns, SectionStart::Continuous, setup());
-    let nothing = Vec::<&str>::new;
+    let width = |columns: &Columns| if columns.count() == 1 { 260.0 } else { 120.0 };
     // On the page they share: columns below a section, above one, and both.
-    assert_eq!(
-        case((one(), None), below(one())),
-        (vec![vec![260.0; 2]], nothing())
-    );
-    for (first, second) in [(one(), two()), (two(), one()), (two(), two())] {
-        assert_eq!(
-            case((first, None), below(second)),
-            (vec![vec![260.0; 2]], vec![JOINED])
-        );
+    for (first, second) in [
+        (one(), one()),
+        (one(), two()),
+        (two(), one()),
+        (two(), two()),
+    ] {
+        let widths = vec![width(&first), width(&second)];
+        assert_eq!(case((first, None), below(second)), [widths]);
     }
-    // Not joined: another start, and a page break between the two.
-    let next = (one(), SectionStart::NextPage, setup());
-    assert_eq!(
-        case((two(), None), next),
-        (vec![vec![120.0], vec![260.0]], nothing())
-    );
-    let page_break: End = Some(Inline::page_break);
-    assert_eq!(
-        case((two(), page_break), below(one())),
-        (vec![vec![120.0], vec![260.0]], nothing())
-    );
-    // From the last column, the only one here, a column break starts a page too.
-    for end in [Inline::page_break, Inline::column_break] {
-        assert_eq!(
-            case((one(), Some(end)), below(two())),
-            (vec![vec![260.0], vec![120.0]], nothing())
-        );
-    }
-    // Columns on a page of their own, which other margins start.
+    // Between other margins too.
     let narrower = setup().with_margins(setup().margins().with_left(Pt(40.0)));
     assert_eq!(
         case((one(), None), (two(), SectionStart::Continuous, narrower)),
-        (vec![vec![260.0], vec![110.0]], vec![NEW_PAGE])
+        [[260.0, 110.0]]
     );
-}
-
-#[test]
-fn columns_with_a_column_break_are_laid_out_before_a_continuous_section() {
-    // Two lines with a column break between them, which keeps Word from balancing the columns
-    // (`E-columns-break.docx`, case 02a), then a continuous section, which starts a page: also
-    // one in columns, on a page of its own then.
-    for (columns, width) in [(Columns::default(), 260.0), (two(), 120.0)] {
-        let document = document(|style, _| {
-            let mut broken = vec![broken_line(style, Inline::column_break)];
-            broken.extend(one_line_each(style, 1));
-            vec![
-                Section::new(setup())
-                    .with_columns(two())
-                    .with_blocks(broken),
-                Section::new(setup())
-                    .with_start(SectionStart::Continuous)
-                    .with_columns(columns)
-                    .with_blocks(one_line_each(style, 1)),
-            ]
-        });
-        let (laid, messages) = lay(&document);
-        assert_eq!(laid.pages.len(), 2);
-        assert_eq!(laid.pages[0].areas.len(), 2);
-        assert_eq!(laid.pages[1].areas[0].body.width, Pt(width));
-        assert!(messages.iter().any(|m| m.contains("starts on a new page")));
-        assert!(!messages.iter().any(|m| m.contains("in one column")));
+    // Another start, and a page break between the two.
+    let next = (one(), SectionStart::NextPage, setup());
+    assert_eq!(case((two(), None), next), [[120.0], [260.0]]);
+    let page_break: End = Some(Inline::page_break);
+    assert_eq!(case((two(), page_break), below(one())), [[120.0], [260.0]]);
+    // From the last column, the only one here, a column break starts a page too.
+    for end in [Inline::page_break, Inline::column_break] {
+        assert_eq!(case((one(), Some(end)), below(two())), [[260.0], [120.0]]);
     }
 }
 

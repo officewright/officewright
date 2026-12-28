@@ -32,7 +32,7 @@
 
 use officewright_core::Pt;
 
-use super::{Body, Flowed, Page, PageSink, Pager, Place, Repeats, page_box};
+use super::{Body, Flowed, Page, PageSink, Pager, Place, Repeats};
 use crate::display::{self, DisplayItem, PageBox, Point};
 use crate::edges::put_on_page;
 use crate::error::Result;
@@ -344,12 +344,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         places
     }
 
-    /// The current page's box, by the section it started in, for what is in its current area.
+    /// The current page's box for what is in its current area ([`Pager::box_in`]).
     pub(super) fn current_page_box(&self) -> Option<PageBox> {
         let page = self.pages.last()?;
-        let area = page.areas.last()?;
-        let setup = self.setup_of(page.section);
-        Some(page_box(&setup, page.number).in_column(&area.body))
+        Some(self.box_in(page, page.areas.last()?))
     }
 
     /// Leaves in the text the tables that cannot float with paragraph `index` of `flow`:
@@ -497,15 +495,22 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .pages
             .last()
             .is_some_and(|page| page.under_separator.is_some());
-        if (!self.area_is_empty() || continued) && top < self.cursor - super::EPSILON {
-            self.fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                location,
-                "text above the paragraph that anchors a floating object does not wrap around \
-                 it yet: it runs over or under it"
-                    .to_owned(),
-            );
+        let above = !self.area_is_empty() || self.under().is_some() || continued;
+        if above && top < self.cursor - super::EPSILON {
+            self.report_object_over_text(location);
         }
+    }
+
+    /// Reports, once, that what floats at `location` is over or under text above it on the
+    /// page.
+    pub(super) fn report_object_over_text(&mut self, location: &Location) {
+        self.fonts.report_once(
+            ReportKind::FeatureUnsupported,
+            location,
+            "text above the paragraph that anchors a floating object does not wrap around \
+             it yet: it runs over or under it"
+                .to_owned(),
+        );
     }
 
     /// Moves `prepared`, a floating table that is laid out in the text, to its place across
@@ -627,10 +632,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// Reports, once, a floating table of the header or footer of `page` that its text from
     /// `top` to `bottom`, of the body or its footnotes, runs over.
     pub(super) fn report_over_frame_tables(&mut self, page: &Page, (top, bottom): (f64, f64)) {
+        let across = page.text_sides();
         if let Some(table) = page
             .frame_tables
             .iter()
-            .find(|table| table.band.meets(top, bottom))
+            .find(|table| table.reaches_into(across, (top, bottom)))
         {
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
@@ -641,11 +647,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 }
 
-/// Those of `tables`, floating tables of the header or footer of a page, that reach into
-/// `body`, where its text may run over them: the first [`MAX_EXCLUSIONS`], as many as text
-/// goes around on a page.
+/// Those of `tables`, floating tables of the header or footer of a page, that reach down
+/// into its `body`, where its text may run over them, also that of a section with other side
+/// margins: the first [`MAX_EXCLUSIONS`], as many as text goes around on a page.
 pub(super) fn in_body(tables: Vec<FrameTable>, body: &Body) -> impl Iterator<Item = FrameTable> {
-    let across = (body.left.0, body.left.0 + body.width.0);
+    let across = (f64::NEG_INFINITY, f64::INFINITY);
     let down = (body.top.0, body.bottom.0);
     tables
         .into_iter()

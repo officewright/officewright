@@ -2152,24 +2152,19 @@ fn two() -> Columns {
     Columns::default().with_count(2).with_spacing(Pt(20.0))
 }
 
-/// The widths of the areas of each page of `notes`, and of what the report says of sections
-/// laid out in one column, the place and which it is.
-fn columned(notes: &Notes) -> (Vec<Vec<f64>>, Vec<(String, &'static str)>) {
+/// The widths of the areas of each page of `notes`, and where the report says that a section
+/// is laid out in one column for its endnotes.
+fn columned(notes: &Notes) -> (Vec<Vec<f64>>, Vec<String>) {
+    const NOTED: &str = "text in columns that endnotes follow is laid out in one column, as are \
+                         the endnotes";
     let (laid, report) = notes.laid();
     let widths = |page: &Page| page.areas.iter().map(|area| area.body.width.0).collect();
-    let said = |message: &str| match message {
-        "text in columns that endnotes follow is laid out in one column, as are the endnotes" => {
-            Some("endnotes")
-        }
-        "text in columns that a continuous section break joins to another section is laid out in \
-         one column" => Some("joined"),
-        _ => None,
-    };
     let entries = report.entries().iter();
     (
         laid.pages.iter().map(widths).collect(),
         entries
-            .filter_map(|entry| Some((entry.location().to_string(), said(entry.message())?)))
+            .filter(|entry| entry.message() == NOTED)
+            .map(|entry| entry.location().to_string())
             .collect(),
     )
 }
@@ -2200,28 +2195,26 @@ fn a_section_in_columns_with_endnotes_under_its_text_is_laid_out_in_one() {
         columned(&notes)
     };
     let (columns, one) = (vec![120.0, 120.0], vec![260.0]);
-    let entry = |section: usize, what: &'static str| (format!("sections[{section}]"), what);
     let page = SectionStart::NextPage;
     // Without endnotes, all of them are in columns; with them at the end of the document, all
     // but the last, whose column break starts a page then.
     let (pages, said) = case(NotePosition::DocumentEnd, 0, page);
     assert_eq!(pages, vec![columns.clone(); 3]);
-    assert_eq!(said, []);
+    assert!(said.is_empty(), "{said:?}");
     let (pages, said) = case(NotePosition::DocumentEnd, 2, page);
     assert_eq!(
         pages,
         [columns.clone(), columns.clone(), one.clone(), one.clone()]
     );
-    assert_eq!(said, [entry(2, "endnotes")]);
+    assert_eq!(said, ["sections[2]"]);
     // At the end of their sections, those that reference them.
     let (pages, said) = case(NotePosition::SectionEnd, 2, page);
     assert_eq!(pages, [vec![one.clone(); 4], vec![columns]].concat());
-    assert_eq!(said, [entry(0, "endnotes")]);
-    // What a continuous section break joins is reported besides: the second section goes on
-    // below the first, and the third below the second.
+    assert_eq!(said, ["sections[0]"]);
+    // The second goes on below the first, and the third, in columns, below the second.
     let (pages, said) = case(NotePosition::SectionEnd, 2, SectionStart::Continuous);
-    assert_eq!(pages, vec![one; 4]);
-    assert_eq!(said, [entry(0, "endnotes"), entry(1, "joined")]);
+    assert_eq!(pages, [one.clone(), one, vec![260.0, 120.0, 120.0]]);
+    assert_eq!(said, ["sections[0]"]);
 }
 
 #[test]

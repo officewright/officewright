@@ -1459,7 +1459,7 @@ fn down_from_text(flowed: &crate::pages::Flowed<'_>) -> bool {
 /// - every paragraph has a line, and every line is on exactly one page, in reading order,
 ///   a table's lines being the pieces it is put on pages in, none for one that floats;
 /// - the areas of a page are columns of its sections, inside the page's body down the page,
-///   and are filled in order;
+///   those of a section below the text of the one above it, and are filled in order;
 /// - lines are inside their area down the page, but for a single line that nothing could
 ///   move further, at the top of its area or below its table's header rows repeated
 ///   there, for the room multiple line spacing adds below the text of the last line of a
@@ -1468,7 +1468,7 @@ fn down_from_text(flowed: &crate::pages::Flowed<'_>) -> bool {
 ///   overlap;
 /// - a table's header rows are repeated only at the top of an area, and only above more of
 ///   that table;
-/// - each paragraph is on a page with its section's setup, in the column of its section that
+/// - each paragraph is on a page of its section's size, in the column of its section that
 ///   its area is, and the first paragraph of a section that starts on a new page or in a
 ///   new column starts its page, a page of that section, or its area;
 /// - the lines of a paragraph are laid out for the width of the area they are in, which
@@ -1486,7 +1486,7 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
     let (flow, _) = crate::pages::flow(document, &mut fonts).map_err(|err| err.to_string())?;
     let counts = crate::pages::laid_columns(document, &flow);
     let columned = |index: usize| Some((sections.get(index)?, counts.get(index)?.count));
-    let setup_of = |section: usize| sections.get(section).map(|section| *section.page());
+    let size_of = |section: usize| sections.get(section).map(|section| section.page().size());
     let bound = |lines: usize| lines + 2 * sections.len() + 1;
     let laid = match crate::pages::paginate(document, &mut fonts, &mut shaper, max_pages) {
         Ok(laid) => laid,
@@ -1628,10 +1628,10 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
             let flowed = flow
                 .get(fragment.paragraph)
                 .ok_or_else(|| format!("page {number}: no paragraph {}", fragment.paragraph))?;
-            if setup_of(flowed.section) != setup_of(page.section) {
+            if size_of(flowed.section) != size_of(page.section) {
                 return Err(format!(
                     "page {number} of section {} holds paragraph {} of section {}, of another \
-                     setup",
+                     size",
                     page.section, fragment.paragraph, flowed.section
                 ));
             }
@@ -1809,10 +1809,23 @@ fn areas_problem<'d>(
         {
             return Some(format!("area {index} is outside the body: {area:?}"));
         }
-        // The first column of a section, or the one after the area before.
-        let follows = before.map_or(area.column == 0, |before| {
-            area.column == before.column + 1 && area.body.top == before.body.top
-        });
+        // The first column of a section, below the text of the one above it on the page, or
+        // the one after the area before.
+        let follows = match before {
+            Some(before) if area.column > 0 => {
+                area.section == before.section
+                    && area.column == before.column + 1
+                    && (area.body.top, area.body.bottom) == (before.body.top, before.body.bottom)
+            }
+            Some(before) => {
+                let above = page.fragments.iter().take_while(|above| above.area < index);
+                let ends = above.map(|above| above.top.0 + above.height.0);
+                area.section > before.section
+                    && area.body.top.0 >= ends.fold(before.body.top.0, f64::max) - 1e-6
+                    && area.body.bottom.0 <= before.body.bottom.0
+            }
+            None => area.column == 0,
+        };
         if !follows {
             return Some(format!(
                 "area {index} does not follow the one before: {area:?}"

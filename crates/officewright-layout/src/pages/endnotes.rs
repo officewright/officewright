@@ -63,7 +63,7 @@ use officewright_core::Pt;
 use super::footnotes::{At, MAX_SEPARATORS, NoteLayout, Special, report_separators_left_out};
 use super::{
     Content, EPSILON, Flowed, LINE_KEPT, PARAGRAPH_KEPT, Page, PageSink, Pager, Walk, layout_cost,
-    page_box, report_list_formats, space_laid_above, stack_space, trailing_space,
+    report_list_formats, space_laid_above, stack_space, trailing_space,
 };
 use crate::display::Point;
 use crate::error::Result;
@@ -501,13 +501,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let Some((page, area)) = self
             .pages
             .last()
-            .and_then(|page| Some((page, page.areas.last()?.body)))
+            .and_then(|page| Some((page, page.areas.last()?)))
         else {
             return false;
         };
-        let page_box = page_box(&self.setup_of(page.section), page.number).in_column(&area);
+        let page_box = self.box_in(page, area);
         let origin = Point {
-            x: area.left,
+            x: area.body.left,
             y: Pt(y),
         };
         let lead = laid
@@ -523,7 +523,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let meets = |band: &Exclusion| band.meets(y, y + laid.height);
         let over = self.pages.last().is_some_and(|page| {
             page.exclusions.iter().any(meets)
-                || page.frame_tables.iter().any(|table| meets(&table.band))
+                || page
+                    .frame_tables
+                    .iter()
+                    .any(|table| table.reaches_into(page.text_sides(), (y, y + laid.height)))
         });
         if let Some(first) = laid.first().filter(|_| over) {
             self.fonts.report_once(
@@ -558,7 +561,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .map_or(page.body.bottom.0, |area| area.body.bottom.0);
         let lower = matches!(self.endnote, Some(Endnote::Note { .. }))
             && self.document.settings().compat_mode() >= CompatMode::Word2013
-            && self.area_notes().is_none_or(|notes| notes.room() == 0.0);
+            && self
+                .footnotes
+                .last()
+                .is_none_or(|areas| areas.iter().all(|notes| notes.room() == 0.0));
         match page.under_separator {
             Some(room) if lower => (bottom + room.0).min(page.footer_top.0).max(bottom),
             _ => bottom,
