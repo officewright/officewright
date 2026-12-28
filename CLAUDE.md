@@ -502,8 +502,9 @@ PDF output of officewright text-to-pdf (tests/pdf-output): qpdf --check without 
   needs one, or with its colours and alpha taken apart or decoded, pdftoppm
   shows their colours and transparency, a PNG with every filter type renders the same decoded by officewright as
   unfiltered by poppler, pdfimages takes parts cut out of the PNG and JPEG files back out of the PDF, whose pixels are
-  those of the part and, before a JPEG part's edge, repeat it, the committed fuzz seeds equal images.py's output; the
-  example synthetic's page: qpdf --check,
+  those of the part and, before a JPEG part's edge, repeat it, a PNG and a JPEG file with more than their picture (rows
+  below it, EXIF data, a comment, a thumbnail, bytes after it) leave none of it in the PDF and are drawn as files
+  without it, the committed fuzz seeds equal images.py's output; the example synthetic's page: qpdf --check,
   pdftotext reads every line, pdftoppm shows synthetic italic slanted by a third and synthetic bold bolder; the example
   links' file: qpdf --check, each page's link annotations, the one action the annotations of each target share, and
   the name tree of the named destinations as qpdf --json gives them, every destination pdfinfo -dests lists, with its

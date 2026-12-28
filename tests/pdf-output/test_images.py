@@ -6,6 +6,8 @@ code with it. The images are made by images.py and drawn by the example `images`
   files and plain PNG files passed through, other PNG files with a soft mask;
 - pdftoppm renders every image with its colours where the page puts it, and its
   transparent parts show the green square behind it;
+- what files hold beside their pictures is not in the PDF, packed or unpacked by qpdf, and
+  pdftoppm and pdfimages show the pictures as those of files that hold nothing else;
 - pdfimages takes parts cut out of PNG and JPEG files back out of the PDF: they hold the
   pixels of the part and no others, and pdftoppm shows a part of a JPEG file whole.
 
@@ -59,6 +61,8 @@ COLOURS = {
     "alpha-decoded.png": [],
     "photo.jpg": [],
     "photo-progressive.jpg": [],
+    "hidden.png": [],
+    "hidden.jpg": [],
 }
 
 
@@ -75,6 +79,7 @@ PARTS = {
     "palette-alpha.png": (1, 0, 1, 1),
     "alpha-filtered.png": (5, 7, 50, 41),
     "alpha-decoded.png": (5, 7, 50, 41),
+    "hidden.png": (5, 7, 50, 41),
 }
 
 
@@ -85,6 +90,7 @@ JPEG_PARTS = {
     "ycbcr.jpg": [(9, 1, 6, 5), (0, 0, 7, 8)],
     "photo.jpg": [(21, 9, 30, 27), (16, 16, 16, 16), (40, 30, 21, 15), (0, 0, 5, 5), (31, 31, 1, 1)],
     "photo-progressive.jpg": [(21, 9, 30, 27), (40, 30, 21, 15)],
+    "hidden.jpg": [(21, 9, 30, 27)],
 }
 
 
@@ -187,10 +193,36 @@ class ImagesTest(unittest.TestCase):
                     filtered, decoded = map(cell, names_of_pair)
                     self.assertGreater(len(set(filtered)), 100)
                     self.assertEqual(filtered, decoded)
-            # The six PNG files whose colours PDF takes as they are keep their predictors (rgb,
-            # palette, gray16, gray-key, palette-alpha and filtered), and so do the colours
-            # and the alpha of alpha-filtered; the two that were decoded have none.
-            self.assertEqual(pdf.read_bytes().count(b"/Predictor 15"), 8)
+            # The seven PNG files whose colours PDF takes as they are keep their predictors (rgb,
+            # palette, gray16, gray-key, palette-alpha, filtered and hidden), and so do the
+            # colours and the alpha of alpha-filtered; the two that were decoded have none.
+            self.assertEqual(pdf.read_bytes().count(b"/Predictor 15"), 9)
+
+    def test_what_files_hold_beside_their_pictures_stays_out(self):
+        files = {name: data for name, data, _ in images.samples()}
+        for name, alone in (("hidden.png", "filtered.png"), ("hidden.jpg", "photo-progressive.jpg")):
+            with self.subTest(image=name), tempfile.TemporaryDirectory() as directory:
+                rows, renders = [], []
+                for file in (name, alone):
+                    path = Path(directory) / file
+                    path.write_bytes(files[file])
+                    pdf = path.with_suffix(".pdf")
+                    subprocess.run([os.environ["OW_IMAGES"], str(pdf), str(path)], check=True)
+                    unpacked = path.with_suffix(".unpacked.pdf")
+                    subprocess.run(["qpdf", "--qdf", str(pdf), str(unpacked)], check=True)
+                    for written in (pdf, unpacked):
+                        self.assertNotIn(images.HIDDEN, written.read_bytes())
+                    (Path(directory) / f"{file}-taken").mkdir()
+                    rows.append(extracted(pdf, Path(directory) / f"{file}-taken"))
+                    renders.append(render(pdf))
+                self.assertIn(images.HIDDEN, files[name])
+                self.assertEqual(rows[0], rows[1])
+                self.assertEqual(renders[0], renders[1])
+                if name.endswith(".jpg"):
+                    root = Path(directory) / "file"
+                    pdf = (Path(directory) / name).with_suffix(".pdf")
+                    subprocess.run(["pdfimages", "-j", str(pdf), str(root)], check=True)
+                    self.assertEqual(root.with_name("file-000.jpg").read_bytes(), files[alone])
 
     def test_a_part_of_a_png_file_holds_its_pixels_and_no_others(self):
         for name, data, listed in images.samples():
@@ -233,7 +265,7 @@ class ImagesTest(unittest.TestCase):
                 [(whole, size)], [(cut, cut_size)] = taken["whole"], taken["part"]
                 self.assertEqual(size, cut_size)
                 left, top, width, height = part
-                mcu = 16 if name.startswith("photo") else 8
+                mcu = 16 if name.startswith(("photo", "hidden")) else 8
                 before, above = left % mcu, top % mcu
                 self.assertEqual((len(cut[0]) // size, len(cut)), (before + width, above + height))
                 right, bottom = left + width, top + height
