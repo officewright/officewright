@@ -753,7 +753,7 @@ mod tests {
         // The long paragraph laid out, then measured as a table measures its cells'.
         for measured in [false, true] {
             let mut fonts = Fonts::new(&book);
-            let mut shaper = Shaper::new();
+            let mut shaper = Shaper::at_the_floor();
             let long = Paragraph::new(many).with_inlines([Inline::text("A".repeat(4_100), many)]);
             if measured {
                 content_widths(
