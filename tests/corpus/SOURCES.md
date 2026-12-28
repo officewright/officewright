@@ -1049,26 +1049,35 @@ Numbers read from Microsoft Word's pages, one table for each family of `tools/wo
 `S1.json` to `S8.json`, 10,966 cases. Word 16.0 (build 16.0.17932, Windows 10.0.26300.0
 (26H2), printer Microsoft Print to PDF) rendered the 569 documents on 2026-12-28.
 
-- The documents are those `run.py write` writes, byte for byte; they are not committed.
+- The documents are those `run.py write DIR` writes, byte for byte; they are not committed.
+  The last column is the SHA-256 of the list of a family's documents with their SHA-256:
+  `LC_ALL=C sha256sum S1-*.docx | sha256sum` in DIR.
 - The PDFs are not committed: they hold subsets of Microsoft's fonts. The maintainer keeps
   them.
 - `run.py read` read the numbers from the PDFs. A case has a line of its own, with its
-  parameters and what its family measures on its pages, in points from the top left of the
-  page. Every case stands in two documents, some in a third; where they give other numbers,
-  the line has those of each document under `copies_differ`.
-- 2,687 cases are held out: their line says "held out" in place of the numbers, so that a
-  rule found in a table can be checked on numbers its author has not seen.
+  parameters and what its family measures on its pages: places in points from the top left of
+  the page, and also widths, gaps, page numbers, counts and texts.
+- Every case stands in two documents, some in a third. Numbers within 0.06 of each other
+  count as the same, and within 1 pt the places along a line after its start in family 1 and
+  the right ends of lines in family 8, which drift in the PDF; the line then has the numbers
+  of one document. Where the documents give other numbers, it has those of each under
+  `copies_differ` (26 cases).
+- 2,687 cases are held out: their line says "held out" in place of the numbers, or for 7 of
+  them only that the documents differ (`"copies_differ": true`), so that a rule found in a
+  table can be checked on numbers its author has not seen. For 396 of them another line gives
+  the numbers away: the same case in another group, where the two groups agree in every pair
+  shown (188 in `S6.json`, 181 in `S7.json`, 14 in `S5.json`, 13 in `S2.json`; #940).
 
-| Table | What the family asks | Cases | Held out |
-|-------|----------------------|-------|----------|
-| `S1.json` | the narrowing of the spaces of justified lines | 1993 | 544 |
-| `S2.json` | the pitch of lines: font, size, w:line, space before and after, top margin | 1250 | 266 |
-| `S3.json` | the height of a line that holds a picture or an inline box | 983 | 192 |
-| `S4.json` | the size and the shift of small capitals, superscripts and subscripts | 982 | 202 |
-| `S5.json` | footnotes: whether the line with the reference stays when its note does not fit | 1430 | 385 |
-| `S6.json` | the space between Chinese and Latin text, and hanging punctuation | 1248 | 351 |
-| `S7.json` | the space above the first paragraph of a page, and breaks that start a paragraph | 1523 | 295 |
-| `S8.json` | floating tables and the room beside floating objects | 1557 | 452 |
+| Table | What the family asks | Cases | Held out | SHA-256 of the table | SHA-256 of the documents |
+|-------|----------------------|-------|----------|----------------------|--------------------------|
+| `S1.json` | the narrowing of the spaces of justified lines | 1993 | 544 | 66b88c5acf15d67f0432aa555a0eea9d7eb3f3a48821f4eba6b2b535e432b685 | e0d37a6ba6814ece3d2afd6b9c9135690e29b7da85c4811c95d9ab9c9703beef |
+| `S2.json` | the pitch of lines: font, size, w:line, space before and after, top margin | 1250 | 266 | b79b6d16339f87a1e8d6d51e1501324894e4411c60634c736b205d55bc96fcb5 | a66c2711173bf6c70d3a61ddfef38a25644736c9700ebbedb30db82ddd02b633 |
+| `S3.json` | the height of a line that holds a picture or an inline box | 983 | 192 | f42c1a6a88c78dd872c7604ee9c3b8b3a24e995237de2c201982f778a86324a5 | 99ffc4284b20f46917121e0d1d80dfda4446f9955cfdce14cb95efd9ee344edc |
+| `S4.json` | the size and the shift of small capitals, superscripts and subscripts | 982 | 202 | 701761b88b22fcbe7cc754057da06ee4fdccd6c2b942552b1dbfa789411c2db5 | 9528c18675e76987627b59569dee26210bdfc89e404b21da5302aa9239588ef9 |
+| `S5.json` | footnotes: whether the line with the reference stays when its note does not fit | 1430 | 385 | bbf59281c5b869a3d7f62889a0b2bd4edccf8934539a2fba354be0709c807a14 | dc78e9c6281455d6eeb40df5e84f1d0c71693f37f251f0bafdd1ad778ea3a7cd |
+| `S6.json` | the space between Chinese and Latin text, and hanging punctuation | 1248 | 351 | a1633c3222792ab9b8ede4a66e4de0fcb037ab91ca65e4bd521ac296ea84bf48 | bfed7d60fd0c598ac5c8efe5ed6227115b6b8876b1f2a75a8bf49e555d35397e |
+| `S7.json` | the space above the first paragraph of a page, and breaks that start a paragraph | 1523 | 295 | 38425b0eadbe818e5c3700c13646070f365175cdac8951730d250b3816cfc4a5 | 04545e1a8d1ac982dec65d87a6f80348c589a1455285fec422af2e229de5fb36 |
+| `S8.json` | floating tables and the room beside floating objects | 1557 | 452 | c3a5666d5e1c5e792ac84bd4479b14531a2f628b497017ab303686cf57deadd5 | bcbfb8154814718fa5dc5f64be456ef3c1d49a2a12eef21a89a4bb76a6c3c5eb |
 
 ## External corpora
 

@@ -3,6 +3,7 @@ Word's PDFs and the table of numbers."""
 
 import collections
 import contextlib
+import hashlib
 import io
 import json
 import re
@@ -1315,6 +1316,16 @@ class CommittedTables(unittest.TestCase):
     """The tables of tests/corpus/word-sweep: whole, of the cases the families write today."""
 
     FOLDER = Path(__file__).resolve().parents[1] / "corpus" / "word-sweep"
+    # The rows of SOURCES.md: table, question, cases, held out, SHA-256 of the table and of the
+    # list of the family's documents.
+    ROW = re.compile(r"^\| `S(\d)\.json` \| [^|]+ \| (\d+) \| (\d+) \| (\w{64}) \| (\w{64}) \|$",
+                     re.MULTILINE)
+
+    def recorded(self):
+        text = (self.FOLDER.parent / "SOURCES.md").read_text("utf-8")
+        rows = {int(number): row for number, *row in self.ROW.findall(text)}
+        self.assertEqual(list(rows), list(run.FAMILIES))
+        return rows
 
     def tables(self):
         for number in run.FAMILIES:
@@ -1332,6 +1343,31 @@ class CommittedTables(unittest.TestCase):
             self.assertEqual(table["missing_documents"], [], number)
             self.assertTrue(text == run.table_text(table), number)
 
+    def test_sources_md_has_the_counts_and_the_sha_256_of_every_table(self):
+        # Only the holder of the PDFs can read the tables again, so nothing else would tell a
+        # damaged number.
+        recorded = self.recorded()
+        for number, text, table in self.tables():
+            held_out = sum(row["held_out"] for row in table["cases"].values())
+            self.assertEqual(
+                recorded[number][:3],
+                [str(len(table["cases"])), str(held_out),
+                 hashlib.sha256(text.encode()).hexdigest()], number)
+
+    def test_the_documents_word_rendered_are_those_the_family_writes(self):
+        # A change of what a case writes, its markup or its place in a document, asks for new
+        # documents, Word's PDFs of them and a new table.
+        recorded = self.recorded()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run.write(Path(folder), list(run.FAMILIES)), 0)
+            for number in run.FAMILIES:
+                listed = "".join(
+                    f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+                    for path in sorted(Path(folder).glob(f"S{number}-*.docx"),
+                                       key=lambda path: path.name))
+                self.assertEqual(hashlib.sha256(listed.encode()).hexdigest(),
+                                 recorded[number][3], number)
+
     def test_the_cases_are_those_the_family_writes(self):
         for number, _, table in self.tables():
             placed = sweep.place_cache(number, run.family(number).groups())
@@ -1343,16 +1379,22 @@ class CommittedTables(unittest.TestCase):
                 json.loads(json.dumps(written)))
 
     def test_every_case_has_numbers_and_only_the_held_out_ones_hide_them(self):
-        for _, _, table in self.tables():
+        for number, _, table in self.tables():
+            self.assertEqual(set(table), {"cases", "family", "missing_documents", "word_builds"},
+                             number)
             for label, row in table["cases"].items():
-                self.assertNotIn("errors", row, label)
                 self.assertGreaterEqual(row["copies"], 2, label)
-                self.assertNotEqual("measured" in row, "copies_differ" in row, label)
-                found = row.get("measured", row.get("copies_differ"))
+                answer = "copies_differ" if "copies_differ" in row else "measured"
+                self.assertEqual(set(row), {"copies", "group", "held_out", "params", answer}, label)
                 if row["held_out"]:
-                    self.assertIn(found, ("held out", True), label)
+                    hidden = "held out" if answer == "measured" else True
+                    self.assertIs(type(row[answer]), type(hidden), label)
+                    self.assertEqual(row[answer], hidden, label)
+                elif answer == "measured":
+                    self.assertTrue(row[answer] and isinstance(row[answer], dict), label)
                 else:
-                    self.assertIsInstance(found, dict, label)
+                    self.assertEqual(len(row[answer]), row["copies"], label)
+                    self.assertTrue(all(row[answer].values()), label)
 
     def test_family_2_gives_the_known_height_of_a_line(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:

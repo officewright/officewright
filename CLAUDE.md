@@ -438,7 +438,8 @@ cargo package --list -p officewright-pdf, -font, -layout, -metafile, -cli: no th
 & tests/corpus-tools (Python unittest): committed rule documents and their SOURCES.md rows equal make-rule-docs.py output;
   corpus-import.py refusals; every file in tests/fonts and tests/fonts-word is listed with its SHA-256 in
   THIRD-PARTY-NOTICES.md, and check-test-fonts.sh's pins are its; the symbol, DMAP and subscript fonts are
-  what make-symbol-font.py, make-dmap-font.py and make-subscript-fonts.py write
+  what make-symbol-font.py, make-dmap-font.py and make-subscript-fonts.py write; the tables of tests/corpus/word-sweep
+  have the SHA-256 SOURCES.md gives, and the documents tools/word-sweep writes are still those they were read from
 tests/corpus-tools/poppler (Linux, macOS): fonts corpus-import.py embeds are what poppler draws; the links it reads
   are the ones qpdf's JSON gives
 & tests/corpus-tools/test_make_reference.ps1 (Windows): a Word step that hangs is stopped, checked and never waited on forever
