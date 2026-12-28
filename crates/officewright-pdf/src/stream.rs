@@ -206,6 +206,9 @@ mod tests {
                 assert_eq!(zlib(&data, level, stream.len()).as_ref(), Some(&stream));
                 assert_eq!(zlib(&data, level, usize::MAX), Some(stream.clone()));
                 assert_eq!(zlib(&data, level, stream.len() - 1), None);
+                // Kept, it takes the room of the stream, not that of the buffer it grew in.
+                let kept = Kept::compressed(&data, level, usize::MAX).unwrap();
+                assert!(kept.room() < stream.len() + 64, "{} bytes", kept.room());
             }
         }
     }
