@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 161] = [
+pub const MESSAGES: [(&str, Option<&str>); 162] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -246,9 +246,12 @@ pub const MESSAGES: [(&str, Option<&str>); 161] = [
     ("chapter numbers before page numbers", None),
     ("a page number (w:pgnum) inside a field", None),
     ("is laid out as justified", None),
-    // Not required: links are, but a link to a bookmark the document lacks leads nowhere in
-    // Word either. The entry is the same for a bookmark in content the layout leaves out,
-    // which has an entry of its own.
+    // Links (phase 2, required): `_top`, which Word writes for the top of the document,
+    // needs no bookmark.
+    ("a link to the bookmark \"_top\"", Some("links")),
+    // Not required: a link to another bookmark the document lacks leads nowhere in Word
+    // either. The entry is the same for a bookmark the document has and no page shows, and
+    // such a link is not counted here (#1016).
     ("a link to the bookmark", None),
     // Not required: limits, and markup that is damaged or that Word does not make.
     ("bar tabs of a paragraph are drawn", None),
@@ -669,6 +672,10 @@ mod tests {
             (
                 "a link to the bookmark \"bookmark=id.3dy6vkm\", which no page shows, is left out",
                 Class::NotRequired,
+            ),
+            (
+                "a link to the bookmark \"_top\", which no page shows, is left out",
+                Class::Required("links"),
             ),
             // Markup the translation does not know: possibly text that is lost.
             ("a block-level w:altChunk is left out", Class::Unclassified),
