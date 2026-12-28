@@ -16,8 +16,8 @@ use unicode_script::{Script, UnicodeScript};
 use super::super::{
     Bounds, Drawn, PDF_LIMIT, Painter, SYNTHETIC_BOLD_STROKE, SYNTHETIC_ITALIC_SKEW,
 };
-use super::cut::{Cropped, shape};
-use super::{Notes, Place, Reached, shows};
+use super::cut::{Cropped, Cutter, Left, TooMany, shape};
+use super::{Notes, Place, Reached, Refused, fill_rule, shown_whole, shows};
 use crate::display::{Decoration, decoration};
 use crate::fonts::{Choice, PictureFont};
 use crate::ir::FontDesign;
@@ -42,6 +42,15 @@ const SEEN: f64 = 0.001;
 
 /// Why a text cannot be drawn, for the report.
 type Why = String;
+
+/// What shows of a picture where a text is.
+#[derive(Clone, Copy)]
+struct Shown {
+    /// The box around it.
+    visible: Bounds,
+    /// The same, without an end where the picture ends by itself.
+    cropped: Cropped,
+}
 
 /// A character of a text and where it is, in points along the line from its start.
 struct Letter {
@@ -106,6 +115,8 @@ enum Seen {
     Perhaps,
     /// Some of its ink.
     Ink,
+    /// Maybe a part: a clip that is no upright rectangle runs through its place.
+    Cut,
 }
 
 /// What a text draws, and what the report says of its fonts if it is.
@@ -123,17 +134,17 @@ pub(super) enum Said<'t> {
 }
 
 impl Painter<'_, '_, '_> {
-    /// What each text of `picture` at `place` draws, of which only what is in `visible` shows,
-    /// and what the painter noted of the files of their fonts; or why one that shows cannot be
-    /// drawn. Nothing of it is in the report yet: that is for [`report`](Self::report).
+    /// What each text of `picture` at `place` draws of what `cutter` and the clips it is in leave
+    /// of it, and what the painter noted of the files of their fonts; or why one that shows cannot
+    /// be drawn. Nothing of it is in the report yet: that is for [`report`](Self::report).
     pub(super) fn texts<'t>(
         &mut self,
         picture: &'t Metafile,
         place: &Place,
-        visible: Bounds,
-    ) -> Result<(Vec<Text<'t>>, Notes), Why> {
+        cutter: &mut Cutter<'t>,
+    ) -> Result<(Vec<Text<'t>>, Notes), Refused> {
         let before = std::mem::take(&mut self.notes);
-        let drawn = self.drawn_texts(picture, place, visible);
+        let drawn = self.drawn_texts(picture, place, cutter);
         let noted = std::mem::replace(&mut self.notes, before);
         drawn.map(|drawn| (drawn, noted))
     }
@@ -163,18 +174,30 @@ impl Painter<'_, '_, '_> {
         &mut self,
         picture: &'t Metafile,
         place: &Place,
-        visible: Bounds,
-    ) -> Result<Vec<Text<'t>>, Why> {
-        let shown = (visible, place.cropped(visible));
+        cutter: &mut Cutter<'t>,
+    ) -> Result<Vec<Text<'t>>, Refused> {
         let texts = picture.steps().iter().filter_map(|step| match step {
             Step::Text(text) => Some(&**text),
             _ => None,
         });
-        let mut texts = texts.peekable();
+        let mut after = texts.skip(1);
         let mut all = Vec::new();
         // Where the text before ended.
         let mut end = Ok(None);
-        while let Some(text) = texts.next() {
+        for step in picture.steps() {
+            let text = match step {
+                Step::Text(text) => &**text,
+                Step::PushClip { path, rule, .. } => {
+                    cutter.enter(path, fill_rule(*rule));
+                    continue;
+                }
+                Step::PopClip => {
+                    cutter.leave();
+                    continue;
+                }
+                _ => continue,
+            };
+            let goes_on = after.next().is_some_and(|next| next.follows);
             let at = match end {
                 Ok(at) => at,
                 Err(_) if !text.follows => None,
@@ -188,9 +211,12 @@ impl Painter<'_, '_, '_> {
             let at = at.filter(|_| text.follows).unwrap_or(place.of(text.at));
             let mut drawn = Text::default();
             end = Ok(None);
-            let goes_on = texts.peek().is_some_and(|next| next.follows);
+            let shown = cutter.shown().map(|visible| Shown {
+                visible,
+                cropped: place.cropped(visible),
+            });
             if let Some(lie) = Lie::new(text, place, at).filter(|_| goes_on || shows(text)) {
-                match self.text(text, &lie, shown, &mut drawn) {
+                match self.text(text, &lie, (shown, &mut *cutter), &mut drawn) {
                     // One that does not show takes nothing away, unless another goes on where
                     // it would have ended.
                     Err((why, false)) => end = Err(why),
@@ -204,14 +230,15 @@ impl Painter<'_, '_, '_> {
     }
 
     /// Draws `text` where it lies and says where it ends: at its right end, or at its left one
-    /// when it is placed by the right. Else why it cannot be drawn, and whether it would show.
+    /// when it is placed by the right. Else why it cannot be drawn, and whether it would show;
+    /// `shown` is `None` when the clips it is in leave nothing.
     fn text<'t>(
         &mut self,
         text: &'t metafile::Text,
         lie: &Lie,
-        (visible, cropped): (Bounds, Cropped),
+        (shown, cutter): (Option<Shown>, &mut Cutter<'_>),
         (drawn, said): &mut Text<'t>,
-    ) -> Result<(f64, f64), (Why, bool)> {
+    ) -> Result<(f64, f64), (Refused, bool)> {
         let mut own = Vec::new();
         let (family, design) = family(&text.font);
         let (bold, italic) = (text.font.weight >= BOLD, text.font.italic);
@@ -240,7 +267,6 @@ impl Painter<'_, '_, '_> {
         };
         let low = (left + line.least, baseline - sized.descent);
         let high = (left + line.most, baseline + sized.ascent);
-        let seen = shows(text) && lie.comes_into(low, high, visible);
         let too = |size: &str| {
             let (least, most) = (pdf::Font::MIN_SIZE.0, pdf::Font::MAX_SIZE.0);
             format!("some of it is {size} than fonts of {least} to {most} pt, those of a PDF")
@@ -256,7 +282,14 @@ impl Painter<'_, '_, '_> {
             (None, Some(face)) => face,
             (why, _) => {
                 let why = why.unwrap_or_else(|| "there is no font that can be read".to_owned());
-                return Err((why, seen));
+                let comes = |shown: Shown| lie.comes_into(low, high, shown.visible);
+                let seen = shows(text)
+                    && shown.is_some_and(comes)
+                    && cutter
+                        .left_of(&lie.level(low, high))
+                        .map_err(|why| (why.into(), true))?
+                        != Left::Nothing;
+                return Err((Refused::Text(why), seen));
             }
         };
         let ended = match text.align {
@@ -268,14 +301,19 @@ impl Painter<'_, '_, '_> {
         // Letters that lean, are bold or reach out of their place come farther than the line.
         let out = sized.size * sized.scale.max(1.0);
         let (low_ink, high_ink) = ((low.0 - out, low.1 - out), (high.0 + out, high.1 + out));
-        if !(shows(text) && lie.comes_into(low_ink, high_ink, visible)) {
+        let comes = |shown: &Shown| lie.comes_into(low_ink, high_ink, shown.visible);
+        let Some(shown) = shown.filter(|shown| shows(text) && comes(shown)) else {
             return Ok(ended);
-        }
+        };
         if let Some(color) = text.background {
             let bar = ((left, low.1), (line.length, high.1 - low.1));
-            drawn.extend(lie.bar(bar, visible).map(|bar| Drawn::Fill(bar, color)));
+            let bar = lie.shown_bar(bar, shown.visible, cutter);
+            drawn.extend(
+                bar.map_err(|why| (why, true))?
+                    .map(|bar| Drawn::Fill(bar, color)),
+            );
         }
-        let within = (lie, visible, cropped);
+        let within = (lie, shown, &mut *cutter);
         let glyphs = self.runs(&line, (left, baseline), &sized, within, text.color);
         let glyphs = glyphs.map_err(|why| (why, true))?;
         if !glyphs.is_empty() {
@@ -290,7 +328,9 @@ impl Painter<'_, '_, '_> {
         for (_, which) in lines.into_iter().filter(|(asked, _)| *asked) {
             let (middle, thick) = decoration(face.face(), which, unit);
             let bottom = baseline + middle - thick / 2.0;
-            let bar = lie.bar(((left, bottom), (line.length, thick)), visible);
+            let bar = ((left, bottom), (line.length, thick));
+            let bar = lie.shown_bar(bar, shown.visible, cutter);
+            let bar = bar.map_err(|why| (why, true))?;
             drawn.extend(bar.map(|bar| Drawn::Fill(bar, text.color)));
         }
         Ok(ended)
@@ -484,26 +524,32 @@ impl Painter<'_, '_, '_> {
     }
 
     /// Whether `letter` of `line`, which starts at `start`, shows. Where its font does not say
-    /// where its ink is, the letter's width and the line's height count, as long as what shows
-    /// does not end within that height at the edge of a crop.
+    /// where its ink is, as one with CFF outlines (#997), the letter's width and the line's height
+    /// count, as long as what shows does not end within that height at the edge of a crop or a
+    /// clip: there the letter may be hidden, and the picture is a grey box.
     fn seen(
         &mut self,
         letter: &Letter,
         line: &Line,
         start: (f64, f64),
         sized: &Sized,
-        (lie, visible, cropped): (&Lie, Bounds, Cropped),
-    ) -> Seen {
+        (lie, shown, cutter): (&Lie, Shown, &mut Cutter<'_>),
+    ) -> Result<Seen, TooMany> {
+        let visible = shown.visible;
         let x = start.0 + letter.x;
         let choice = line.faces.get(letter.face);
         let ink = choice.and_then(|choice| self.ink(choice, letter.glyph, sized));
         if let Some(Some((low, high))) = ink {
             let of = |(along, up): (f64, f64)| (x + along, start.1 + up);
-            return if lie.comes_into(of(low), of(high), visible) {
-                Seen::Ink
-            } else {
-                Seen::Nothing
-            };
+            let (low, high) = (of(low), of(high));
+            if !lie.comes_into(low, high, visible) {
+                return Ok(Seen::Nothing);
+            }
+            return Ok(match cutter.left_of(&lie.level(low, high))? {
+                Left::Whole => Seen::Ink,
+                Left::Nothing => Seen::Nothing,
+                Left::Unsure => Seen::Cut,
+            });
         }
         // Most marks are drawn to the left of their place.
         let em = sized.size * sized.scale;
@@ -511,49 +557,57 @@ impl Painter<'_, '_, '_> {
         let low = (x - back, start.1 - sized.descent);
         let high = (x + letter.width, start.1 + sized.ascent);
         if !lie.comes_into(low, high, visible) {
+            return Ok(Seen::Nothing);
+        }
+        let left = cutter.left_of(&lie.level(low, high))?;
+        Ok(if left == Left::Nothing {
             Seen::Nothing
         } else if letter.character.is_whitespace() || ink.is_some() {
             Seen::Blank
-        } else if cropped.holds_height([low, high].map(|(x, _)| {
+        } else if left == Left::Unsure {
+            Seen::Cut
+        } else if shown.cropped.holds_height([low, high].map(|(x, _)| {
             let ends = [low.1 + SEEN, high.1 - SEEN];
             ends.map(|y| lie.of((x, y)))
         })) {
             Seen::Ink
         } else {
             Seen::Perhaps
-        }
+        })
     }
 
     /// The glyphs of `line`, which starts at `start` as `lie` measures, that show, or why they
-    /// cannot be drawn. What a crop hides of a text is not in the PDF: a letter is there, whole
-    /// and with the marks on it, when some of its ink or of theirs shows.
+    /// cannot be drawn. What a crop or a clip hides of a text is not in the PDF: a letter is there,
+    /// whole and with the marks on it, when some of its ink or of theirs shows.
     fn runs(
         &mut self,
         line: &Line,
         start: (f64, f64),
         sized: &Sized,
-        within: (&Lie, Bounds, Cropped),
+        (lie, visible, cutter): (&Lie, Shown, &mut Cutter<'_>),
         color: officewright_core::Color,
-    ) -> Result<Vec<Drawn>, Why> {
-        let (lie, ..) = within;
+    ) -> Result<Vec<Drawn>, Refused> {
         let mut shown = Vec::new();
         // Whether a letter shows, and whether one is hidden.
         let (mut some, mut hidden) = (false, false);
         for letters in line.letters.chunk_by(|_, next| next.is_mark()) {
-            let seen = letters
-                .iter()
-                .map(|letter| self.seen(letter, line, start, sized, within));
-            match seen.max() {
-                Some(Seen::Ink) => some = true,
-                Some(Seen::Blank) => {}
-                Some(Seen::Perhaps) => {
-                    return Err(
+            let mut most = Seen::Nothing;
+            for letter in letters {
+                let within = (lie, visible, &mut *cutter);
+                most = most.max(self.seen(letter, line, start, sized, within)?);
+            }
+            match most {
+                Seen::Ink => some = true,
+                Seen::Blank => {}
+                Seen::Cut => return Err(Refused::Clip),
+                Seen::Perhaps => {
+                    return Err(Refused::Text(
                         "the edge of what shows runs along a line of it whose font does not say \
                          where the ink of its letters is"
                             .to_owned(),
-                    );
+                    ));
                 }
-                _ => {
+                Seen::Nothing => {
                     hidden = true;
                     continue;
                 }
@@ -579,7 +633,7 @@ impl Painter<'_, '_, '_> {
             while let Some(first) = letters.peek().map(|first| first.x) {
                 let Some(font) = self.font(face, choice.typographic_ascent) else {
                     let why = self.notes.entries.last().map(|(_, _, why)| why.clone());
-                    return Err(why.unwrap_or_default());
+                    return Err(Refused::Text(why.unwrap_or_default()));
                 };
                 let (x, y) = lie.of((start.0 + first, start.1));
                 let mut run = pdf::GlyphRun::new(&font, Pt(sized.size), Pt(x), Pt(y))
@@ -665,17 +719,39 @@ impl Lie {
     /// Whether the box from `low` to `high`, along the line and up from it, comes into `bounds`
     /// of the page: when it does so both ways, that of the line and that of the page.
     fn comes_into(&self, low: (f64, f64), high: (f64, f64), bounds: Bounds) -> bool {
-        let (mut turned, mut level) = (Reached::default(), Reached::default());
-        for corner in [low, high, (low.0, high.1), (high.0, low.1)] {
-            turned.add(corner);
-            level.add(self.of(corner));
-        }
+        let mut turned = Reached::default();
+        turned.add(low);
+        turned.add(high);
         let around = self.box_around(bounds);
-        level.comes_within(-SEEN, bounds)
+        self.level(low, high).comes_within(-SEEN, bounds)
             && turned.most.0 >= around.least.0 + SEEN
             && turned.least.0 <= around.most.0 - SEEN
             && turned.most.1 >= around.least.1 + SEEN
             && turned.least.1 <= around.most.1 - SEEN
+    }
+
+    /// The box of the page around that from `low` to `high`, along the line and up from it.
+    fn level(&self, low: (f64, f64), high: (f64, f64)) -> Reached {
+        let mut level = Reached::default();
+        for corner in [low, high, (low.0, high.1), (high.0, low.1)] {
+            level.add(self.of(corner));
+        }
+        level
+    }
+
+    /// [`bar`](Self::bar), or why it is not known what the clips of `cutter` leave of it.
+    fn shown_bar(
+        &self,
+        bar: ((f64, f64), (f64, f64)),
+        visible: Bounds,
+        cutter: &mut Cutter<'_>,
+    ) -> Result<Option<pdf::GraphicsPath>, Refused> {
+        let ((left, bottom), (length, height)) = bar;
+        let reach = self.level((left, bottom), (left + length, bottom + height));
+        match self.bar(bar, visible) {
+            Some(path) => Ok(shown_whole(cutter, &reach)?.then_some(path)),
+            None => Ok(None),
+        }
     }
 
     /// What shows in `visible` of the box from `corner`, `length` along the line and `height`
@@ -1429,6 +1505,246 @@ mod tests {
             hyphen("A\u{AD}", [90, 50]),
             ["text \"A\" 20 at 90 50 [0.0]"]
         );
+    }
+
+    /// The clip to the box from the left and top to the right and bottom, inside those before.
+    fn clip(sides: [i32; 4]) -> Record {
+        (30, sides.to_vec())
+    }
+
+    /// The clip to the triangle of these corners.
+    fn clip_to_triangle([a, b, c]: [[i32; 2]; 3]) -> Vec<Record> {
+        let corners = [(27, a), (54, b), (54, c)].map(|(kind, at)| (kind, at.to_vec()));
+        let mut records = vec![(59, vec![])];
+        records.extend(corners);
+        records.extend([(61, vec![]), (60, vec![]), (67, vec![1])]);
+        records
+    }
+
+    fn save() -> Record {
+        (33, vec![])
+    }
+
+    fn restore() -> Record {
+        (34, vec![-1])
+    }
+
+    /// [`write`], shown in the box `sides` only, that of the text's own record.
+    fn write_in(sides: [i32; 4], text: &str, at: [i32; 2]) -> Record {
+        let (kind, mut record) = write(text, at, &[]);
+        record[11] = 4;
+        record[12..16].copy_from_slice(&sides);
+        (kind, record)
+    }
+
+    /// The texts among these lines, without what comes after their letters.
+    fn texts_of(lines: &[String]) -> Vec<String> {
+        let texts = lines.iter().filter_map(|line| line.strip_prefix("text \""));
+        let texts = texts.filter_map(|text| text.split('"').next());
+        texts.map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_text_that_a_clip_of_the_picture_hides_is_not_in_the_pdf() {
+        let set = [on_the_baseline(), font(PLAIN)].concat();
+        // 12 pt a letter, 14 up from the baseline: in the clip, and beside it to the right and
+        // below.
+        let found = |at| {
+            let parts = [clip([0, 0, 40, 40]), write("A", at, &[])];
+            texts_of(&drawn(&[&set, &parts])).len()
+        };
+        assert_eq!(
+            (found([10, 30]), found([70, 30]), found([10, 80])),
+            (1, 0, 0)
+        );
+        // Its first two letters, the second of which the edge cuts.
+        let parts = [clip([0, 0, 40, 40]), write("AAAA", [20, 30], &[])];
+        assert_eq!(
+            drawn(&[&set, &parts]),
+            [
+                "clip Nonzero 0 60 m 0 100 l 40 100 l 40 60 l h",
+                "text \"AA\" 20 at 20 70 [0.0, 12.0]",
+                "end"
+            ]
+        );
+        // After the clip has ended the same text is there.
+        let hidden = [
+            save(),
+            clip([0, 0, 40, 40]),
+            write("AAA", [60, 80], &[]),
+            restore(),
+        ];
+        assert_eq!(drawn(&[&set, &hidden]), [""; 0]);
+        let after = [write("AAA", [60, 80], &[])];
+        assert_eq!(texts_of(&drawn(&[&set, &hidden, &after])), ["AAA"]);
+    }
+
+    #[test]
+    fn the_box_of_a_text_s_own_record_counts_for_that_text_alone() {
+        let set = [on_the_baseline(), font(PLAIN)].concat();
+        let found = |parts: &[Record]| texts_of(&drawn(&[&set, parts]));
+        let hidden = write_in([0, 0, 10, 10], "AAA", [40, 70]);
+        assert_eq!(found(std::slice::from_ref(&hidden)), [""; 0]);
+        // One before it and one after it.
+        let (first, second) = (write("A", [5, 50], &[]), write("AA", [40, 90], &[]));
+        assert_eq!(found(&[first, hidden, second]), ["A", "AA"]);
+        // The letters in the box, and in a clip that has not ended too.
+        let part = write_in([40, 40, 60, 80], "AAA", [40, 70]);
+        assert_eq!(found(std::slice::from_ref(&part)), ["AA"]);
+        assert_eq!(found(&[clip([0, 0, 50, 90]), part.clone()]), ["A"]);
+        assert_eq!(found(&[clip([0, 0, 40, 90]), part]), [""; 0]);
+    }
+
+    #[test]
+    fn a_text_that_cannot_be_drawn_makes_no_grey_box_where_a_clip_hides_it() {
+        let missing = Asked {
+            family: "Not There",
+            ..PLAIN
+        };
+        let set = [on_the_baseline(), font(missing)].concat();
+        for text in ["AB", "\u{5D0}", "\u{915}"] {
+            for hidden in [
+                vec![
+                    save(),
+                    clip([0, 0, 20, 20]),
+                    write(text, [50, 80], &[]),
+                    restore(),
+                ],
+                vec![write_in([0, 0, 20, 20], text, [50, 80])],
+                // In a clip that leaves nothing, in the box of a triangle beside it, and in that
+                // box but not in the triangle.
+                vec![
+                    save(),
+                    clip([200, 0, 220, 20]),
+                    write(text, [50, 80], &[]),
+                    restore(),
+                ],
+                [
+                    vec![save()],
+                    clip_to_triangle([[0, 0], [40, 0], [0, 40]]),
+                    vec![write(text, [50, 80], &[]), restore()],
+                ]
+                .concat(),
+                [
+                    vec![save()],
+                    clip_to_triangle([[0, 0], [100, 0], [0, 100]]),
+                    vec![write(text, [80, 80], &[]), restore()],
+                ]
+                .concat(),
+            ] {
+                // Nothing of it is in the report, not even its font.
+                assert_eq!(drawn(&[&set, &hidden]), [""; 0], "{text:?}");
+            }
+            // Where some of it would show, it is one.
+            for shown in [
+                vec![clip([0, 0, 55, 90]), write(text, [50, 80], &[])],
+                vec![write_in([0, 0, 55, 90], text, [50, 80])],
+                [
+                    clip_to_triangle([[0, 0], [100, 0], [0, 100]]),
+                    vec![write(text, [40, 50], &[])],
+                ]
+                .concat(),
+            ] {
+                let said = refused(vec![minimal()], &[&set, &shown]);
+                assert!(said.contains("whose text cannot all be drawn"), "{said}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_goes_on_from_one_that_a_clip_hides() {
+        let set = [
+            vec![(18, vec![1]), align(24 | 1), (27, vec![30, 50])],
+            font(PLAIN),
+        ]
+        .concat();
+        let texts = [
+            write_in([0, 0, 10, 10], "AA", [0, 0]),
+            write("A", [0, 0], &[]),
+        ];
+        // The first is 24 pt long.
+        let lines = drawn(&[&set, &texts]);
+        assert_eq!(lines, ["text \"A\" 20 at 54 50 [0.0]"]);
+    }
+
+    #[test]
+    fn the_bars_of_a_text_end_at_the_edges_of_a_clip() {
+        let lined = Asked {
+            flags: [0, 1, 1, 0],
+            ..PLAIN
+        };
+        let set = [vec![align(24)], font(lined)].concat();
+        let bars = |sides| {
+            let parts = [clip(sides), write("AAA", [20, 50], &[])];
+            let mut lines = drawn(&[&set, &parts]);
+            lines.retain(|line| line.starts_with("fill"));
+            lines
+        };
+        // The background is 18 high above the baseline and 5 deep; the lines are 1 thick, one
+        // 2 below the baseline and one 5 above it.
+        assert_eq!(
+            bars([0, 0, 30, 90]),
+            [
+                "fill Nonzero 20 45 10 23 re",
+                "fill Nonzero 20 47 10 1 re",
+                "fill Nonzero 20 54 10 1 re",
+            ]
+        );
+        assert_eq!(
+            bars([0, 0, 30, 48]),
+            ["fill Nonzero 20 52 10 16 re", "fill Nonzero 20 54 10 1 re"]
+        );
+        // Where no letter shows but the background does.
+        assert_eq!(bars([0, 0, 30, 34]), ["fill Nonzero 20 66 10 2 re"]);
+        assert_eq!(bars([0, 0, 10, 90]), [""; 0]);
+    }
+
+    #[test]
+    fn a_letter_at_the_edge_of_a_clip_of_another_form_makes_a_grey_box() {
+        let set = [on_the_baseline(), font(PLAIN)].concat();
+        let corner = clip_to_triangle([[0, 0], [100, 0], [0, 100]]);
+        let parts = |at| [corner.clone(), vec![write("AA", at, &[])]].concat();
+        // The upper left half of the picture: well in it, past its edge, and across it.
+        assert_eq!(texts_of(&drawn(&[&set, &parts([10, 40])])), ["AA"]);
+        assert_eq!(drawn(&[&set, &parts([70, 90])]), [""; 0]);
+        let reason = "with a clip other than an upright rectangle that may cut what they draw";
+        let cut = |parts: &[Record]| refused(vec![minimal()], &[&set, parts]);
+        let said = cut(&parts([45, 50]));
+        assert!(said.contains(reason), "{said}");
+        // So does a background past its edge, where the letters are in it: down to 5 below the
+        // baseline.
+        let bar = [
+            vec![(18, vec![2])],
+            clip_to_triangle([[0, 0], [87, 0], [0, 87]]),
+        ]
+        .concat();
+        assert_eq!(
+            texts_of(&drawn(&[&bar, &set, &[write("AA", [10, 50], &[])]])),
+            ["AA"]
+        );
+        let set = [vec![align(24)], font(PLAIN)].concat();
+        let cut = |parts: &[Record]| refused(vec![minimal()], &[&set, parts]);
+        let said = cut(&[bar, vec![write("AA", [10, 50], &[])]].concat());
+        assert!(said.contains(reason), "{said}");
+    }
+
+    #[test]
+    fn a_clip_along_a_row_in_a_font_without_the_ink_of_its_letters_makes_a_grey_box() {
+        let set = [on_the_baseline(), font(NOTO)].concat();
+        let one = |part: Record| in_noto(&[set.clone(), vec![part]].concat(), square());
+        // The line is about 21 pt high above its baseline and 6 pt below: a box that holds all
+        // of it, one that cuts its foot, and one above it.
+        let (lines, notes, _) = one(write_in([0, 20, 90, 70], "Hg", [10, 50]));
+        assert_eq!(
+            (texts_of(&lines.expect("a drawing")), notes),
+            (vec!["Hg".to_owned()], vec![])
+        );
+        let (lines, notes, _) = one(write_in([0, 20, 90, 51], "Hg", [10, 50]));
+        assert_eq!(lines, None);
+        let why = "the edge of what shows runs along a line of it whose font does not say";
+        assert!(notes.concat().contains(why), "{notes:?}");
+        let (lines, notes, _) = one(write_in([0, 0, 90, 20], "Hg", [10, 50]));
+        assert_eq!((lines, notes), (Some(vec![]), vec![]));
     }
 
     #[test]
