@@ -464,8 +464,9 @@ pub unsafe extern "C" fn ow_pdf_document_set_subset_budget(
 
 /// Writes the document as a PDF file at `path` (UTF-8), replacing any existing file.
 ///
-/// The file is generated in memory first, so a document error never touches `path`;
-/// an I/O error while writing can leave a partial file. Fails with
+/// The file is written as it is made. Of the errors of the document only one that comes when
+/// it is already written can leave a partial file: that the PDF takes over 9,999,999,999
+/// bytes (`OW_STATUS_UNSUPPORTED`). An I/O error can leave one too. Fails with
 /// `OW_STATUS_INVALID_ARGUMENT` if the document has no pages, `OW_STATUS_MALFORMED` if an
 /// embedded font turns out to be damaged when it is reduced to the glyphs the document
 /// uses, `OW_STATUS_LIMIT_EXCEEDED` if decompiling the glyphs the document uses of a CFF

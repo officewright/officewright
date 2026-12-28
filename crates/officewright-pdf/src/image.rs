@@ -652,8 +652,9 @@ impl Image {
     ///
     /// - [`Uncut::Outside`] if it is empty or reaches past the image.
     /// - [`Uncut::Jpeg`] for any part but the whole of a JPEG file that is damaged where the part
-    ///   needs it, or whose components together have more than ten blocks in an MCU, once what
-    ///   divides the blocks of all of them is taken out.
+    ///   needs it, whose components together have more than ten blocks in an MCU, once what
+    ///   divides the blocks of all of them is taken out, or that has several components with
+    ///   one identifier and not all of them in one scan.
     /// - [`Uncut::Allowance`] if cutting it takes more than is left of `allowance`, or the rows
     ///   of the image have more than 4 MiB, or the part of a JPEG file has more than about two
     ///   million blocks of 8 by 8 samples (45 million pixels in colour, or 90 million where four

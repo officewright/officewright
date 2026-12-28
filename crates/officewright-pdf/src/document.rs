@@ -684,8 +684,9 @@ impl Document {
 
     /// Writes the document as a PDF file at `path`, replacing any existing file.
     ///
-    /// The file is written as it is made, so that it takes no memory. A document error
-    /// never touches `path`; an I/O error while writing can leave a partial file.
+    /// The file is written as it is made, so that it is never in memory as a whole. An I/O
+    /// error can leave a partial file, and so can [`Error::TooLarge`] where it shows only once
+    /// the file is written; no other error of the document touches `path`.
     ///
     /// # Errors
     ///

@@ -62,9 +62,10 @@ pub(crate) struct Cut {
 ///
 /// - [`Uncut::Jpeg`] when it is empty or reaches past the image, or the file is damaged where
 ///   the part needs it, or is of a kind that is not read here (arithmetic coding, lossless,
-///   hierarchical, other than 8 bits a sample, or with components that have more than 10
+///   hierarchical, other than 8 bits a sample, with components that have more than 10
 ///   blocks in an MCU together, as those of several scans can, and once what divides the
-///   blocks of all of them is taken out);
+///   blocks of all of them is taken out, or with several components of one identifier that
+///   are not all in one scan);
 /// - [`Uncut::Allowance`] when it is larger than the limits above, or `allowance` is not enough.
 ///   T.81 allows hundreds of scans, and one of a few hundred bytes can go over all blocks, so
 ///   that a small file could take long.
