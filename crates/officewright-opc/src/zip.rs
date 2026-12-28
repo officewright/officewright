@@ -78,12 +78,12 @@ const MAX_DEFLATE_RATIO: u64 = 1032;
 /// count, since the size an entry declares may be a lie.
 const BYTES_PER_BLOCK: usize = 64;
 
-/// The blocks beyond those that the entries of an archive may have together, less than a
-/// second's work. Empty blocks take ten bits each and hold nothing, so without a bound a
-/// file of 20 MB takes 23 s on a fast processor (#968). No entry of 6466 office documents,
-/// those of the test corpora, has more than 2 such blocks, and a writer that flushes its
-/// data after each 20 bytes of a document of 2 MB, with two blocks each time, stays below
-/// the bound too.
+/// The blocks beyond those that the entries of an archive may have together, about a
+/// second's work at most. Empty blocks take ten bits each and hold nothing, so without a
+/// bound a file of 20 MB takes 23 s on a fast processor (#968). No entry of 6466 office
+/// documents, those of the test corpora, has more than 2 such blocks, and a writer that
+/// flushes its data after each 20 bytes of a document of 2 MB, with two blocks each time,
+/// stays below the bound too.
 const EXTRA_BLOCKS: i64 = 1 << 18;
 
 /// A ZIP archive held in memory, with its central directory read and checked.

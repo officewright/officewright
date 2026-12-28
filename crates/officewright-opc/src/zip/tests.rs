@@ -619,19 +619,33 @@ fn counts_the_blocks_that_the_bytes_read_do_not_make_up_for() {
     let archive = open(&zip(&[spaces])).unwrap();
     assert_eq!(archive.entry(0).unwrap().read().unwrap().len(), 64_000);
     assert_eq!(archive.extra_blocks.into_inner(), EXTRA_BLOCKS);
+
+    // 800 in 1,000 bytes, which make up for 15: the bytes that follow, as many in the file
+    // as decompressed, are not read yet.
+    let archive = open(&zip(
+        &[TestEntry::deflated("a", &noise(64_000)).padded(200)],
+    ))
+    .unwrap();
+    assert_eq!(archive.entry(0).unwrap().read().unwrap().len(), 64_000);
+    assert_eq!(archive.extra_blocks.into_inner(), EXTRA_BLOCKS - 785);
+}
+
+/// Bytes that DEFLATE does not make smaller.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 1_u32;
+    std::iter::repeat_with(|| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 24) as u8
+    })
+    .take(len)
+    .collect()
 }
 
 #[test]
 fn reads_many_blocks_that_hold_data() {
     // Each block of random bytes is stored, and holds about 64 KB at most: far fewer
     // blocks than are free.
-    let mut state = 1_u32;
-    let noise: Vec<u8> = std::iter::repeat_with(|| {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (state >> 24) as u8
-    })
-    .take(1 << 20)
-    .collect();
+    let noise = noise(1 << 20);
     let archive = open(&zip(&[TestEntry::deflated("a", &noise)])).unwrap();
     assert!(archive.entry(0).unwrap().read().unwrap() == noise);
     assert_eq!(archive.extra_blocks.into_inner(), EXTRA_BLOCKS);
