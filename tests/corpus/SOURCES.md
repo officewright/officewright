@@ -1051,7 +1051,7 @@ Numbers read from Microsoft Word's pages, one table for each family of `tools/wo
 
 - The documents are those `run.py write DIR` writes, byte for byte; they are not committed.
   The last column is the SHA-256 of the list of a family's documents with their SHA-256:
-  `LC_ALL=C sha256sum S1-*.docx | sha256sum` in DIR.
+  `(export LC_ALL=C; sha256sum S1-*.docx | sha256sum)` in DIR.
 - The PDFs are not committed: they hold subsets of Microsoft's fonts. The maintainer keeps
   them.
 - `run.py read` read the numbers from the PDFs. A case has a line of its own, with its
@@ -1065,8 +1065,9 @@ Numbers read from Microsoft Word's pages, one table for each family of `tools/wo
 - 2,687 cases are held out: their line says "held out" in place of the numbers, or for 7 of
   them only that the documents differ (`"copies_differ": true`), so that a rule found in a
   table can be checked on numbers its author has not seen. For 396 of them another line gives
-  the numbers away: the same case in another group, where the two groups agree in every pair
-  shown (188 in `S6.json`, 181 in `S7.json`, 14 in `S5.json`, 13 in `S2.json`; #940).
+  the numbers away: the same case in another group, where 10 or more pairs of such cases are
+  shown and the two groups agree in all of them (188 in `S6.json`, 181 in `S7.json`, 14 in
+  `S5.json`, 13 in `S2.json`; #940).
 
 | Table | What the family asks | Cases | Held out | SHA-256 of the table | SHA-256 of the documents |
 |-------|----------------------|-------|----------|----------------------|--------------------------|
