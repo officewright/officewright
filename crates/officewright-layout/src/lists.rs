@@ -127,14 +127,24 @@ impl Counters {
                 None => start_of(index),
             },
         };
+        // Whether this is the first item of the list, at whatever level.
+        let first_of_list = sequence.values.iter().all(Option::is_none);
         if let Some(slot) = sequence.values.get_mut(index) {
             *slot = Some(value);
+        }
+        // A list's first item at a deeper level counts every level above it as used once,
+        // whether or not a label shows it: after "a)" at level 2, the next item of level 1
+        // is "B." and that of level 0 "2." (E-list-own-level). That a level skipped later
+        // in the list is not counted so, unless a label shows it, is a hypothesis.
+        if first_of_list {
+            for (above, slot) in sequence.values.iter_mut().enumerate().take(index) {
+                *slot = Some(start_of(above));
+            }
         }
         // A level above that has had no paragraph since it started, and that the label
         // shows, shows its start, and Word counts on from there: after "1.1." with no "1."
         // before it, the next item of the level above is "2." (E-list-level-inherit,
-        // cases 01 to 05). A label that shows only its own level leaves the levels above
-        // as they are; that is a hypothesis, which no reference shows since #292.
+        // cases 01 to 05).
         for piece in &template {
             if let Piece::Level(above) = piece {
                 let above = usize::from(*above);
@@ -446,23 +456,40 @@ mod tests {
             labels(&mut document, &items),
             ["1.1.", "1.2.", "1.2.1.", "2.", "3."]
         );
-        // A label that shows only its own level leaves the levels above unused: after
-        // "a)" at level 2, the first item at level 1 starts at its start. A hypothesis: no
-        // reference shows this order since #292 put case 04 at level 0.
-        let mut document = Document::default();
-        let own = |of: u8, format: NumberFormat| {
-            level(&[LevelTextPart::Placeholder(of), literal(")")], format).with_start(1)
+    }
+
+    #[test]
+    fn a_list_s_first_item_at_a_deeper_level_counts_every_level_above_it() {
+        // Word's render of E-list-own-level: "a)", "B.", "2.", "A." for list A, and "a)",
+        // "2.", "A." for list B.
+        let own = |of: u8, format: NumberFormat, after: &str| {
+            level(&[LevelTextPart::Placeholder(of), literal(after)], format).with_start(1)
         };
-        let levels = [
-            own(0, NumberFormat::Decimal),
-            own(1, NumberFormat::LowerLetter),
-            own(2, NumberFormat::LowerLetter),
-        ];
-        let list = document.add_list(ListDefinition::default().with_levels(levels));
-        let two = document.add_list_instance(ListInstance::new(list));
+        let levels = || {
+            [
+                own(0, NumberFormat::Decimal, "."),
+                own(1, NumberFormat::UpperLetter, "."),
+                own(2, NumberFormat::LowerLetter, ")"),
+            ]
+        };
+        let mut document = Document::default();
+        let a = document.add_list(ListDefinition::default().with_levels(levels()));
+        let a = document.add_list_instance(ListInstance::new(a));
+        let b = document.add_list(ListDefinition::default().with_levels(levels()));
+        let b = document.add_list_instance(ListInstance::new(b));
+        let items = [(a, 2), (a, 1), (a, 0), (a, 1), (b, 2), (b, 0), (b, 1)];
         assert_eq!(
-            labels(&mut document, &[(two, 2), (two, 1), (two, 0)]),
-            ["a)", "a)", "1)"]
+            labels(&mut document, &items),
+            ["a)", "B.", "2.", "A.", "a)", "2.", "A."]
+        );
+        // A level skipped later in the list is not used: after "1." and "a)" at level 2,
+        // the first item of level 1 is "A.". A hypothesis.
+        let mut document = Document::default();
+        let c = document.add_list(ListDefinition::default().with_levels(levels()));
+        let c = document.add_list_instance(ListInstance::new(c));
+        assert_eq!(
+            labels(&mut document, &[(c, 0), (c, 2), (c, 1)]),
+            ["1.", "a)", "A."]
         );
     }
 
@@ -514,9 +541,10 @@ mod tests {
             (one, 2),
         ];
         // Level 1 never starts again; level 2 starts again only after level 0, not after 1.
+        // Level 0 counts as used by the first item, at level 1 (E-list-own-level).
         assert_eq!(
             labels(&mut document, &items),
-            ["a", "i", "1", "b", "i", "c", "ii"]
+            ["a", "i", "2", "b", "i", "c", "ii"]
         );
     }
 
@@ -798,15 +826,17 @@ mod tests {
             only(0, deeper(300), NumberFormat::Decimal),
             ("x".repeat(MAX_LABEL_CHARS), true)
         );
-        // The levels a template shows past the bound are not started either: at level 1,
-        // a template whose "%1" comes after 300 characters leaves level 0 as it was.
+        // The levels a template shows past the bound are not started either: at level 2,
+        // a template whose "%2" comes after 300 characters leaves level 1, skipped after
+        // an item of level 0, as it was.
         let mut document = Document::default();
         let shows_above = [
             literal(&"\u{85}".repeat(300)),
-            LevelTextPart::Placeholder(0),
+            LevelTextPart::Placeholder(1),
         ];
         let list = document.add_list(ListDefinition::default().with_levels([
             level(&[LevelTextPart::Placeholder(0)], NumberFormat::Decimal).with_start(1),
+            level(&[LevelTextPart::Placeholder(1)], NumberFormat::Decimal).with_start(1),
             level(&shows_above, NumberFormat::Decimal).with_start(1),
         ]));
         let one = document.add_list_instance(ListInstance::new(list));
@@ -822,8 +852,9 @@ mod tests {
                 .unwrap()
                 .text
         };
-        assert_eq!(label(1), "");
         assert_eq!(label(0), "1");
+        assert_eq!(label(2), "");
+        assert_eq!(label(1), "1");
     }
 
     #[test]
