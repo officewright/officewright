@@ -369,9 +369,10 @@ impl ImageAllowance {
     /// touched.
     const TIMES: usize = 4;
 
-    /// The pixels of a document. Drawings of a few lines at 600 dpi and scans in black and
-    /// white have a hundred and more for each byte of their files, and a report has dozens of
-    /// them, which take a third of this. All of it takes about ten seconds.
+    /// The pixels of a document, as [`Header::work`] counts them. Drawings of a few lines at
+    /// 600 dpi and scans in black and white have a hundred and more for each byte of their
+    /// files, and a report has dozens of them, which take a third of this. All of it takes
+    /// ten to twenty seconds, with what the files' bytes allow beside it.
     const PIXELS: u64 = 1 << 30;
 
     /// How many pixels for each byte of its file's data an image may have before the
@@ -387,7 +388,7 @@ impl ImageAllowance {
     }
 
     /// Takes the `pixels` of an image whose file has `compressed` bytes of data, which are
-    /// to be taken apart.
+    /// to be taken apart, as [`Header::work`] counts them.
     fn work(&mut self, pixels: u64, compressed: usize) -> std::result::Result<(), Problem> {
         let compressed = u64::try_from(compressed).unwrap_or(u64::MAX);
         let over = pixels.saturating_sub(compressed.saturating_mul(Self::PIXELS_PER_BYTE));
@@ -1328,6 +1329,17 @@ impl Header {
         }
     }
 
+    /// The work of taking the image apart, in pixels of about the same time: a pixel of the
+    /// slowest kinds takes four times as long as one of the others. That is measured: 4 to 13
+    /// ns with at most 8 bits a sample and without interlacing, and up to 29 ns for 16 bits,
+    /// interlaced. Interlaced grey is as fast as grey that is not.
+    fn work(self) -> u64 {
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        let interlaced = self.interlaced && self.color_type != 0;
+        let times = (1 + u64::from(interlaced)) * (1 + u64::from(self.bits == 16));
+        pixels.saturating_mul(times)
+    }
+
     /// The bytes of a row of `width` pixels, without its filter byte.
     fn row_bytes(self, width: u64) -> u64 {
         (width * self.channels() * u64::from(self.bits)).div_ceil(8)
@@ -1543,7 +1555,7 @@ fn read_png(
         if pixels.saturating_mul(color + alpha) > MAX_PNG_DATA {
             return Err(Problem::TooLarge);
         }
-        allowance.work(pixels, compressed.len())?;
+        allowance.work(header.work(), compressed.len())?;
     }
     let rows = inflate(&compressed, size)?;
     check_filters(header, &rows)?;
@@ -3289,7 +3301,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_document_has_the_pixels_of_dozens_of_large_drawings_and_no_more_than_a_gigabyte() {
+    fn a_document_has_the_pixels_of_dozens_of_large_drawings_and_no_more_than_2_to_the_30() {
         // 28 pages of 5100 by 6600 pixels in black and white, scanned at 600 dpi: 300 KB each.
         let mut allowance = ImageAllowance::default();
         for _ in 0..28 {
@@ -3311,6 +3323,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pixel_counts_by_how_long_it_takes() {
+        // Interlaced pictures but grey ones take about twice as long, and so do 16 bits.
+        for (color_type, bits, interlaced, times) in [
+            (0, 1, false, 1),
+            (0, 1, true, 1),
+            (0, 8, true, 1),
+            (0, 16, false, 2),
+            (0, 16, true, 2),
+            (2, 8, false, 1),
+            (2, 8, true, 2),
+            (2, 16, false, 2),
+            (2, 16, true, 4),
+            (3, 1, false, 1),
+            (3, 8, true, 2),
+            (4, 8, true, 2),
+            (4, 16, true, 4),
+            (6, 8, false, 1),
+            (6, 8, true, 2),
+            (6, 16, false, 2),
+            (6, 16, true, 4),
+        ] {
+            let header = Header {
+                width: 5,
+                height: 3,
+                bits,
+                color_type,
+                interlaced,
+            };
+            assert_eq!(header.work(), 15 * times, "{header:?}");
+        }
+        // It is this that the allowance counts, but for 64 for each byte of the file's data:
+        // 40 000 pixels of 16 bits, interlaced.
+        let mut png = Png::new(200, 200, 6, 16);
+        png.pixels.fill(vec![7; 4]);
+        (png.interlaced, png.filter) = (true, 0);
+        let file = png.encode();
+        let mut allowance = ImageAllowance::default();
+        Image::from_bytes_within(file.clone(), &mut allowance).unwrap();
+        let free = 160_000 - (ImageAllowance::PIXELS - allowance.pixels);
+        assert!(free % 64 == 0 && free / 64 < file.len() as u64, "{free}");
+    }
+
+    #[test]
     fn the_pixels_taken_apart_count_against_the_allowance() {
         // 90000 pixels of one colour, in files of a few hundred bytes.
         let image = |color_type: u8, interlaced: bool, transparency: Option<Vec<u8>>| {
@@ -3321,18 +3376,19 @@ pub(crate) mod tests {
             png.encode()
         };
         let mut allowance = ImageAllowance::default();
-        // An alpha channel, interlacing, and an alpha for each index or a transparent colour.
-        for file in [
-            image(6, false, None),
-            image(2, true, None),
-            image(3, false, Some(vec![128])),
-            image(0, false, Some(vec![1, 1])),
+        // An alpha channel, interlacing, whose pixels count twice, and an alpha for each index
+        // or a transparent colour.
+        for (file, pixels) in [
+            (image(6, false, None), 90_000),
+            (image(2, true, None), 180_000),
+            (image(3, false, Some(vec![128])), 90_000),
+            (image(0, false, Some(vec![1, 1])), 90_000),
         ] {
             allowance.pixels = ImageAllowance::PIXELS;
             Image::from_bytes_within(file.clone(), &mut allowance).unwrap();
             let taken = ImageAllowance::PIXELS - allowance.pixels;
             // All but 64 for each byte of the file's data.
-            let free = 90_000 - taken;
+            let free = pixels - taken;
             assert!(free % 64 == 0 && free / 64 < file.len() as u64, "{free}");
             assert!(taken > 10_000, "{taken}");
             allowance.pixels = 2 * taken - 1;
