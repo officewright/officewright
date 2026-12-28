@@ -196,9 +196,18 @@ pub(crate) struct Line {
     pub(crate) objects: Vec<(Pt, Pt)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread asked a line for its room down the page
+    /// ([`Line::advance`]): for the tests of what laying out over pages costs.
+    pub(crate) static ADVANCED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Line {
     /// How far down the page the line takes room: its height, and the room above it.
     pub(crate) fn advance(&self) -> f64 {
+        #[cfg(test)]
+        ADVANCED.with(|advanced| advanced.set(advanced.get() + 1));
         self.above.0 + self.height.0
     }
 
