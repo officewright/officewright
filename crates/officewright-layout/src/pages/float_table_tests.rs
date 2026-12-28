@@ -2233,3 +2233,57 @@ fn spaces_past_the_edge_of_the_page_are_not_text_past_it() {
         vec![cell_row(40.0, vec![spaces])]
     }));
 }
+
+#[test]
+fn a_clip_hides_only_what_it_keeps_on_the_page_and_only_until_it_ends() {
+    // A table wider than the page at its left edge: its second column ends past it, its
+    // third starts past it, and its first is on the page.
+    let wide = |rows: fn(RunStyleId) -> Vec<Row>| {
+        let document = document(CompatMode::Word2013, |style| {
+            let table = table_of(rows(style), 460.0, Some(on_page(0.0, 50.0))).with_grid([
+                Pt(100.0),
+                Pt(300.0),
+                Pt(60.0),
+            ]);
+            headed(style, vec![table.into(), line(style, "H")])
+        });
+        let (_, report) = lay(&document);
+        report
+            .entries()
+            .iter()
+            .any(|entry| entry.message() == PAST_THE_PAGE)
+    };
+    // A cell past the edge that its row of exact height cuts: the clip is off the page too.
+    assert!(wide(|style| {
+        let empty = || Cell::default().with_blocks([line(style, "")]);
+        let cut = Cell::default().with_blocks((0..3).map(|_| line(style, "T")));
+        vec![
+            Row::default()
+                .with_height(RowHeight::Exact(Pt(20.0)))
+                .with_cells([empty(), empty(), cut]),
+        ]
+    }));
+    // A cell on the page that its row cuts, and after it text past the edge that nothing
+    // cuts.
+    assert!(wide(|style| {
+        let empty = || Cell::default().with_blocks([line(style, "")]);
+        let cut = Cell::default().with_blocks((0..3).map(|_| line(style, "T")));
+        let far = Cell::default().with_blocks([line(style, "T")]);
+        vec![
+            Row::default()
+                .with_height(RowHeight::Exact(Pt(20.0)))
+                .with_cells([cut, empty(), empty()]),
+            Row::default().with_cells([empty(), empty(), far]),
+        ]
+    }));
+}
+
+#[test]
+fn a_picture_past_the_bottom_of_a_floating_table_on_the_page_is_reported() {
+    // The row ends at the bottom of the page of 200 pt, and its picture, drawn whole, is
+    // 30 pt taller than the row.
+    assert!(past_in_a_header(
+        (100.0, on_page(30.0, 160.0)),
+        |document, style| { vec![cell_row(40.0, vec![picture(document, style, (20.0, 70.0))])] }
+    ));
+}
