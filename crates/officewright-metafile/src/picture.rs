@@ -4,7 +4,7 @@ use std::sync::Arc;
 use officewright_core::Color;
 
 use crate::geometry::Rect;
-use crate::{Error, Limits, Path, Point, Result, emf, wmf};
+use crate::{Error, Limits, Path, Point, Result, Text, emf, wmf};
 
 /// What an EMF or WMF picture draws.
 ///
@@ -81,16 +81,17 @@ impl Metafile {
         // The boxes of the clips in effect, each inside the one before.
         let mut clips: Vec<Rect> = Vec::new();
         for step in &self.steps {
-            let (path, reach) = match step {
-                Step::Fill { path, .. } => (path, 0.0),
-                Step::Stroke { path, pen } => (path, pen.width / 2.0),
-                Step::PushClip { path, .. } => (&**path, 0.0),
+            let around = |path: &Path| path.bounds().unwrap_or_default();
+            let mut area = match step {
+                Step::Fill { path, .. } => around(path),
+                Step::Stroke { path, pen } => around(path).widened(pen.width / 2.0),
+                Step::PushClip { path, .. } => around(path),
+                Step::Text(text) => text.bounds(),
                 Step::PopClip => {
                     clips.pop();
                     continue;
                 }
             };
-            let mut area = path.bounds().unwrap_or_default().widened(reach);
             if let Some(&clip) = clips.last() {
                 area = area.intersection(clip);
             }
@@ -106,6 +107,9 @@ impl Metafile {
             match step {
                 Step::Fill { path, .. } | Step::Stroke { path, .. } => *path = moved(path),
                 Step::PushClip { path, .. } => *path = Arc::new(moved(path)),
+                Step::Text(text) => {
+                    text.at = Point::new(text.at.x - frame.left, text.at.y - frame.top);
+                }
                 Step::PopClip => {}
             }
         }
@@ -136,6 +140,8 @@ pub enum Step {
         /// How it looks.
         pen: Pen,
     },
+    /// Draws a line of text.
+    Text(Box<Text>),
     /// Draws the steps up to the matching [`Step::PopClip`] inside a path only.
     #[non_exhaustive]
     PushClip {
@@ -209,7 +215,7 @@ pub enum LineJoin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Omission {
-    /// Text, which is left out.
+    /// Text that cannot be read, or that is mirrored or part of a path, which is left out.
     Text,
     /// Bitmaps, which are left out.
     Bitmaps,
@@ -233,7 +239,7 @@ pub enum Omission {
 impl std::fmt::Display for Omission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Text => "text",
+            Self::Text => "some text",
             Self::Bitmaps => "bitmaps",
             Self::Patterns => "hatched and patterned fills",
             Self::Gradients => "colour gradients",

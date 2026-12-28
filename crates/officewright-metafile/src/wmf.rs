@@ -3,12 +3,14 @@
 use std::collections::BTreeSet;
 
 use crate::bytes::Fields;
+use crate::codepage::decode;
 use crate::dc::{
     Arcs, Brush, Dc, MapMode, Object, PenObject, TRANSPARENT, color, draws_without_source,
     map_mode, point, points, restored,
 };
 use crate::geometry::Rect;
 use crate::picture::{FillRule, Omission};
+use crate::text::{Alignment, FontObject, Written};
 use crate::{Error, Limits, Metafile, Point, Result, emf};
 
 /// The first bytes of the header that places a picture (META_PLACEABLE).
@@ -357,6 +359,13 @@ impl Player<'_> {
                 }
             }
             // What drawing looks like.
+            0x0108 => dc.state.spacing.0 = field!(fields.i16()).into(),
+            0x012E => dc.state.alignment = Alignment(field!(fields.u16()).into()),
+            0x0209 => dc.state.text_color = field!(color(&mut fields)),
+            0x020A => {
+                let [spaces, extra] = field!(numbers(&mut fields));
+                dc.state.spacing.1 = if spaces > 0.0 { extra / spaces } else { 0.0 };
+            }
             0x0102 => dc.state.opaque = u32::from(field!(fields.u16())) != TRANSPARENT,
             0x0104 => dc.state.mix = field!(fields.u16()).into(),
             0x0106 => {
@@ -389,7 +398,16 @@ impl Player<'_> {
                 self.objects.add(Object::Brush(brush));
             }
             0x0142 | 0x01F9 => self.objects.add(Object::Brush(Brush::Pattern)),
-            0x02FB | 0x00F7 => self.objects.add(Object::Other),
+            0x02FB => {
+                let font = FontObject::read(&mut fields, true, |fields| {
+                    let name = fields.take(fields.left().min(32))?;
+                    let name = name.split(|&byte| byte == 0).next()?;
+                    // In the code page of the machine that wrote it, taken as Western.
+                    decode(name, 0)
+                });
+                self.objects.add(Object::Font(field!(font)));
+            }
+            0x00F7 => self.objects.add(Object::Other),
             0x06FF => self.objects.add(Object::Region),
             // Lines and shapes.
             0x0213 => dc.draw_to(&[field!(reversed(&mut fields))], false)?,
@@ -473,27 +491,42 @@ impl Player<'_> {
                 dc.pattern(beside(field!(reversed(&mut fields)), size), operation)?;
             }
             0x0D33 | 0x0F43 => dc.omit(Omission::Bitmaps),
-            // Text, of which only the box behind it is drawn.
+            // Text.
             0x0521 => {
-                if field!(fields.u16()) > 0 {
-                    dc.omit(Omission::Text);
-                }
+                let count = usize::from(field!(fields.u16()));
+                let bytes = field!(fields.take(count));
+                fields.take(count % 2);
+                let at = field!(reversed(&mut fields));
+                write(dc, at, bytes, Vec::new(), 0, None)?;
             }
             0x0A32 => {
-                field!(fields.take(4)); // where the text stands
-                let count = field!(fields.u16());
-                if field!(fields.u16()) & 2 != 0 {
+                let at = field!(reversed(&mut fields));
+                let count = usize::from(field!(fields.u16()));
+                let options = field!(fields.u16());
+                let mut rect = None;
+                if options & (OPAQUE | CLIPPED) != 0 {
                     let [left, top, right, bottom] = field!(numbers(&mut fields));
-                    dc.fill_background(Rect::new(left, top, right, bottom))?;
+                    rect = Some(Rect::new(left, top, right, bottom));
                 }
-                if count > 0 {
-                    dc.omit(Omission::Text);
+                let bytes = field!(fields.take(count));
+                fields.take(count % 2);
+                // Distances that are not there, or not whole, are left to the font.
+                let advances: Vec<f64> = std::iter::from_fn(|| fields.i16().map(f64::from))
+                    .take(count)
+                    .collect();
+                let advances = if advances.len() == count {
+                    advances
+                } else {
+                    Vec::new()
+                };
+                if let Some(rect) = rect.filter(|_| options & OPAQUE != 0) {
+                    dc.fill_background(rect)?;
                 }
+                write(dc, at, bytes, advances, options, rect)?;
             }
-            // What changes nothing here: settings of texts, bitmaps and palettes, and
+            // What changes nothing here: settings of bitmaps and palettes, and
             // messages to a printer.
-            0x0035 | 0x0037 | 0x0105 | 0x0107 | 0x0108 | 0x012E | 0x0139 | 0x0209 | 0x020A
-            | 0x0231 | 0x0234 | 0x0436 | 0x0626 => {}
+            0x0035 | 0x0037 | 0x0105 | 0x0107 | 0x0139 | 0x0231 | 0x0234 | 0x0436 | 0x0626 => {}
             0x0149 => {
                 if field!(fields.u16()) & 1 != 0 {
                     dc.omit(Omission::Other);
@@ -504,6 +537,37 @@ impl Player<'_> {
         }
         Ok(Some(()))
     }
+}
+
+/// Options of a text ([MS-WMF] 2.1.2.2, ExtTextOutOptions).
+const OPAQUE: u16 = 2;
+const CLIPPED: u16 = 4;
+const GLYPH_INDEX: u16 = 0x10;
+const RIGHT_TO_LEFT: u16 = 0x80;
+
+/// Draws the text `bytes`, inside `rect` when its options say so.
+fn write(
+    dc: &mut Dc<'_>,
+    at: Point,
+    bytes: &[u8],
+    advances: Vec<f64>,
+    options: u16,
+    rect: Option<Rect>,
+) -> Result<()> {
+    dc.count_characters(bytes.len())?;
+    let text = decode(bytes, dc.state.font.charset).filter(|_| options & GLYPH_INDEX == 0);
+    let Some(text) = text else {
+        dc.omit(Omission::Text);
+        return Ok(());
+    };
+    let written = Written {
+        at,
+        text,
+        advances,
+        right_to_left: options & RIGHT_TO_LEFT != 0,
+        advanced: false,
+    };
+    dc.write(written, rect.filter(|_| options & CLIPPED != 0))
 }
 
 fn numbers<const N: usize>(fields: &mut Fields<'_>) -> Option<[f64; N]> {
