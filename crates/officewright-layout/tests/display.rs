@@ -62,6 +62,17 @@ fn dims(item: &str) -> (i64, i64) {
     pair(size, 'x')
 }
 
+/// The size of a glyph run of the dump, the second word before its place `@X,Y`.
+fn glyph_size(item: &str) -> TestResult<i64> {
+    let words: Vec<&str> = item.split(' ').collect();
+    let place = words.iter().position(|word| word.starts_with('@'));
+    let size = place
+        .and_then(|place| place.checked_sub(2))
+        .and_then(|size| words.get(size))
+        .ok_or_else(|| format!("no size in {item}"))?;
+    Ok(size.parse()?)
+}
+
 /// The ends `X,Y X,Y` of a line of the dump.
 fn ends(item: &str) -> ((i64, i64), (i64, i64)) {
     let mut words = item.split(' ').skip(1);
@@ -651,9 +662,11 @@ const WORD_SHIFTS: [(&str, f64, i64, i64); 25] = [
     ("Liberation Sans", 14.0, 10, 2),
 ];
 
-/// Subscripts of `E-subscript-drop.docx` and how far Word drops them, in half points, where
-/// whole half points of the face's own descents, without Word's dots, miss.
-const WORD_DROPS: [(&str, f64, i64); 8] = [
+/// Subscripts of `E-subscript-drop.docx` and how far Word drops them, in half points: in
+/// Carlito and Liberation Sans where whole half points of the face's own descents, without
+/// Word's dots, miss; in Noto Sans, whose `OS/2` subscript offset, 75 units of 1000, holds
+/// its subscripts higher than their descent would.
+const WORD_DROPS: [(&str, f64, i64); 15] = [
     ("Carlito", 27.0, 5),
     ("Carlito", 30.0, 5),
     ("Carlito", 40.0, 7),
@@ -662,11 +675,37 @@ const WORD_DROPS: [(&str, f64, i64); 8] = [
     ("Liberation Sans", 27.0, 5),
     ("Liberation Sans", 45.0, 7),
     ("Liberation Sans", 72.0, 10),
+    ("Noto Sans", 12.0, 2),
+    ("Noto Sans", 20.0, 3),
+    ("Noto Sans", 24.0, 4),
+    ("Noto Sans", 33.0, 5),
+    ("Noto Sans", 40.0, 6),
+    ("Noto Sans", 48.0, 7),
+    ("Noto Sans", 72.0, 11),
+];
+
+/// The size Word draws a subscript at, in half points, for fonts whose `OS/2` script size
+/// is 1331 units of 2048 (Carlito, for Calibri, and Liberation Sans) and 600 of 1000 (Noto
+/// Sans), in `E-subscript-drop.docx`.
+const WORD_SCRIPT_SIZES: [(&str, f64, i64); 13] = [
+    ("Carlito", 24.0, 31),
+    ("Carlito", 25.0, 32),
+    ("Carlito", 35.0, 45),
+    ("Carlito", 72.0, 94),
+    ("Liberation Sans", 25.0, 32),
+    ("Liberation Sans", 35.0, 45),
+    ("Liberation Sans", 48.0, 62),
+    ("Noto Sans", 12.0, 14),
+    ("Noto Sans", 24.0, 29),
+    ("Noto Sans", 25.0, 30),
+    ("Noto Sans", 36.0, 43),
+    ("Noto Sans", 48.0, 58),
+    ("Noto Sans", 72.0, 86),
 ];
 
 /// How far a superscript rises and a subscript drops beside "Base" in `font` at `size`,
-/// in the dump's twips.
-fn shifts(book: &FontBook, font: &str, size: f64) -> TestResult<(i64, i64)> {
+/// in the dump's twips, and the size each is drawn at.
+fn shifts(book: &FontBook, font: &str, size: f64) -> TestResult<((i64, i64), (i64, i64))> {
     let mut document = Document::default();
     let text = RunStyle::default()
         .with_fonts(RunFonts::new(font))
@@ -686,8 +725,11 @@ fn shifts(book: &FontBook, font: &str, size: f64) -> TestResult<(i64, i64)> {
         return Err(painted.text().into());
     };
     Ok((
-        at(base).1 - at(superscript).1,
-        at(subscript).1 - at(beside).1,
+        (
+            at(base).1 - at(superscript).1,
+            at(subscript).1 - at(beside).1,
+        ),
+        (glyph_size(superscript)?, glyph_size(subscript)?),
     ))
 }
 
@@ -699,13 +741,26 @@ fn superscripts_and_subscripts_shift_as_far_as_word_shifts_them() -> TestResult 
     let book = book()?;
     for (font, size, rise, drop) in WORD_SHIFTS {
         assert_eq!(
-            shifts(&book, font, size)?,
+            shifts(&book, font, size)?.0,
             (rise * 10, drop * 10),
             "{font} {size}"
         );
     }
     for (font, size, drop) in WORD_DROPS {
-        assert_eq!(shifts(&book, font, size)?.1, drop * 10, "{font} {size}");
+        assert_eq!(shifts(&book, font, size)?.0.1, drop * 10, "{font} {size}");
+    }
+    Ok(())
+}
+
+#[test]
+fn superscripts_and_subscripts_are_drawn_at_the_size_their_font_recommends() -> TestResult {
+    let book = book()?;
+    for (font, size, drawn) in WORD_SCRIPT_SIZES {
+        assert_eq!(
+            shifts(&book, font, size)?.1,
+            (drawn * 10, drawn * 10),
+            "{font} {size}"
+        );
     }
     Ok(())
 }

@@ -12,6 +12,7 @@ use std::{fmt, fs};
 use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_zlib_with_limit};
 
 use crate::document::number;
+use crate::pixels::Pixels;
 use crate::planes::{Rows, unfiltered_rows};
 use crate::stream::{Kept, stream_object};
 use crate::{Compression, Error, Result};
@@ -24,7 +25,7 @@ pub(crate) const MAX_PNG_DATA: u64 = 1 << 28;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// A raster image to draw on pages with [`Page::draw_image`](crate::Page::draw_image): a
-/// JPEG or PNG file.
+/// JPEG or PNG file, or pixels ([`from_pixels`](Self::from_pixels)).
 ///
 /// A JPEG file goes into the PDF as it is, except a sequential one whose only scan is
 /// followed by what libjpeg fails on: that goes in up to the end of the scan, with an end of
@@ -38,8 +39,8 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// written as sRGB device colours.
 ///
 /// Cloning is cheap: the image data is shared. Two images are equal if they were read
-/// from the same data, and a document embeds each image once however often it is drawn.
-/// An `Image` is `Send` and `Sync`.
+/// from the same data or made of the same pixels, and a document embeds each image once
+/// however often it is drawn. An `Image` is `Send` and `Sync`.
 ///
 /// One of the drawing primitives the layout engine paints with: public, but exempt from
 /// semantic versioning until officewright 1.0 (feature `unstable-drawing`).
@@ -73,14 +74,16 @@ impl fmt::Debug for Image {
 
 impl PartialEq for Image {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner) || self.inner.source == other.inner.source
+        let (one, other) = (&self.inner, &other.inner);
+        Arc::ptr_eq(one, other) || one.source == other.source && one.same_pixels(other)
     }
 }
 
 impl Eq for Image {}
 
 struct Inner {
-    /// The file, which tells images apart.
+    /// The file, which tells images apart; empty for one made of pixels
+    /// ([`Image::from_pixels`]), whose pixels do.
     source: Arc<[u8]>,
     width: u32,
     height: u32,
@@ -88,6 +91,29 @@ struct Inner {
 }
 
 impl Inner {
+    /// Whether an image of the same file shows the same as this one: it does unless both are
+    /// made of pixels, which are then compared.
+    fn same_pixels(&self, other: &Self) -> bool {
+        match (&self.encoding, &other.encoding) {
+            (
+                Encoding::Decoded {
+                    samples,
+                    space,
+                    alpha,
+                },
+                Encoding::Decoded {
+                    samples: other_samples,
+                    space: other_space,
+                    alpha: other_alpha,
+                },
+            ) if self.source.is_empty() => {
+                (self.width, self.height) == (other.width, other.height)
+                    && (samples, space, alpha) == (other_samples, other_space, other_alpha)
+            }
+            _ => true,
+        }
+    }
+
     /// The compressed data of a PNG file, joined; borrowed from the file when it is one
     /// chunk, as it usually is, or from the copy.
     fn png_data<'a>(&'a self, data: &'a PngData) -> Cow<'a, [u8]> {
@@ -171,6 +197,7 @@ enum Encoding {
 }
 
 /// Samples of an image: its colours or its alpha.
+#[derive(PartialEq)]
 struct Plane {
     data: Kept,
     /// The bits of a sample: 8, or 1 for an alpha that is all or nothing. Each row begins at
@@ -336,7 +363,7 @@ impl ColorSpace {
 
 /// What the images of a document may take over what the size of their files lets expect, in
 /// room and in work: one for all the images of a document, given to
-/// [`Image::from_bytes_within`].
+/// [`Image::from_bytes_within`] and [`Image::from_pixels`].
 ///
 /// The pixels of a PNG file that is interlaced, has an alpha channel or gives a transparency
 /// that PDF has no entry for are taken apart, and compressed again. For the files programs
@@ -472,6 +499,40 @@ impl Image {
         allowance: &mut ImageAllowance,
     ) -> Result<Self> {
         Self::read(data.into(), None, allowance)
+    }
+
+    /// Makes an image of decoded pixels, for a document whose decoded images share
+    /// `allowance`. They are kept compressed until the document is written.
+    ///
+    /// ```
+    /// use officewright_pdf::{Image, ImageAllowance, Pixels};
+    ///
+    /// // A red pixel beside a green one that is half transparent.
+    /// let pixels = Pixels::rgb(2, 1, vec![255, 0, 0, 0, 255, 0]).with_alpha(vec![255, 128]);
+    /// let image = Image::from_pixels(pixels, &mut ImageAllowance::default())?;
+    /// assert_eq!((image.width(), image.height()), (2, 1));
+    /// # Ok::<(), officewright_pdf::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::MalformedImage`] for an image without pixels, and for another number of
+    ///   samples or alphas than its size asks for.
+    /// - [`Error::ImageTooLarge`] for more than 256 MiB of samples and alphas, the limit of
+    ///   PNG files.
+    /// - [`Error::DecodedImagesTooLarge`] for an image that needs more than is left of
+    ///   `allowance`.
+    pub fn from_pixels(pixels: Pixels, allowance: &mut ImageAllowance) -> Result<Self> {
+        let (width, height) = (pixels.width, pixels.height);
+        let encoding = encode(pixels, allowance).map_err(|problem| problem.error(None))?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                source: Arc::new([]),
+                width,
+                height,
+                encoding,
+            }),
+        })
     }
 
     fn read(
@@ -1403,6 +1464,61 @@ struct Pass {
     dy: u64,
     width: u64,
     height: u64,
+}
+
+/// The encoding of decoded `pixels`, once their number is checked.
+fn encode(
+    pixels: Pixels,
+    allowance: &mut ImageAllowance,
+) -> std::result::Result<Encoding, Problem> {
+    let Pixels {
+        width,
+        height,
+        samples,
+        channels,
+        alpha,
+        source_len,
+    } = pixels;
+    let count = u64::from(width) * u64::from(height);
+    if count == 0 {
+        return Err(malformed(format!("it is {width} × {height} pixels large")));
+    }
+    let bytes = |channels: u8| count.saturating_mul(u64::from(channels));
+    if bytes(channels + u8::from(alpha.is_some())) > MAX_PNG_DATA {
+        return Err(Problem::TooLarge);
+    }
+    let given = [
+        ("samples", Some(samples.len()), bytes(channels)),
+        ("alphas", alpha.as_ref().map(Vec::len), bytes(1)),
+    ];
+    for (what, given, needed) in given {
+        if given.is_some_and(|given| u64::try_from(given) != Ok(needed)) {
+            return Err(malformed(format!(
+                "it has {} {what} instead of {needed} for {width} × {height} pixels",
+                given.unwrap_or_default()
+            )));
+        }
+    }
+    let source = source_len.unwrap_or_else(|| samples.len() + alpha.as_ref().map_or(0, Vec::len));
+    allowance.work(count, source)?;
+    let alpha = alpha.filter(|alpha| alpha.iter().any(|&alpha| alpha != 255));
+    let samples = allowance.keep(samples, source, 0)?;
+    let alpha = match alpha {
+        Some(alpha) => Some(Plane::new(
+            allowance.keep(alpha, source, samples.room())?,
+            1,
+        )),
+        None => None,
+    };
+    Ok(Encoding::Decoded {
+        samples: Plane::new(samples, usize::from(channels)),
+        space: if channels == 1 {
+            ColorSpace::Gray
+        } else {
+            ColorSpace::Rgb
+        },
+        alpha,
+    })
 }
 
 /// Reads a PNG file (PNG specification, third edition): its header, palette, transparency
@@ -3464,6 +3580,158 @@ pub(crate) mod tests {
         let pdf = String::from_utf8_lossy(&doc.to_bytes().unwrap()).into_owned();
         assert_eq!(pdf.matches(flate).count(), 0);
         assert_eq!(pdf.matches("/Subtype /Image").count(), 2);
+    }
+
+    /// The PDF of a page with `image`, uncompressed but for the image's data.
+    fn pdf_with(images: &[&Image]) -> Vec<u8> {
+        let mut doc = crate::Document::new();
+        let page = doc.add_page(crate::PageSize::A4).unwrap();
+        let at = crate::Pt(10.0);
+        for image in images {
+            page.draw_image(image, at, at, at, at).unwrap();
+        }
+        doc.to_bytes().unwrap()
+    }
+
+    fn from_pixels(pixels: Pixels) -> Result<Image> {
+        Image::from_pixels(pixels, &mut ImageAllowance::default())
+    }
+
+    #[test]
+    fn an_image_made_of_pixels_goes_into_the_pdf_as_a_png_file_of_them_does() {
+        // An interlaced PNG file is decoded, and tests/pdf-output/test_images.py checks what
+        // poppler draws of one.
+        for color_type in [0, 2, 4, 6] {
+            let mut png = Png::new(7, 5, color_type, 8);
+            png.interlaced = true;
+            let (channels, alpha) = match color_type {
+                0 => (1, false),
+                2 => (3, false),
+                4 => (1, true),
+                _ => (3, true),
+            };
+            let samples = |range: Range<usize>| -> Vec<u8> {
+                let pixels = png.pixels.iter();
+                let samples = pixels.flat_map(|pixel| pixel[range.clone()].iter());
+                samples.map(|&sample| sample as u8).collect()
+            };
+            let colors = samples(0..channels);
+            let mut pixels = if channels == 1 {
+                Pixels::gray(7, 5, colors)
+            } else {
+                Pixels::rgb(7, 5, colors)
+            };
+            if alpha {
+                pixels = pixels.with_alpha(samples(channels..channels + 1));
+            }
+            let image = from_pixels(pixels).unwrap();
+            assert_eq!((image.width(), image.height()), (7, 5));
+            let file = Image::from_bytes(png.encode()).unwrap();
+            assert_eq!(decoded(&image), decoded(&file), "{color_type}");
+            assert_eq!(decoded(&image).2.is_some(), alpha);
+            assert!(pdf_with(&[&image]) == pdf_with(&[&file]), "{color_type}");
+        }
+        // An alpha that leaves every pixel opaque needs no soft mask.
+        let opaque = Pixels::gray(2, 1, vec![1, 2]).with_alpha(vec![255, 255]);
+        assert_eq!(decoded(&from_pixels(opaque).unwrap()).2, None);
+    }
+
+    #[test]
+    fn images_made_of_pixels_are_equal_when_those_are() {
+        let image = |pixels: Pixels| from_pixels(pixels).unwrap();
+        let gray = image(Pixels::gray(3, 2, vec![1, 2, 3, 4, 5, 6]));
+        assert_eq!(gray, image(Pixels::gray(3, 2, vec![1, 2, 3, 4, 5, 6])));
+        for other in [
+            Pixels::gray(2, 3, vec![1, 2, 3, 4, 5, 6]),
+            Pixels::gray(3, 2, vec![1, 2, 3, 4, 5, 7]),
+            Pixels::rgb(2, 1, vec![1, 2, 3, 4, 5, 6]),
+            Pixels::gray(3, 2, vec![1, 2, 3, 4, 5, 6]).with_alpha(vec![0; 6]),
+        ] {
+            assert_ne!(gray, image(other.clone()), "{other:?}");
+        }
+        let file = Image::from_bytes(Png::new(3, 2, 0, 8).encode()).unwrap();
+        assert_ne!(gray, file);
+        // A document embeds an image once, made again or not.
+        let again = image(Pixels::gray(3, 2, vec![1, 2, 3, 4, 5, 6]));
+        let other = image(Pixels::gray(3, 2, vec![0; 6]));
+        let pdf = pdf_with(&[&gray, &again, &other, &gray]);
+        let pdf = String::from_utf8_lossy(&pdf);
+        assert_eq!(pdf.matches("/Subtype /Image").count(), 2);
+    }
+
+    #[test]
+    fn refuses_pixels_that_make_no_image() {
+        let error = |pixels: Pixels| from_pixels(pixels).unwrap_err().to_string();
+        for (pixels, reason) in [
+            (Pixels::gray(0, 5, vec![]), "it is 0 × 5 pixels large"),
+            (Pixels::rgb(5, 0, vec![]), "it is 5 × 0 pixels large"),
+            (
+                Pixels::rgb(2, 1, vec![0; 5]),
+                "it has 5 samples instead of 6 for 2 × 1 pixels",
+            ),
+            (
+                Pixels::gray(2, 1, vec![0; 3]),
+                "it has 3 samples instead of 2 for 2 × 1 pixels",
+            ),
+            (
+                Pixels::rgb(2, 1, vec![0; 6]).with_alpha(vec![0]),
+                "it has 1 alphas instead of 2 for 2 × 1 pixels",
+            ),
+        ] {
+            assert_eq!(error(pixels), format!("image data is damaged: {reason}"));
+        }
+        // The limit counts the alphas too, and is checked before the samples are looked at.
+        let most = |pixels: Pixels| matches!(from_pixels(pixels), Err(Error::ImageTooLarge { .. }));
+        assert!(!most(Pixels::gray(1 << 14, 1 << 14, vec![])));
+        assert!(most(Pixels::gray(1 << 14, (1 << 14) + 1, vec![])));
+        assert!(!most(
+            Pixels::gray(1 << 14, 1 << 13, vec![]).with_alpha(vec![])
+        ));
+        assert!(most(Pixels::rgb(1 << 14, 1 << 13, vec![])));
+        assert!(!most(
+            Pixels::rgb(1 << 13, 1 << 13, vec![]).with_alpha(vec![])
+        ));
+        assert!(most(
+            Pixels::rgb(1 << 13, (1 << 13) + 1, vec![]).with_alpha(vec![])
+        ));
+        assert!(most(Pixels::rgb(u32::MAX, u32::MAX, vec![])));
+        // 2^64 bytes, which a 64-bit number would wrap to none.
+        assert!(most(
+            Pixels::rgb(1 << 31, 1 << 31, vec![]).with_alpha(vec![])
+        ));
+    }
+
+    #[test]
+    fn pixels_count_against_the_allowance_by_the_data_they_were_read_from() {
+        // Noise does not compress: 3,000 samples and 1,000 alphas take 4,000 bytes.
+        let mut seed = 1_u32;
+        let mut noise = |count: usize| -> Vec<u8> {
+            let mut next = || {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (seed >> 16) as u8
+            };
+            (0..count).map(|_| next()).collect()
+        };
+        let pixels = Pixels::rgb(100, 10, noise(3000)).with_alpha(noise(1000));
+        let within = |pixels: &Pixels, bytes: usize| {
+            let result = Image::from_pixels(pixels.clone(), &mut ImageAllowance::new(bytes));
+            match result {
+                Ok(_) => true,
+                Err(Error::DecodedImagesTooLarge { .. }) => false,
+                Err(error) => panic!("{error}"),
+            }
+        };
+        // Read from as many bytes, they take nothing of it; from 500, what is over 2,000.
+        assert!(within(&pixels, 0));
+        let packed = pixels.with_source_len(500);
+        assert!(within(&packed, 2100));
+        assert!(!within(&packed, 1900));
+        // So do the pixels a run length stands for: 2^20 of one colour from 64 bytes.
+        let mut allowance = ImageAllowance::default();
+        let plain = Pixels::gray(1 << 10, 1 << 10, vec![7; 1 << 20]).with_source_len(64);
+        Image::from_pixels(plain, &mut allowance).unwrap();
+        let left = ImageAllowance::PIXELS - ((1 << 20) - 64 * ImageAllowance::PIXELS_PER_BYTE);
+        assert_eq!(allowance.pixels, left);
     }
 
     #[test]
