@@ -298,11 +298,12 @@ struct Translator<'a> {
     /// as it fits the table.
     text_width: Pt,
     /// The width of the text of the section being translated: [`text_width`](Self::text_width)
-    /// in its body, and that of its notes, wherever their references are.
+    /// in its body, that of its notes, wherever their references are, and, from compatibility
+    /// mode 15 on, that of its horizontal rules, in whatever they stand.
     section_width: Pt,
-    /// The width of the lines of the paragraph being translated: [`text_width`](Self::text_width)
-    /// less its indents at the start and the end.
-    paragraph_width: Pt,
+    /// What the indents of the paragraph being translated take off its lines, those at the
+    /// start and at the end together.
+    paragraph_indents: Pt,
 }
 
 /// The most bytes of distinct link targets the translation makes: one target in the
@@ -436,7 +437,7 @@ impl<'a> Translator<'a> {
             link_keys: HashMap::new(),
             text_width: Pt(0.0),
             section_width: Pt(0.0),
-            paragraph_width: Pt(0.0),
+            paragraph_indents: Pt(0.0),
             link_targets: HashSet::new(),
             link_bytes: 0,
         }

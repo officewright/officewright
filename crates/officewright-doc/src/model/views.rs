@@ -523,6 +523,17 @@ impl<'a> TableCell<'a> {
         )
     }
 
+    /// The span and the part in a horizontal merge written on the cell (`w:gridSpan` and
+    /// `w:hMerge` of its `w:tcPr`), as [`properties`](Self::properties) gives them,
+    /// without reading its other properties. A table style gives neither
+    /// ([`TableCellProperties::of_table_style`]), so these are also the cell's in effect.
+    #[cfg(feature = "pdf")]
+    pub(crate) fn span_and_merge(self) -> (Option<i64>, Option<super::CellMerge>) {
+        property_element(self.document, self.node, "tcPr").map_or((None, None), |tc_pr| {
+            crate::docx::table_properties::cell_span_and_merge(tc_pr, &self.document.names)
+        })
+    }
+
     /// The paragraphs, tables and other blocks in the cell.
     pub fn blocks(self) -> impl Iterator<Item = Block<'a>> + 'a {
         blocks(self.document, &self.node.children)

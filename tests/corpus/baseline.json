@@ -2879,7 +2879,7 @@
     "tests/corpus/word-rules/E-rule-cell-width.docx": {
       "line_agreement": 0.9716,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9491,
+      "ssim_mean": 0.9694,
       "ssim_min": 0.8927,
       "text_score": 0.9901
     },
