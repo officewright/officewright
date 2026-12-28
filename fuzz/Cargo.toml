@@ -15,6 +15,7 @@ officewright-doc = { path = "../crates/officewright-doc", features = ["pdf"] }
 officewright-font = { path = "../crates/officewright-font" }
 officewright-layout = { path = "../crates/officewright-layout", features = [
   "fuzzing",
+  "pdf",
 ] }
 officewright-metafile = { path = "../crates/officewright-metafile" }
 officewright-opc = { path = "../crates/officewright-opc" }
@@ -66,6 +67,13 @@ bench = false
 [[bin]]
 name = "jpeg_header"
 path = "fuzz_targets/jpeg_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jpeg_part"
+path = "fuzz_targets/jpeg_part.rs"
 test = false
 doc = false
 bench = false

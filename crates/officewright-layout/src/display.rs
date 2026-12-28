@@ -15,10 +15,11 @@ use officewright_font::{FaceId, FontFace, GlyphId};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Block, Border, BorderStyle,
-    ColorValue, CompatFlag, Crop, Document, HorizontalPlacement, HorizontalReference, Inline,
-    LineDash, LineSpacing, LinkTarget, ObjectContent, Paragraph, ParagraphProps, RunStyle, Shading,
-    ShadingPattern, Shape, ShapeGeometry, Size, TabKind, TabLeader, TextBox, TextBoxAnchor,
-    UnderlineKind, VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
+    ColorValue, CompatFlag, Crop, Document, HorizontalAnchor, HorizontalPlacement,
+    HorizontalReference, Inline, Insets, LineDash, LineSpacing, LinkTarget, ObjectContent,
+    Paragraph, ParagraphProps, RunStyle, Shading, ShadingPattern, Shape, ShapeGeometry, Size,
+    TabKind, TabLeader, TablePosition, TextBox, TextBoxAnchor, UnderlineKind, VerticalAnchor,
+    VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
 };
 use crate::itemize::{Item, Itemized, TextRun, drawn_size, script_offset};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
@@ -39,6 +40,11 @@ const DOT: f64 = 72.0 / 600.0;
 /// The width of the line a bar tab draws, as Word's reference of `E-bar-tab.docx` shows
 /// it (#309).
 const BAR_TAB_WIDTH: Pt = Pt(0.14);
+
+/// What is reported of a floating object or table of a header, footer or note that Word
+/// lays text around.
+pub(crate) const NOT_AROUND_FRAME_FLOATS: &str = "text does not wrap around the floating \
+    objects of headers, footers and notes yet: it runs over or under them";
 
 /// The most glyphs a tab leader is drawn with. A longer one, which only a tiny font in a
 /// wide tab makes, is drawn as a dotted, dashed or solid line instead, and reported.
@@ -281,6 +287,9 @@ pub(crate) struct LineItem {
     pub(crate) width: Pt,
     pub(crate) style: LineStyle,
     pub(crate) color: Color,
+    /// Whether it is an underline or a strikethrough: a line of the text, not of a border,
+    /// a bar or a shape.
+    pub(crate) of_text: bool,
 }
 
 /// How a line is drawn.
@@ -350,11 +359,13 @@ pub(crate) struct PageBox {
 }
 
 /// A floating object drawn on a page: in front of the text or behind it, its place in the
-/// stack of floating objects, and what it draws.
+/// stack of floating objects, the top and bottom of its frame, and what it draws.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Float {
     pub(crate) behind: bool,
     pub(crate) z_order: u32,
+    pub(crate) top: Pt,
+    pub(crate) bottom: Pt,
     pub(crate) items: Vec<DisplayItem>,
 }
 
@@ -418,13 +429,25 @@ pub(crate) fn stack(items: Vec<DisplayItem>, mut floats: Vec<Float>) -> Vec<Disp
 pub(crate) fn float_position(
     object: &AnchoredObject,
     page: &PageBox,
+    anchor: (f64, (f64, f64), f64),
+) -> (f64, f64) {
+    position(
+        (object.horizontal(), object.vertical()),
+        (object.size(), object.effect_extent()),
+        page,
+        anchor,
+    )
+}
+
+/// Where a floating object or table of this size goes, as [`float_position`] says.
+fn position(
+    (horizontal, vertical): (HorizontalAnchor, VerticalAnchor),
+    (size, effects): (Size, Insets),
+    page: &PageBox,
     (x, (line_top, line_bottom), paragraph_top): (f64, (f64, f64), f64),
 ) -> (f64, f64) {
     let [left, top, right, bottom] = page.margins;
-    let (width, height) = (object.size().width().0, object.size().height().0);
-    // An alignment places the box the object's effects reach, an offset its frame.
-    let effects = object.effect_extent();
-    let horizontal = object.horizontal();
+    let (width, height) = (size.width().0, size.height().0);
     let (start, end) = match horizontal.relative_to() {
         HorizontalReference::Character => (x, x),
         HorizontalReference::Page => (0.0, page.width),
@@ -439,15 +462,8 @@ pub(crate) fn float_position(
     let across = match horizontal.placement() {
         HorizontalPlacement::Offset(offset) => start + offset.0,
         HorizontalPlacement::Align(align) => {
-            let align = match align {
-                AnchorHorizontalAlign::Inside if page.odd => AnchorHorizontalAlign::Left,
-                AnchorHorizontalAlign::Inside => AnchorHorizontalAlign::Right,
-                AnchorHorizontalAlign::Outside if page.odd => AnchorHorizontalAlign::Right,
-                AnchorHorizontalAlign::Outside => AnchorHorizontalAlign::Left,
-                other => other,
-            };
             let (before, after) = (effects.left().0, effects.right().0);
-            match align {
+            match on_page(align, page) {
                 AnchorHorizontalAlign::Center => {
                     (start + end - before - width - after) / 2.0 + before
                 }
@@ -458,7 +474,6 @@ pub(crate) fn float_position(
             }
         }
     };
-    let vertical = object.vertical();
     let (start, end) = match vertical.relative_to() {
         VerticalReference::Page => (0.0, page.height),
         VerticalReference::TopMargin => (0.0, top),
@@ -497,6 +512,74 @@ pub(crate) fn float_position(
         }
     };
     (across, down)
+}
+
+/// The side `align` names on `page`: the inner one is the left on odd pages.
+fn on_page(align: AnchorHorizontalAlign, page: &PageBox) -> AnchorHorizontalAlign {
+    match align {
+        AnchorHorizontalAlign::Inside if page.odd => AnchorHorizontalAlign::Left,
+        AnchorHorizontalAlign::Inside => AnchorHorizontalAlign::Right,
+        AnchorHorizontalAlign::Outside if page.odd => AnchorHorizontalAlign::Right,
+        AnchorHorizontalAlign::Outside => AnchorHorizontalAlign::Left,
+        other => other,
+    }
+}
+
+/// Where a floating table goes on `page`: how far right and down from where it is drawn
+/// from, its grid and borders reaching from `left` to `right` of there and `height` below
+/// it. `paragraph_top` is the top of the paragraph after it, its anchor.
+///
+/// A table measured from an edge has its text or its edge there, as a table in the text
+/// has it at its column's edge, whatever its alignment and indent there say (the latter a
+/// hypothesis: no reference has either): Word's renders of `form-gsa-reseller-form` (Word
+/// 2007's mode) start its floating table 5.4 pt, a cell margin, left of the margin, those
+/// of `form-gsa-pacs-series-form` and of `E-table-float-align` case 01 (Word 2013's mode)
+/// have the edge, or the outer edge of the border, on it. One that is centred has its
+/// middle between the edges of the page, the margins or the column
+/// (`E-table-float-center-margins`), and one at the right ends at the right edge: a
+/// hypothesis. Down, the outer edge of its top border, or of its bottom border where it is
+/// at the bottom, is at the position (`E-table-float-align`).
+///
+/// A table that would end below the page is moved up to end at the page's bottom, though
+/// not above its top: the footer tables of the documents `contract-hhs-sow-usability-testing`,
+/// `report-hhs-usability-test-plan` and `-report`, 45.95 pt tall and written 747.15 pt from
+/// the top of a page of 792 pt, stand 1.1 pt higher.
+pub(crate) fn table_position(
+    table: &TablePosition,
+    page: &PageBox,
+    (left, right, height): (f64, f64, f64),
+    paragraph_top: f64,
+) -> (f64, f64) {
+    let size = Size::new(Pt((right - left).max(0.0)), Pt(height));
+    let (x, y) = position(
+        (table.horizontal(), table.vertical()),
+        (size, Insets::default()),
+        page,
+        (
+            page.margins[0],
+            (paragraph_top, paragraph_top),
+            paragraph_top,
+        ),
+    );
+    let from_edge = match table.horizontal().placement() {
+        HorizontalPlacement::Offset(_) => true,
+        HorizontalPlacement::Align(align) => on_page(align, page) == AnchorHorizontalAlign::Left,
+    };
+    let x = if from_edge { x } else { x - left };
+    // A table that fits the page is kept on it, as Word keeps floating objects there (a
+    // hypothesis until a Word render of a table past an edge of its page); a taller one
+    // ends at the page's bottom at most.
+    let x = if right - left <= page.width {
+        x.min(page.width - right).max(-left)
+    } else {
+        x
+    };
+    let y = if height <= page.height {
+        y.min(page.height - height).max(0.0)
+    } else {
+        y.min(0.0)
+    };
+    (x, y)
 }
 
 /// Where the object anchored by piece `index` of `pieces`, the pieces of its line, is
@@ -1202,6 +1285,7 @@ impl Painting<'_, '_, '_> {
                         width: BAR_TAB_WIDTH,
                         style: LineStyle::Solid,
                         color,
+                        of_text: false,
                     }));
                 }
             }
@@ -1227,7 +1311,8 @@ impl Painting<'_, '_, '_> {
         if placed.is_empty() {
             return None;
         }
-        let rise = rise(run, style, self.fonts.face(face).as_deref());
+        let loaded = self.fonts.face(face)?;
+        let rise = rise(run, style, Some(&loaded));
         let origin = Point {
             x: Pt(x),
             y: Pt(baseline - rise),
@@ -1246,7 +1331,7 @@ impl Painting<'_, '_, '_> {
             face,
             size: run.size,
             color,
-            h_scale: f64::from(style.scale()) / 100.0,
+            h_scale: run.h_scale(Some(style), &loaded),
             synthetic_bold: run.synthetic_bold,
             synthetic_italic: run.synthetic_italic,
             typographic_ascent: run.typographic_ascent,
@@ -1778,9 +1863,7 @@ impl Painting<'_, '_, '_> {
             (None, Some(_)) => self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
                 self.location,
-                "text does not wrap around the floating objects of headers, footers and notes \
-                 yet: it runs over or under them"
-                    .to_owned(),
+                NOT_AROUND_FRAME_FLOATS.to_owned(),
             ),
         }
         let mut items = Vec::new();
@@ -1799,6 +1882,8 @@ impl Painting<'_, '_, '_> {
         self.floats.push(Float {
             behind: object.behind_text(),
             z_order: object.z_order(),
+            top: at.y,
+            bottom: Pt(at.y.0 + object.size().height().0),
             items,
         });
     }
@@ -2027,6 +2112,7 @@ fn paint_shape(shape: &Shape, (at, size): (Point, Size), out: &mut Vec<DisplayIt
             width: line.width(),
             style: LineStyle::Shape(line.dash()),
             color: line.color(),
+            of_text: false,
         }));
     };
     match shape.geometry() {
@@ -2378,6 +2464,7 @@ fn push_lines(
             width: Pt(thickness * factor),
             style,
             color,
+            of_text: true,
         }));
     }
 }
@@ -2882,6 +2969,8 @@ mod tests {
         let float = |behind, z_order, x| Float {
             behind,
             z_order,
+            top: Pt(0.0),
+            bottom: Pt(1.0),
             items: vec![rect(x)],
         };
         let floats = vec![
@@ -3108,6 +3197,96 @@ mod tests {
                     .flat_map(|run| &run.clusters)
                     .all(|c| c.text != "\t")
             );
+        }
+    }
+
+    #[test]
+    fn the_missing_glyph_shape_of_east_asian_text_fills_its_cell() {
+        // The shape is half an em wide: stretched to twice its width, the shapes stand edge to
+        // edge, so that the text of the PDF has no gaps, which would read as spaces.
+        let marked = RunStyle::default()
+            .with_size(Pt(10.0))
+            .with_highlight(Some(Color::rgb(255, 255, 0)));
+        let narrow = marked.clone().with_scale(50);
+        let (items, _) = painted(&[marked, narrow], |ids, _| {
+            let inlines = vec![Inline::text("中中", ids[0]), Inline::text("中中", ids[1])];
+            (ParagraphProps::default(), inlines)
+        });
+        let runs = glyph_runs(&items);
+        assert_eq!(runs.len(), 2, "{items:?}");
+        for (run, scale) in runs.iter().zip([2.0, 1.0]) {
+            assert_eq!(run.h_scale, scale);
+            let xs: Vec<f64> = run
+                .clusters
+                .iter()
+                .flat_map(|cluster| &cluster.glyphs)
+                .map(|glyph| glyph.x.0)
+                .collect();
+            assert_eq!(xs, [0.0, 5.0 * scale]);
+        }
+        // The highlight covers the cells' line.
+        let boxes = rects(&items);
+        assert!(!boxes.is_empty(), "{items:?}");
+        for (_, _, height, _) in boxes {
+            assert!((height.0 - 12.96875).abs() < 1e-9, "{height:?}");
+        }
+    }
+
+    #[test]
+    fn a_raised_missing_glyph_shape_fills_the_cell_of_its_own_size() {
+        // The size, 60 %, the rise and the drop are those the font that draws the shape
+        // recommends, as for its letters; the shape is as wide as its cell at that size.
+        let size = RunStyle::default().with_size(Pt(10.0));
+        let raised = size.clone().with_vertical(VerticalPosition::Superscript);
+        let lowered = size.clone().with_vertical(VerticalPosition::Subscript);
+        let (items, _) = painted(&[size, raised, lowered], |ids, _| {
+            let inlines = ids.iter().map(|&id| Inline::text("中中", id)).collect();
+            (ParagraphProps::default(), inlines)
+        });
+        let runs = glyph_runs(&items);
+        assert_eq!(runs.len(), 3, "{items:?}");
+        let baseline = runs[0].origin.y.0;
+        for (run, (size, rise)) in runs.iter().zip([(10.0, 0.0), (6.0, 3.5), (6.0, -1.0)]) {
+            assert_eq!((run.size, run.h_scale), (Pt(size), 2.0));
+            let shift = baseline - run.origin.y.0;
+            assert!((shift - rise).abs() < 1e-9, "{shift}: {run:?}");
+            let xs: Vec<f64> = run
+                .clusters
+                .iter()
+                .flat_map(|cluster| &cluster.glyphs)
+                .map(|glyph| glyph.x.0)
+                .collect();
+            assert_eq!(xs, [0.0, size]);
+        }
+    }
+
+    #[test]
+    fn a_stretched_missing_glyph_shape_keeps_letter_spacing_and_bold() {
+        // At 10 pt a cell is 10 pt wide, 5 pt at half the width: the letter spacing comes
+        // after it, whatever the scale, and bold changes neither.
+        let spaced = RunStyle::default()
+            .with_size(Pt(10.0))
+            .with_letter_spacing(Pt(3.0));
+        for (style, scale, second) in [
+            (spaced.clone(), 2.0, 13.0),
+            (spaced.clone().with_scale(50), 1.0, 8.0),
+            (spaced.clone().with_bold(true), 2.0, 13.0),
+        ] {
+            let (items, _) = painted(std::slice::from_ref(&style), |ids, _| {
+                let inlines = vec![Inline::text("中中", ids[0])];
+                (ParagraphProps::default(), inlines)
+            });
+            let runs = glyph_runs(&items);
+            assert_eq!(runs.len(), 1, "{items:?}");
+            assert_eq!(runs[0].h_scale, scale);
+            assert_eq!(runs[0].synthetic_bold, style.bold());
+            let xs: Vec<f64> = runs[0]
+                .clusters
+                .iter()
+                .flat_map(|cluster| &cluster.glyphs)
+                .map(|glyph| glyph.x.0)
+                .collect();
+            assert_eq!(xs, [0.0, second]);
         }
     }
 

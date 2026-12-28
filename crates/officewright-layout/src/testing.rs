@@ -1,5 +1,5 @@
 //! Fonts for the unit tests: officewright-font's own test font, and copies of it with a
-//! table changed.
+//! table changed; and EMF pictures.
 
 use officewright_font::{FontBook, FontFace, FontOrigin};
 
@@ -35,6 +35,11 @@ pub(crate) fn with_typo_metrics(font: Vec<u8>) -> Vec<u8> {
     let at = table(&font, b"OS/2") + 62;
     let selection = u16::from_be_bytes([font[at], font[at + 1]]) | 0x80;
     patched(font, b"OS/2", 62, &selection.to_be_bytes())
+}
+
+/// `font` with the code pages `pages` (`ulCodePageRange1` of the `OS/2` table).
+pub(crate) fn with_code_pages(font: Vec<u8>, pages: u32) -> Vec<u8> {
+    patched(font, b"OS/2", 78, &pages.to_be_bytes())
 }
 
 /// `font` with the family name changed from "Officewright Test" to another of the same
@@ -79,12 +84,45 @@ pub(crate) fn book(fonts: Vec<Vec<u8>>) -> FontBook {
 /// `font` with a new `name` table that names the family `family`, appended at the end of
 /// the file; the old table stays, unused.
 pub(crate) fn with_family(font: Vec<u8>, family: &str) -> Vec<u8> {
-    let names = [
-        (1u16, family.to_owned()),
-        (2, "Regular".to_owned()),
-        (4, family.to_owned()),
-        (6, family.replace(' ', "")),
-    ];
+    with_names(font, family, &[])
+}
+
+/// `font` of the family `family`, as [`with_family`] names it, with the typographic family
+/// name `typographic` (name ID 16) besides, which Word does not find a font by.
+pub(crate) fn with_typographic_family(font: Vec<u8>, family: &str, typographic: &str) -> Vec<u8> {
+    with_names(font, family, &[(16, typographic)])
+}
+
+/// `font` as a variable font of the family `family`, as [`with_family`] names it, whose
+/// weights have the names Regular, its default instance, and `instance`.
+pub(crate) fn with_instance(font: Vec<u8>, family: &str, instance: &str) -> Vec<u8> {
+    let font = with_names(font, family, &[(256, "Regular"), (257, instance)]);
+    let mut table = Vec::new();
+    // The version, where the axes start, the size of an axis and that of an instance.
+    for value in [1u16, 0, 16, 2, 1, 20, 2, 8] {
+        table.extend_from_slice(&value.to_be_bytes());
+    }
+    let fixed = |weight: u32| (weight << 16).to_be_bytes();
+    // The one axis: its least, default and greatest value, its flags and its name.
+    table.extend_from_slice(b"wght");
+    for weight in [400, 400, 700] {
+        table.extend_from_slice(&fixed(weight));
+    }
+    table.extend_from_slice(&[0, 0, 1, 0]);
+    for (name, weight) in [(256u16, 400), (257, 500)] {
+        table.extend_from_slice(&name.to_be_bytes());
+        table.extend_from_slice(&[0, 0]);
+        table.extend_from_slice(&fixed(weight));
+    }
+    with_table(font, b"fvar", &table)
+}
+
+/// `font` with a new `name` table that names the family `family` and holds the names `more`
+/// of further IDs besides.
+fn with_names(font: Vec<u8>, family: &str, more: &[(u16, &str)]) -> Vec<u8> {
+    let postscript = family.replace(' ', "");
+    let mut names = vec![(1, family), (2, "Regular"), (4, family), (6, &postscript)];
+    names.extend_from_slice(more);
     let mut strings = Vec::new();
     let mut records = Vec::new();
     for (id, text) in &names {
@@ -227,6 +265,13 @@ pub(crate) fn with_combining_acute(font: Vec<u8>) -> Vec<u8> {
 pub(crate) fn with_middle_dot(font: Vec<u8>) -> Vec<u8> {
     // The third segment is the acute alone.
     remapped(font, 2, 0xB4, 0xB7)
+}
+
+/// `font` (the test font) with its glyph of `Á` mapped from the ideograph 中 (U+4E2D)
+/// instead, as [`with_period`] does: a font for East Asian text.
+pub(crate) fn with_ideograph(font: Vec<u8>) -> Vec<u8> {
+    // The fourth segment is `Á` alone.
+    remapped(font, 3, 0xC1, 0x4E2D)
 }
 
 /// `font` (the test font) with its glyph of `Á` mapped from the dotted circle (U+25CC)
@@ -640,4 +685,22 @@ pub(crate) fn collection(fonts: &[Vec<u8>]) -> Vec<u8> {
     }
     out.extend_from_slice(&body);
     out
+}
+
+/// An EMF picture of `width` by `height` units that holds `records`: the type of each and
+/// its numbers.
+pub(crate) fn emf(width: i32, height: i32, records: &[(u32, &[i32])]) -> Vec<u8> {
+    // The bounds in units and the frame in hundredths of a millimetre, on a device of 10
+    // units a millimetre ([MS-EMF] 2.3.4.2).
+    let mut header = vec![0, 0, width - 1, height - 1, 0, 0, width * 10, height * 10];
+    header.extend([0x464D_4520, 0x1_0000, 0, 0, 0, 0, 0, 0]);
+    header.extend([1000, 2000, 100, 200]);
+    let end: (u32, &[i32]) = (14, &[0, 0, 0]);
+    let mut file = Vec::new();
+    for (kind, numbers) in [(1, &header[..])].iter().chain(records).chain([&end]) {
+        file.extend(kind.to_le_bytes());
+        file.extend((numbers.len() as u32 * 4 + 8).to_le_bytes());
+        file.extend(numbers.iter().flat_map(|number| number.to_le_bytes()));
+    }
+    file
 }

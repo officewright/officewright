@@ -360,7 +360,7 @@ impl Paragraph {
 /// Itemizes and shapes the `inlines` of a paragraph of `document` with the fonts of
 /// `book`, as the layout does.
 pub fn paragraph(book: &FontBook, document: &Document, inlines: &[Inline]) -> Paragraph {
-    let mut fonts = Fonts::new(book);
+    let mut fonts = Fonts::for_document(book, document);
     let mut shaper = Shaper::new();
     let location = Location::default();
     let itemized = itemize(document, inlines, &mut fonts, &location);
@@ -448,7 +448,7 @@ pub fn check_paragraph(
     document: &Document,
     inlines: &[Inline],
 ) -> Result<(), String> {
-    let mut fonts = Fonts::new(book);
+    let mut fonts = Fonts::for_document(book, document);
     let location = Location::default();
     let itemized = itemize(document, inlines, &mut fonts, &location);
     let mut shaper = Shaper::new();
@@ -474,6 +474,7 @@ pub fn check_paragraph(
                 && before.synthetic_italic == run.synthetic_italic
                 && before.typographic_ascent == run.typographic_ascent
                 && before.line_height == run.line_height
+                && before.cell == run.cell
                 && before.script == run.script
                 && before.language == run.language;
             if cut {
@@ -741,7 +742,7 @@ pub fn lay_out(
 ) -> LaidOut {
     use crate::lines::{LineEnd, PieceKind};
 
-    let mut fonts = Fonts::new(book);
+    let mut fonts = Fonts::for_document(book, document);
     let mut shaper = Shaper::new();
     let location = Location::default();
     let layout = laid_out(
@@ -911,7 +912,7 @@ pub fn check_lines(
     paragraph: &crate::ir::Paragraph,
     width: f64,
 ) -> Result<(), String> {
-    let mut fonts = Fonts::new(book);
+    let mut fonts = Fonts::for_document(book, document);
     let mut shaper = Shaper::new();
     let location = Location::default();
     let layout = laid_out(
@@ -1247,7 +1248,7 @@ pub fn paint(
 ) -> Painted {
     use crate::display::{Painting, Point};
 
-    let mut fonts = Fonts::new(book);
+    let mut fonts = Fonts::for_document(book, document);
     let mut shaper = Shaper::new();
     let location = Location::default();
     let mut items = Vec::new();
@@ -1400,7 +1401,7 @@ pub fn paginate(
     document: &Document,
     max_pages: usize,
 ) -> Result<Paginated, String> {
-    let mut fonts = Fonts::new(book);
+    let mut fonts = Fonts::for_document(book, document);
     let mut shaper = Shaper::new();
     let laid = crate::pages::paginate(document, &mut fonts, &mut shaper, max_pages)
         .map_err(|err| err.to_string())?;
@@ -1443,7 +1444,7 @@ pub fn paginate(
 ///   `max_pages` is an error only when its lines, counted paragraph by paragraph and for a
 ///   table as the most pieces it may be cut into, could not take that many;
 /// - every paragraph has a line, and every line is on exactly one page, in reading order,
-///   a table's lines being the pieces it is put on pages in;
+///   a table's lines being the pieces it is put on pages in, none for one that floats;
 /// - lines are inside the body of their page, but for a single line that nothing could
 ///   move further, at the top of its page or below its table's header rows repeated
 ///   there, and for the room multiple line spacing adds below the text of the last line
@@ -1458,10 +1459,10 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
     use crate::display::DisplayItem;
     use crate::ir::SectionStart;
 
-    let mut fonts = Fonts::new(book);
+    let mut fonts = Fonts::for_document(book, document);
     let mut shaper = Shaper::new();
     let sections = document.sections();
-    let flow = crate::pages::flow(document, &mut fonts).map_err(|err| err.to_string())?;
+    let (flow, _) = crate::pages::flow(document, &mut fonts).map_err(|err| err.to_string())?;
     let setup_of = |section: usize| sections.get(section).map(|section| *section.page());
     let bound = |lines: usize| lines + 2 * sections.len() + 1;
     let laid = match crate::pages::paginate(document, &mut fonts, &mut shaper, max_pages) {
@@ -1528,7 +1529,11 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
             flow.len()
         ));
     }
-    if let Some(index) = laid.lines.iter().position(|&count| count == 0) {
+    let without = laid.lines.iter().zip(&flow);
+    if let Some(index) = without
+        .map(|(&count, flowed)| count == 0 && !flowed.floats)
+        .position(|empty| empty)
+    {
         return Err(format!("paragraph {index} has no line"));
     }
     let total: usize = laid.lines.iter().sum();
@@ -1598,9 +1603,9 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
             }
             let starts_section = fragment.lines.start == 0
                 && flowed.section > 0
-                && fragment
-                    .paragraph
-                    .checked_sub(1)
+                && (0..fragment.paragraph)
+                    .rev()
+                    .find(|&before| laid.lines.get(before).is_none_or(|&count| count > 0))
                     .and_then(|before| flow.get(before))
                     .is_none_or(|before| before.section != flowed.section);
             let continuous = sections

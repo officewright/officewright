@@ -27,6 +27,7 @@ unstable-drawing = []
 # Flate (zlib) compression of content and font streams. officewright-opc reads ZIP
 # archives with it, so the workspace builds it already.
 miniz_oxide = { version = "0.9.1", default-features = false, features = [
+  "block-boundary",
   "with-alloc",
 ] }
 officewright-core.workspace = true

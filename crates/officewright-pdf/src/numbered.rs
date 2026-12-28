@@ -49,6 +49,11 @@ impl<T> Numbered<T> {
         &self.things
     }
 
+    /// The things by their numbers, without what finds a number.
+    pub(crate) fn into_things(self) -> Vec<T> {
+        self.things
+    }
+
     /// Whether the numbers are kept to look things up.
     #[cfg(test)]
     pub(crate) fn has_numbers(&self) -> bool {
