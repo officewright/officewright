@@ -157,6 +157,8 @@ impl State {
             }) => reaches_past(glyf, face.data(), face.glyph_count(), &mut components),
             _ => false,
         };
+        let cff = tables.as_ref().ok().and_then(|tables| tables.cff.as_ref());
+        let box_work = cff.map_or(0, |(range, _)| crate::cff::box_work(range.len()));
         Self {
             face: tables,
             sound: vec![0; 1024],
@@ -167,7 +169,7 @@ impl State {
             past: vec![0; 1024],
             notdef_past,
             boxes: HashMap::new(),
-            box_work: crate::cff::MAX_CHECK_WORK,
+            box_work,
         }
     }
 
@@ -1132,8 +1134,14 @@ mod tests {
         };
         let [first, second, third] = [1, 2, 3].map(GlyphId::new);
         let rectangle = Some(BoundingBox::new([100, 200, 140, 260]));
-        // Each program is 8 operands and operators.
-        let all = crate::cff::MAX_CHECK_WORK;
+        let table = {
+            face.glyph_bounding_box(GlyphId::NOTDEF);
+            let state = face.subset_check().0.lock().unwrap();
+            let tables = state.as_ref().unwrap().face.as_ref().unwrap();
+            tables.cff.as_ref().unwrap().0.len()
+        };
+        // Each program is 8 operands and operators, and that of .notdef 1.
+        let all = crate::cff::box_work(table) - 1;
         for _ in 0..3 {
             assert_eq!(face.glyph_bounding_box(first), rectangle);
             assert_eq!(face.clone().glyph_bounding_box(first), rectangle);
@@ -1151,6 +1159,7 @@ mod tests {
         assert_eq!(left(&face), 92);
         // What boxes read is apart from what the checks of a subset read, both ways.
         leave(0);
+        let all = crate::cff::MAX_CHECK_WORK;
         let checks = |face: &FontFace| {
             let state = face.subset_check().0.lock().unwrap();
             let state = state.as_ref().unwrap();

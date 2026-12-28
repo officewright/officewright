@@ -614,6 +614,16 @@ pub(crate) fn check(
 /// one subset may read.
 pub(crate) const MAX_CHECK_WORK: u32 = 4 * MAX_STEPS;
 
+/// How many operands, operators and hint mask bytes finding the boxes of the glyphs of a face
+/// may read, one glyph after another, in a `CFF ` table of `len` bytes: 16 for each, so that
+/// all the fonts of a document take time in proportion to their size, whatever subroutines call
+/// each other in them, and [`MAX_CHECK_WORK`] at most. Following every glyph of a real font reads
+/// less than 2 for each (Noto Sans CJK, the fonts of GNU FreeFont and those of Ghostscript).
+pub(crate) fn box_work(len: usize) -> u32 {
+    let work = len.saturating_mul(16);
+    u32::try_from(work).map_or(MAX_CHECK_WORK, |work| work.min(MAX_CHECK_WORK))
+}
+
 /// What checking a face's CFF glyphs one at a time, and finding the boxes of their ink, needs
 /// of its `CFF ` table, read once: where its INDEXes are in the table, the font names and the
 /// matrices of its Font DICTs, and the numbers of subroutines counted so far, since counting
@@ -3392,6 +3402,20 @@ pub(crate) mod tests {
         glyphs[2] = vec![34, 29, 34, 29, 14];
         glyphs[3] = [&AT[..], &[21], &RECTANGLE, &[14]].concat();
         let cff = programs(&glyphs, &global, &[vec![]], None);
+        // A face reads no more for them than fits the size of its table, a few KB here, so
+        // glyph 1 has no box in it, which a subset can hold, and what it read is gone.
+        let face = face_of(cff.clone(), 1000);
+        let rectangle = Some([100, 200, 140, 260]);
+        assert_eq!(
+            [3, 1, 3, 4].map(|glyph| box_of(&face, glyph)),
+            [rectangle, None, rectangle, None]
+        );
+        face.check_subset_glyph(crate::font::GlyphId::new(1))
+            .unwrap();
+        assert_eq!(box_work(1000), 16_000);
+        assert_eq!(box_work(1 << 22), MAX_CHECK_WORK);
+        assert_eq!(box_work(usize::MAX), MAX_CHECK_WORK);
+
         let font = crate::testing::TestFont::new("Test Sans")
             .with_table(b"CFF ", cff)
             .without_table(b"glyf")

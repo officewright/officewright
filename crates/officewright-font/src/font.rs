@@ -433,8 +433,8 @@ impl FontFace {
     ///
     /// `None` if the face has no such glyph or its outline cannot be read: also where a subset
     /// could not hold it ([`Self::check_subset_glyph`]), where the font's matrices move it or
-    /// leave it no area, where it is past the numbers of a box, and where finding the boxes of
-    /// the face's CFF outlines has read as much of them as its checks may.
+    /// leave it no area, where it is past the numbers of a box, and where the subroutines of CFF
+    /// outlines make them take much longer to follow than the size of their table lets expect.
     ///
     /// ```
     /// use officewright_font::FontFace;

@@ -4,8 +4,8 @@
 //! no point of what is filled is outside the box, none of its edges is farther out than the
 //! outline comes or than its control points are, and an outline that fits a box has one. A
 //! glyph with a box can go into a subset, and asked for again the box is the same.
-//! Subroutines that call each other multiply what a glyph reads, so the time-out checks the
-//! limit on that.
+//! An outline has a box unless its subroutines make it long for the size of its table, so the
+//! second reading stops there too.
 //!
 //! The first byte picks the units of the em and the font's matrix, the second is the length of
 //! the global subroutine, which follows it, then the same for the local one; the rest is the
@@ -30,9 +30,6 @@ const MATRICES: [(&[&str; 4], [f64; 4]); 4] = [
     ),
     (&["0", "0.001", "-0.002", "0"], [0.0, 0.001, -0.002, 0.0]),
 ];
-
-/// How many operators and operands the second reading follows.
-const STEPS: usize = 50_000;
 
 /// How far an edge may be on the wrong side of a whole number and still count as on it.
 const ROUNDING: f64 = 0.0101;
@@ -59,7 +56,8 @@ fuzz_target!(|data: &[u8]| {
 
     // The outline in the units of the face.
     let mut outline = Outline::default();
-    let mut left = STEPS;
+    // Half of what the box may take, since that counts the bytes of hint masks as well.
+    let mut left = 8 * cff.len();
     if outline.run(glyph, [global, local], 0, &mut left).is_none() {
         return;
     }
