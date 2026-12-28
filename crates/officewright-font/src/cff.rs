@@ -72,6 +72,8 @@ use std::ops::Range;
 use skrifa::raw::FontRef;
 
 use crate::error::{Cause, Error, Result};
+use crate::font::BoundingBox;
+use crate::ink::Ink;
 use crate::subset::subsetter_table;
 
 /// The most characters a real number may have; the subsetter rejects longer ones.
@@ -315,6 +317,19 @@ impl Operand {
         }
     }
 
+    /// The number a PDF gives for the operand: the subsetter reads a real as an f32, and writes
+    /// the decimals of that.
+    fn as_f64(&self) -> f64 {
+        match self {
+            Self::Integer(value) => f64::from(*value),
+            Self::Real(text) => text
+                .parse()
+                .and_then(|value: f32| value.to_string().parse())
+                // One that is read parses.
+                .unwrap_or(f64::NAN),
+        }
+    }
+
     /// The operand as an offset or size, as the subsetter's `as_u32` takes it.
     fn as_usize(&self) -> Option<usize> {
         usize::try_from(self.as_i32()?).ok()
@@ -338,11 +353,20 @@ fn offset(operands: &[Operand]) -> Option<usize> {
     offset.as_usize()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many bytes of DICT data [`operators`] has read in this thread, so that a test can
+    /// tell how often it reads the same.
+    static DICT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The operators of DICT data with their operands, as the subsetter's `DictionaryParser`
 /// reads them: reading stops at an operand it cannot read, an operator keeps at most 48
 /// operands, and operands after the last operator are not written back, so they are
 /// left out.
 fn operators(dict: &[u8]) -> Vec<(u16, Vec<Operand>)> {
+    #[cfg(test)]
+    DICT_BYTES.with(|read| read.set(read.get() + dict.len()));
     let mut operators = Vec::new();
     let mut operands = Vec::new();
     let mut at = 0;
@@ -599,10 +623,20 @@ pub(crate) fn check(
 /// one subset may read.
 pub(crate) const MAX_CHECK_WORK: u32 = 4 * MAX_STEPS;
 
-/// What checking a face's CFF glyphs one at a time needs of its `CFF ` table, read once:
-/// where its INDEXes are in the table, the font names of its Font DICTs, and the numbers
-/// of subroutines checks have counted, since counting them takes as long as there are
-/// subroutines.
+/// How many operands, operators and hint mask bytes finding the boxes of the glyphs of a face
+/// may read, one glyph after another, in a `CFF ` table of `len` bytes: 16 for each, so that
+/// all the fonts of a document take time in proportion to their size, whatever subroutines call
+/// each other in them, and [`MAX_CHECK_WORK`] at most. Following every glyph of a real font reads
+/// less than 2 for each (Noto Sans CJK, the fonts of GNU FreeFont and those of Ghostscript).
+pub(crate) fn box_work(len: usize) -> u32 {
+    let work = len.saturating_mul(16);
+    u32::try_from(work).map_or(MAX_CHECK_WORK, |work| work.min(MAX_CHECK_WORK))
+}
+
+/// What checking a face's CFF glyphs one at a time, and finding the boxes of their ink, needs
+/// of its `CFF ` table, read once: where its INDEXes are in the table, the font names and the
+/// matrices of its Font DICTs, and the numbers of subroutines counted so far, since counting
+/// them takes as long as there are subroutines.
 #[derive(Debug)]
 pub(crate) struct CffGlyphs {
     charstrings: Place,
@@ -614,6 +648,9 @@ pub(crate) struct CffGlyphs {
     fd_select: Option<usize>,
     /// The string ID of the font name each Font DICT of a CID-keyed font gives, if any.
     font_names: Vec<Option<u16>>,
+    /// How the outlines of the glyphs with the subroutines of the same number in `local` are
+    /// drawn in a PDF ([`drawn_matrix`]).
+    matrices: Vec<Option<[f64; 4]>>,
 }
 
 /// Where an INDEX is in the table: its offsets and its data.
@@ -681,9 +718,99 @@ impl CffGlyphs {
                 .fd_select
                 .map(|fd_select| within(cff, fd_select).start),
             font_names: programs.font_names,
+            matrices: programs.matrices,
         };
         Some((range, glyphs))
     }
+
+    /// The Font DICT of `glyph`, 0 in a SID-keyed font; `None` where the FDSelect has none.
+    fn font_dict(&self, cff: &[u8], glyph: u16) -> Option<usize> {
+        match self.fd_select {
+            Some(at) => font_dict(cff.get(at..).unwrap_or_default(), glyph).map(usize::from),
+            None => Some(0),
+        }
+    }
+
+    /// Walks the charstring of `glyph`, of Font DICT `font_dict`, as [`walk_glyph`] does,
+    /// keeping the numbers of subroutines it counts.
+    fn walk<D: Drawing>(
+        &mut self,
+        cff: &[u8],
+        glyph: u16,
+        font_dict: Option<usize>,
+        drawing: D,
+        steps: &mut u32,
+    ) -> std::result::Result<D, Stop> {
+        let local = font_dict
+            .and_then(|font_dict| self.local.get_mut(font_dict))
+            .ok_or(Stop::Unreadable)?;
+        let global = self.global.subroutines(cff);
+        let local_subrs = local.subroutines(cff);
+        let charstrings = self.charstrings.index(cff);
+        let walked = walk_glyph(&charstrings, &global, &local_subrs, glyph, drawing, steps);
+        self.global.count = global.count.get().copied();
+        local.count = local_subrs.count.get().copied();
+        walked
+    }
+}
+
+/// The FontMatrix of a DICT with these operators, if it has one. Of an operator given twice, the
+/// subsetter keeps the last; one that has not six operands makes it fail on the table.
+fn font_matrix(dict: &[(u16, Vec<Operand>)]) -> Option<[f64; 6]> {
+    let mut last = dict.iter().rev();
+    let (_, operands) = last.find(|(operator, _)| *operator == FONT_MATRIX)?;
+    let entries: Vec<f64> = operands.iter().map(Operand::as_f64).collect();
+    entries.try_into().ok()
+}
+
+/// How a viewer draws the outlines of the glyphs of a font program that the subsetter writes
+/// from DICTs with these matrices ([`font_matrix`]), `first` that of the glyphs' Font DICT in a
+/// CID-keyed font and `then` that of the Top DICT: the linear part of the matrix that takes a
+/// point of theirs to a share of the font size, a thousandth where neither DICT has one. `None`
+/// for one that moves the outline as well, which viewers draw each their own way, and for one
+/// that leaves it no area, which they replace with another.
+fn drawn_matrix(first: Option<[f64; 6]>, then: Option<[f64; 6]>) -> Option<[f64; 4]> {
+    if [first, then]
+        .iter()
+        .flatten()
+        .any(|[.., x, y]| (*x, *y) != (0.0, 0.0))
+    {
+        return None;
+    }
+    let linear = match (first, then) {
+        (Some([a, b, c, d, ..]), Some([e, f, g, h, ..])) => {
+            [a * e + b * g, a * f + b * h, c * e + d * g, c * f + d * h]
+        }
+        (Some([a, b, c, d, ..]), None) | (None, Some([a, b, c, d, ..])) => [a, b, c, d],
+        (None, None) => [0.001, 0.0, 0.0, 0.001],
+    };
+    let [a, b, c, d] = linear;
+    let area = a * d - b * c;
+    (area.is_finite() && area != 0.0).then_some(linear)
+}
+
+/// The box of the ink of `glyph` in a face of `units_per_em` units whose `CFF ` table is `cff`,
+/// where a PDF shows it: all zeros for a glyph that draws nothing, `None` where the outline
+/// cannot be read or the subsetter does not take it. `glyphs` is what [`CffGlyphs::read`] read
+/// of the table.
+///
+/// Following the outline may read no more operands, operators and hint mask bytes than one
+/// subset may, nor than is left of `work`, which it takes what it read off.
+pub(crate) fn glyph_box(
+    cff: &[u8],
+    glyphs: &mut CffGlyphs,
+    glyph: u16,
+    units_per_em: u16,
+    work: &mut u32,
+) -> Option<BoundingBox> {
+    let font_dict = glyphs.font_dict(cff, glyph)?;
+    let matrix = (*glyphs.matrices.get(font_dict)?)?;
+    let limit = MAX_STEPS.min(*work);
+    let mut left = limit;
+    let ink = Ink::new(matrix, units_per_em);
+    let walked = glyphs.walk(cff, glyph, Some(font_dict), ink, &mut left);
+    *work -= limit - left;
+    walked.ok()?.into_box()
 }
 
 /// Fails if the subsetter, which takes `cff`, the `CFF ` table of face `face`, when it
@@ -710,27 +837,12 @@ pub(crate) fn check_glyph(
         face,
         source: Cause::new(format!("glyph {glyph}: {reason}")),
     };
-    let font_dict = match glyphs.fd_select {
-        Some(at) => font_dict(cff.get(at..).unwrap_or_default(), glyph),
-        None => Some(0),
-    };
+    let font_dict = glyphs.font_dict(cff, glyph);
     // The work left bounds the walk where it is less than the steps left.
     let by_work = *work < steps;
     let limit = steps.min(*work);
     let mut left = limit;
-    let walked = match font_dict.and_then(|font_dict| glyphs.local.get_mut(usize::from(font_dict)))
-    {
-        Some(local) => {
-            let global = glyphs.global.subroutines(cff);
-            let local_subrs = local.subroutines(cff);
-            let charstrings = glyphs.charstrings.index(cff);
-            let walked = walk_glyph(&charstrings, &global, &local_subrs, glyph, &mut left);
-            glyphs.global.count = global.count.get().copied();
-            local.count = local_subrs.count.get().copied();
-            walked
-        }
-        None => Err(Stop::Unreadable),
-    };
+    let walked = glyphs.walk(cff, glyph, font_dict, (), &mut left);
     let read = limit - left;
     *work -= read;
     match walked {
@@ -784,7 +896,7 @@ pub(crate) fn check_glyph(
     }
     let sid = font_dict
         .filter(|_| glyphs.fd_select.is_some())
-        .and_then(|font_dict| *glyphs.font_names.get(usize::from(font_dict))?);
+        .and_then(|font_dict| *glyphs.font_names.get(font_dict)?);
     if let Some(sid) = sid {
         let strings = glyphs.strings.index(cff);
         let string = sid
@@ -835,6 +947,9 @@ struct Programs<'a> {
     global: Subroutines<'a>,
     /// The local subroutines of a SID-keyed font, or of each Font DICT of a CID-keyed one.
     local: Vec<Subroutines<'a>>,
+    /// How the outlines of the glyphs with the subroutines of the same number in `local` are
+    /// drawn in a PDF ([`drawn_matrix`]).
+    matrices: Vec<Option<[f64; 4]>>,
     /// A CID-keyed font's FDSelect, from its format byte on.
     fd_select: Option<&'a [u8]>,
     /// The DICTs whose real numbers the subsetter may write back: the Top DICT, and the
@@ -883,6 +998,9 @@ impl<'a> Programs<'a> {
             return None;
         }
         let mut font_names = Vec::new();
+        // Read once, however many Font DICTs come before it.
+        let top_matrix = font_matrix(&top);
+        let mut matrices = Vec::new();
         let (local, fd_select) = if top.iter().any(|(operator, _)| *operator == ROS) {
             let (font_dicts, _) = parsed_index(cff, offset(last(FD_ARRAY)?)?)?;
             let fd_select = cff.get(offset(last(FD_SELECT)?)?..)?;
@@ -954,10 +1072,11 @@ impl<'a> Programs<'a> {
                 written.extend(private);
                 local.push(subrs);
             }
-            font_names = font_dicts
-                .iter()
-                .map(|font_dict| font_name(font_dict))
-                .collect();
+            for font_dict in &font_dicts {
+                let font_dict = operators(font_dict);
+                font_names.push(font_name(&font_dict));
+                matrices.push(drawn_matrix(font_matrix(&font_dict), top_matrix));
+            }
             if last(FONT_MATRIX).is_none() {
                 scaled = font_dicts;
             }
@@ -977,6 +1096,7 @@ impl<'a> Programs<'a> {
                 }
                 None => Subroutines::none(),
             };
+            matrices.push(drawn_matrix(None, top_matrix));
             (vec![subrs], None)
         };
         Some(Read::Programs(Box::new(Self {
@@ -985,6 +1105,7 @@ impl<'a> Programs<'a> {
             font_names,
             global: Subroutines::new(global),
             local,
+            matrices,
             fd_select,
             written,
             scaled,
@@ -1032,20 +1153,22 @@ impl<'a> Programs<'a> {
             .local
             .get(usize::from(font_dict))
             .ok_or(Stop::Unreadable)?;
-        walk_glyph(&self.charstrings, &self.global, local, glyph, steps)
+        walk_glyph(&self.charstrings, &self.global, local, glyph, (), steps)
     }
 }
 
 /// Walks the charstring of `glyph` among `charstrings`, with the `global` and `local`
 /// subroutines it may call, as the subsetter decompiles it, reading at most `steps`
-/// operands, operators and hint mask bytes, and takes those it read off `steps`.
-fn walk_glyph<'a>(
+/// operands, operators and hint mask bytes, and takes those it read off `steps`. Returns
+/// `drawing`, which has followed the operators that draw.
+fn walk_glyph<'a, D: Drawing>(
     charstrings: &Index<'a>,
     global: &'a Subroutines<'a>,
     local: &'a Subroutines<'a>,
     glyph: u16,
+    drawing: D,
     steps: &mut u32,
-) -> std::result::Result<(), Stop> {
+) -> std::result::Result<D, Stop> {
     let charstring = charstrings
         .get(usize::from(glyph))
         .ok_or(Stop::Unreadable)?;
@@ -1056,10 +1179,11 @@ fn walk_glyph<'a>(
         hints: 0,
         mask_bytes: 0,
         steps: *steps,
+        drawing,
     };
     let walked = walk.run(charstring, 1);
     *steps = walk.steps;
-    walked.map(|_| ())
+    walked.map(|_| walk.drawing)
 }
 
 /// The subroutines of the Private DICT at `private`, which the subsetter finds by the
@@ -1084,9 +1208,8 @@ fn local_subrs(cff: &[u8], private: Range<usize>) -> Option<Subroutines<'_>> {
 /// `parse_font_dict` keeps it (`parse_sid`: one operand, a whole number from 0 to 65535);
 /// `None` without one. A Font DICT whose last FontName is no string ID makes the
 /// subsetter fail on the table whatever it keeps.
-fn font_name(font_dict: &[u8]) -> Option<u16> {
-    let operators = operators(font_dict);
-    let (_, operands) = operators
+fn font_name(font_dict: &[(u16, Vec<Operand>)]) -> Option<u16> {
+    let (_, operands) = font_dict
         .iter()
         .rev()
         .find(|(operator, _)| *operator == FONT_NAME)?;
@@ -1218,22 +1341,41 @@ enum End {
     EndChar,
 }
 
+/// What the numbers of a charstring count: 16.16 fixed-point numbers are so many to one.
+pub(crate) const FIXED: f64 = 65536.0;
+
+/// What a [`Walk`] does with the operators of a charstring that draw.
+pub(crate) trait Drawing {
+    /// Follows `operator` with the operands it has, in 16.16 fixed-point numbers: a move, line,
+    /// curve or flex, endchar, or a hint mask, whose hints are taken off before. `None` where it
+    /// cannot be followed, which makes the glyph unreadable.
+    fn follow(&mut self, operator: u16, operands: &[i32]) -> Option<()>;
+}
+
+/// Draws nothing: the subsetter copies the operators whatever they draw.
+impl Drawing for () {
+    fn follow(&mut self, _: u16, _: &[i32]) -> Option<()> {
+        Some(())
+    }
+}
+
 /// A glyph's charstring and the subroutines it calls, walked as subsetter 0.2.6's
 /// `Decompiler` (`src/cff/charstring.rs`) decompiles them, keeping only what it needs
 /// to count stem hints: the operands, and the hints so far.
-struct Walk<'a> {
+struct Walk<'a, D> {
     global: &'a Subroutines<'a>,
     local: &'a Subroutines<'a>,
-    /// Each operand as an `i32`, `None` for one with a fraction.
-    stack: Vec<Option<i32>>,
+    /// The operands, in 16.16 fixed-point numbers.
+    stack: Vec<i32>,
     hints: u32,
     /// The length of a hint mask, set at the first.
     mask_bytes: usize,
     /// How many more operands, operators and hint mask bytes the walk may read.
     steps: u32,
+    drawing: D,
 }
 
-impl Walk<'_> {
+impl<D: Drawing> Walk<'_, D> {
     fn run(&mut self, charstring: &[u8], depth: u8) -> std::result::Result<End, Stop> {
         if depth > MAX_CALL_DEPTH {
             return Err(Stop::Unreadable);
@@ -1263,12 +1405,15 @@ impl Walk<'_> {
                 // hstem, vstem, hstemhm and vstemhm.
                 1 | 3 | 18 | 23 => self.count_hints()?,
                 // Path operators, and hflex, flex, hflex1 and flex1.
-                4..=8 | 21 | 22 | 24..=27 | 30 | 31 | 0x0C22..=0x0C25 => self.stack.clear(),
+                4..=8 | 21 | 22 | 24..=27 | 30 | 31 | 0x0C22..=0x0C25 => {
+                    self.draw(operator)?;
+                    self.stack.clear();
+                }
                 // return
                 11 => return Ok(End::Return),
                 // callsubr and callgsubr
                 10 | 29 => {
-                    let index = self.stack.pop().flatten().ok_or(Stop::Unreadable)?;
+                    let index = self.stack.pop().and_then(whole).ok_or(Stop::Unreadable)?;
                     let subrs = if operator == 29 {
                         self.global
                     } else {
@@ -1286,6 +1431,7 @@ impl Walk<'_> {
                         self.mask_bytes = usize::try_from(self.hints.div_ceil(8))
                             .map_err(|_| Stop::Unreadable)?;
                     }
+                    self.draw(operator)?;
                     at = at
                         .checked_add(self.mask_bytes)
                         .filter(|&end| end <= charstring.len())
@@ -1301,11 +1447,20 @@ impl Walk<'_> {
                 // endchar; with four operands it would be an accented character, which
                 // the subsetter does not implement.
                 14 if self.stack.len() >= 4 => return Err(Stop::Unsupported),
-                14 => return Ok(End::EndChar),
+                14 => {
+                    self.draw(operator)?;
+                    return Ok(End::EndChar);
+                }
                 _ => return Err(Stop::Unreadable),
             }
         }
         Ok(End::Return)
+    }
+
+    fn draw(&mut self, operator: u16) -> std::result::Result<(), Stop> {
+        self.drawing
+            .follow(operator, &self.stack)
+            .ok_or(Stop::Unreadable)
     }
 
     /// Counts the operands of a stem operator, two for each hint, and takes them off.
@@ -1320,39 +1475,45 @@ impl Walk<'_> {
     }
 }
 
-/// A charstring number at the start of `data` as the subsetter reads it, as an `i32`
-/// (`None` for a 16.16 fixed number with a fraction), and its length.
-fn charstring_number(data: &[u8]) -> Option<(Option<i32>, usize)> {
+/// A charstring number at the start of `data` as the subsetter reads it, as a 16.16 fixed-point
+/// number, which holds every one, and its length.
+fn charstring_number(data: &[u8]) -> Option<(i32, usize)> {
+    // Within the 16 bits before the point.
+    let integer = |value: i32| value * 65536;
     match *data.first()? {
         28 => Some((
-            Some(i32::from(i16::from_be_bytes([
+            integer(i32::from(i16::from_be_bytes([
                 *data.get(1)?,
                 *data.get(2)?,
             ]))),
             3,
         )),
-        b0 @ 32..=246 => Some((Some(i32::from(b0) - 139), 1)),
+        b0 @ 32..=246 => Some((integer(i32::from(b0) - 139), 1)),
         b0 @ 247..=250 => Some((
-            Some((i32::from(b0) - 247) * 256 + i32::from(*data.get(1)?) + 108),
+            integer((i32::from(b0) - 247) * 256 + i32::from(*data.get(1)?) + 108),
             2,
         )),
         b0 @ 251..=254 => Some((
-            Some(-(i32::from(b0) - 251) * 256 - i32::from(*data.get(1)?) - 108),
+            integer(-(i32::from(b0) - 251) * 256 - i32::from(*data.get(1)?) - 108),
             2,
         )),
         255 => {
             let bytes: [u8; 4] = data.get(1..5)?.try_into().ok()?;
-            // As the subsetter's `as_i32` converts it: in `f32`, a whole number only.
-            let value = i32::from_be_bytes(bytes) as f32 / 65536.0;
-            let whole = (value.fract() == 0.0).then_some(value as i32);
-            Some((whole, 5))
+            Some((i32::from_be_bytes(bytes), 5))
         }
         _ => None,
     }
 }
 
+/// A charstring number as the subsetter's `as_i32` takes it: `None` for one with a fraction,
+/// in an `f32`.
+fn whole(number: i32) -> Option<i32> {
+    let value = number as f32 / 65536.0;
+    (value.fract() == 0.0).then_some(value as i32)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::face::OutlineFormat;
 
@@ -2928,6 +3089,427 @@ mod tests {
         );
     }
 
+    /// The test font, of `units_per_em` units, with `cff` as its outlines.
+    fn face_of(cff: Vec<u8>, units_per_em: u16) -> crate::font::FontFace {
+        let font = crate::testing::TestFont::new("Test Sans")
+            .units_per_em(units_per_em)
+            .with_table(b"CFF ", cff)
+            .without_table(b"glyf")
+            .without_table(b"loca")
+            .build();
+        crate::font::FontFace::from_bytes(font, 0).unwrap()
+    }
+
+    /// A face whose glyphs 1 to 4 are rectangles of CFF outlines, each program 8 operands and
+    /// operators.
+    pub(crate) fn face_of_rectangles() -> crate::font::FontFace {
+        let glyph = [&AT[..], &[21], &RECTANGLE, &[14]].concat();
+        let mut glyphs = vec![glyph; 5];
+        glyphs[0] = vec![14];
+        face_of(programs(&glyphs, &[], &[vec![]], None), 1000)
+    }
+
+    /// The box of glyph `glyph` of `face`: left, bottom, right and top.
+    fn box_of(face: &crate::font::FontFace, glyph: u16) -> Option<[i16; 4]> {
+        let found = face.glyph_bounding_box(crate::font::GlyphId::new(glyph))?;
+        Some([found.x_min(), found.y_min(), found.x_max(), found.y_max()])
+    }
+
+    /// 100 and 200 as operands, and a rectangle from the current point: 40 across, 60 up and 40
+    /// back.
+    const AT: [u8; 3] = [239, 247, 92];
+    const RECTANGLE: [u8; 4] = [179, 199, 99, 6];
+
+    #[test]
+    fn finds_the_ink_of_a_glyph_through_its_program() {
+        let boxed = |program: &[&[u8]]| {
+            let cff = programs(&glyphs_with(1, program.concat()), &[], &[vec![]], None);
+            box_of(&face_of(cff, 1000), 1)
+        };
+        let there = Some([100, 200, 140, 260]);
+        let end = &[14][..];
+        assert_eq!(boxed(&[&AT, &[21], &RECTANGLE, end]), there);
+        // With the width, 0, first, before the move, a stem, a hint mask or endchar.
+        let width = &[139][..];
+        assert_eq!(boxed(&[width, &AT, &[21], &RECTANGLE, end]), there);
+        for stem in [1, 3, 18, 23] {
+            for before in [&[][..], width] {
+                let hints = [before, &[140, 150, stem]].concat();
+                assert_eq!(
+                    boxed(&[&hints, &AT, &[21], &RECTANGLE, end]),
+                    there,
+                    "{stem}"
+                );
+            }
+        }
+        for mask in [19, 20] {
+            // Three stems, the last declared by the mask, whose byte reads as a move.
+            let hints = [139, 140, 150, 140, 150, 18, 140, 150, mask, 21];
+            // A second mask, between two contours.
+            let second = [&[mask, 21][..], &AT, &[21], &RECTANGLE].concat();
+            assert_eq!(
+                boxed(&[&hints, &AT, &[21], &RECTANGLE, &second, end]),
+                Some([100, 200, 240, 520]),
+                "{mask}"
+            );
+            // Operands before a mask that declares no hints are none of the line's after it.
+            assert_eq!(
+                boxed(&[&hints, &AT, &[21], &[140, mask, 21], &RECTANGLE, end]),
+                None,
+                "{mask}"
+            );
+        }
+        assert_eq!(boxed(&[&[139, 14]]), Some([0; 4]));
+        // With more than the width before endchar, viewers draw nothing of the outline.
+        for more in [&[139, 139][..], &[139, 139, 139]] {
+            assert_eq!(boxed(&[&AT, &[21], &RECTANGLE, more, end]), None);
+        }
+        // hflex, flex, hflex1 and flex1, each against its two curves as rrcurveto draws them.
+        let bytes = |ways: &[i32]| -> Vec<u8> {
+            let byte = |way: &i32| u8::try_from(way + 139).unwrap();
+            ways.iter().map(byte).collect()
+        };
+        for (operator, ways, curves) in [
+            (
+                34,
+                &[50, 60, 90, 40, 45, 55, 35][..],
+                [50, 0, 60, 90, 40, 0, 45, 0, 55, -90, 35, 0],
+            ),
+            (
+                35,
+                &[50, 5, 60, 90, 40, 8, 45, -9, 55, -70, 35, 20, 50],
+                [50, 5, 60, 90, 40, 8, 45, -9, 55, -70, 35, 20],
+            ),
+            (
+                36,
+                &[50, 15, 60, 90, 40, 45, 55, -65, 35],
+                [50, 15, 60, 90, 40, 0, 45, 0, 55, -65, 35, -40],
+            ),
+            (
+                37,
+                &[50, 15, 60, 90, 40, 5, 45, -5, 55, -65, 35],
+                [50, 15, 60, 90, 40, 5, 45, -5, 55, -65, 35, -40],
+            ),
+        ] {
+            let plain = boxed(&[&AT, &[21], &bytes(&curves), &[8], end]);
+            assert!(plain.is_some_and(|found| found != [0; 4]));
+            let flex = boxed(&[&AT, &[21], &bytes(ways), &[12, operator], end]);
+            assert_eq!(flex, plain, "{operator}");
+        }
+        // A program that just ends, which viewers draw too.
+        assert_eq!(boxed(&[&AT, &[21], &RECTANGLE]), there);
+        // What comes after endchar is not drawn.
+        assert_eq!(boxed(&[&AT, &[21], &RECTANGLE, end, &RECTANGLE]), there);
+        // Numbers of 16.16: from 100.5 and 200.25.
+        let fraction = [255, 0, 100, 0x80, 0, 255, 0, 200, 0x40, 0, 21];
+        assert_eq!(
+            boxed(&[&fraction, &RECTANGLE, end]),
+            Some([100, 200, 141, 261])
+        );
+        // The other glyphs draw nothing, and there is none past the last.
+        let face = face_of(
+            programs(&glyphs_with(1, vec![14]), &[], &[vec![]], None),
+            1000,
+        );
+        let boxes = [0, 1, 4, 5].map(|glyph| box_of(&face, glyph));
+        assert_eq!(boxes, [Some([0; 4]), Some([0; 4]), Some([0; 4]), None]);
+    }
+
+    #[test]
+    fn what_the_subsetter_refuses_has_no_box() {
+        let rectangle = [&AT[..], &[21], &RECTANGLE].concat();
+        let glyph = |end: &[u8]| [&rectangle[..], end].concat();
+        for (end, sound) in [
+            (&[14][..], true),
+            // An accented letter out of two others, with and without the width.
+            (&[139, 139, 204, 205, 14], false),
+            (&[139, 139, 139, 204, 205, 14], false),
+            // Arithmetic, storage and conditional operators: add, put, ifelse, random.
+            (&[140, 141, 12, 10, 22, 14], false),
+            (&[140, 141, 12, 20, 14], false),
+            (&[139, 140, 141, 142, 12, 22, 22, 14], false),
+            (&[12, 23, 22, 14], false),
+            // A reserved operator, and a number that is cut off.
+            (&[2, 14], false),
+            (&[28, 0], false),
+        ] {
+            let cff = programs(&glyphs_with(1, glyph(end)), &[], &[vec![]], None);
+            let face = face_of(cff, 1000);
+            let checked = face.check_subset_glyph(crate::font::GlyphId::new(1));
+            assert_eq!(checked.is_ok(), sound, "{end:?}");
+            assert_eq!(box_of(&face, 1).is_some(), sound, "{end:?}");
+        }
+        // Nor has any glyph of a face that no subset can be made of.
+        let mut glyphs = glyphs_with(1, glyph(&[14]));
+        glyphs[0] = vec![12, 10];
+        assert_eq!(
+            box_of(&face_of(programs(&glyphs, &[], &[vec![]], None), 1000), 1),
+            None
+        );
+    }
+
+    #[test]
+    fn finds_the_ink_that_subroutines_draw() {
+        // Subroutine 0 (operand -107, the byte 32) of each kind.
+        let across = [&RECTANGLE[..], &[11]].concat();
+        let up = [&RECTANGLE[..3], &[7, 11]].concat();
+        let glyph = |call| [&AT[..], &[21, 32, call, 14]].concat();
+        let mut glyphs = glyphs_with(1, glyph(29));
+        glyphs[2] = glyph(10);
+        glyphs[4] = glyph(10);
+        let cid = programs(
+            &glyphs,
+            std::slice::from_ref(&across),
+            &[vec![up.clone()], vec![across.clone()]],
+            Some(&[3, 0, 2, 0, 0, 0, 0, 3, 1, 0, 5]),
+        );
+        let face = face_of(cid, 1000);
+        let (wide, high) = (Some([100, 200, 140, 260]), Some([100, 200, 160, 240]));
+        // Glyph 2 with the local subroutines of Font DICT 0, glyph 4 with those of 1.
+        let boxes = [1, 2, 4].map(|glyph| box_of(&face, glyph));
+        assert_eq!(boxes, [wide, high, wide]);
+        // One that ends the glyph, and one that the font does not have.
+        let glyph = |subr| [&AT[..], &[21, subr, 29], &RECTANGLE, &[14]].concat();
+        let ends = [&RECTANGLE[..3], &[7, 14]].concat();
+        let boxed = |subr| {
+            let glyphs = glyphs_with(1, glyph(subr));
+            box_of(
+                &face_of(
+                    programs(&glyphs, std::slice::from_ref(&ends), &[vec![]], None),
+                    1000,
+                ),
+                1,
+            )
+        };
+        assert_eq!((boxed(32), boxed(33)), (high, None));
+    }
+
+    /// A FontMatrix operator with these entries, as real numbers.
+    fn matrix_of(entries: [&str; 6]) -> Vec<u8> {
+        let mut dict = Vec::new();
+        for entry in entries {
+            let mut nibbles: Vec<u8> = entry
+                .bytes()
+                .map(|byte| match byte {
+                    b'.' => 0xA,
+                    b'-' => 0xE,
+                    digit => digit - b'0',
+                })
+                .collect();
+            nibbles.push(0xF);
+            if nibbles.len() % 2 == 1 {
+                nibbles.push(0xF);
+            }
+            dict.push(30);
+            dict.extend(nibbles.chunks(2).map(|pair| pair[0] << 4 | pair[1]));
+        }
+        [dict, vec![12, 7]].concat()
+    }
+
+    #[test]
+    fn finds_the_ink_where_the_font_matrices_take_it() {
+        // From (100, 200) to (140, 260). The expected boxes are what poppler and MuPDF draw of
+        // such fonts.
+        let glyph = [&AT[..], &[21], &RECTANGLE, &[14]].concat();
+        let scale = |by| Some([by, "0", "0", by, "0", "0"]);
+        type Matrix<'a> = Option<[&'a str; 6]>;
+        let boxed = |units, top: Matrix<'_>, font_dicts: &[Matrix<'_>]| {
+            let of = |matrix: Matrix<'_>| matrix.map(matrix_of).unwrap_or_default();
+            let cid = !font_dicts.is_empty();
+            let mut glyphs = glyphs_with(1, glyph.clone());
+            glyphs[4] = glyph.clone();
+            let cff = Spec {
+                glyphs,
+                local: vec![vec![]; font_dicts.len().max(1)],
+                // Glyph 4 alone in Font DICT 1.
+                fd_select: cid.then(|| vec![3, 0, 2, 0, 0, 0, 0, 4, 1, 0, 5]),
+                top_prefix: of(top),
+                font_dict_prefix: font_dicts.first().copied().map(of).unwrap_or_default(),
+                last_font_dict_prefix: font_dicts.last().copied().map(of).unwrap_or_default(),
+                ..Spec::default()
+            }
+            .build();
+            let face = face_of(cff, units);
+            [1, 4].map(|glyph| box_of(&face, glyph))
+        };
+        let one = |units, top, font_dicts: &[Matrix<'_>]| boxed(units, top, font_dicts)[0];
+        let plain = Some([100, 200, 140, 260]);
+        let half = Some([50, 100, 70, 130]);
+        // A name-keyed font: the Top DICT's matrix, or a thousandth, whatever `head` says.
+        assert_eq!(one(1000, None, &[]), plain);
+        assert_eq!(one(1000, scale("0.001"), &[]), plain);
+        assert_eq!(one(2000, None, &[]), Some([200, 400, 280, 520]));
+        assert_eq!(one(2000, scale("0.0005"), &[]), plain);
+        assert_eq!(one(1000, scale("0.0005"), &[]), half);
+        // 1/2048 with as many decimals as fonts write.
+        assert_eq!(one(2048, scale("0.000488281"), &[]), plain);
+        // Along one axis, slanted, turned and mirrored.
+        let top = |entries| one(1000, Some(entries), &[]);
+        assert_eq!(
+            top(["0.001", "0", "0", "0.0005", "0", "0"]),
+            Some([100, 100, 140, 130])
+        );
+        assert_eq!(
+            top(["0.001", "0", "0.0002", "0.001", "0", "0"]),
+            Some([140, 200, 192, 260])
+        );
+        assert_eq!(
+            top(["0.001", "0.0002", "0", "0.001", "0", "0"]),
+            Some([100, 220, 140, 288])
+        );
+        assert_eq!(
+            top(["0", "0.001", "-0.001", "0", "0", "0"]),
+            Some([-260, 100, -200, 140])
+        );
+        assert_eq!(
+            top(["-0.001", "0", "0", "0.001", "0", "0"]),
+            Some([-140, 200, -100, 260])
+        );
+        // A CID-keyed font: the Font DICT's of the glyph, then the Top DICT's.
+        assert_eq!(one(1000, None, &[None]), plain);
+        assert_eq!(one(1000, None, &[scale("0.001")]), plain);
+        assert_eq!(one(2000, None, &[scale("0.0005")]), plain);
+        assert_eq!(one(1000, scale("0.001"), &[None]), plain);
+        assert_eq!(one(1000, scale("0.001"), &[scale("1")]), plain);
+        assert_eq!(one(1000, scale("0.001"), &[scale("0.5")]), half);
+        assert_eq!(
+            boxed(1000, None, &[scale("0.001"), scale("0.0005")]),
+            [plain, half]
+        );
+        let slanted = Some(["0.001", "0", "0.0005", "0.001", "0", "0"]);
+        let flatter = Some(["1", "0", "0", "0.5", "0", "0"]);
+        assert_eq!(one(1000, slanted, &[flatter]), Some([150, 100, 205, 130]));
+        let flatter = Some(["0.001", "0", "0", "0.0005", "0", "0"]);
+        let slanted = Some(["1", "0", "0.5", "1", "0", "0"]);
+        assert_eq!(one(1000, flatter, &[slanted]), Some([200, 100, 270, 130]));
+        let (turned, wider) = (
+            Some(["0", "1", "-1", "0", "0", "0"]),
+            Some(["0.002", "0", "0", "0.001", "0", "0"]),
+        );
+        assert_eq!(one(1000, wider, &[turned]), Some([-520, 100, -400, 140]));
+        // Of two in a DICT, the last.
+        let twice = Spec {
+            glyphs: glyphs_with(1, glyph.clone()),
+            local: vec![vec![]],
+            top_prefix: [
+                matrix_of(["0.002", "0", "0", "0.002", "0", "0"]),
+                matrix_of(["0.0005", "0", "0", "0.0005", "0", "0"]),
+            ]
+            .concat(),
+            ..Spec::default()
+        };
+        assert_eq!(box_of(&face_of(twice.build(), 1000), 1), half);
+
+        // One that moves the outline, or leaves it no area, tells no place.
+        for (x, y) in [("0.1", "0"), ("0", "100")] {
+            let moved = |by| Some([by, "0", "0", by, x, y]);
+            assert_eq!(one(1000, moved("0.001"), &[]), None);
+            assert_eq!(one(1000, moved("0.001"), &[scale("1")]), None);
+            assert_eq!(one(1000, scale("0.001"), &[moved("1")]), None);
+            assert_eq!(one(1000, None, &[moved("0.001")]), None);
+        }
+        for flat in [
+            ["0", "0", "0", "0", "0", "0"],
+            ["0.001", "0", "0", "0", "0", "0"],
+            ["0.001", "0.002", "0.001", "0.002", "0", "0"],
+        ] {
+            assert_eq!(top(flat), None, "{flat:?}");
+            assert_eq!(one(1000, scale("0.001"), &[Some(flat)]), None, "{flat:?}");
+        }
+        // The subsetter keeps an entry as an f32, so this one is 0 in the PDF, and it fails on
+        // one that is infinite.
+        let small = ["0.", &"0".repeat(46), "1"].concat();
+        assert_eq!(one(1000, scale(&small), &[]), None);
+        assert_eq!(one(1000, scale("0.001"), &[scale(&small)]), None);
+        let large = ["1", &"0".repeat(40)].concat();
+        assert_eq!(one(1000, scale(&large), &[]), None);
+    }
+
+    #[test]
+    fn reads_a_top_dict_no_more_often_for_many_font_dicts() {
+        const TOP: usize = 100_000;
+        let glyph = [&AT[..], &[21], &RECTANGLE, &[14]].concat();
+        let read = |font_dicts: usize| {
+            let cff = Spec {
+                glyphs: glyphs_with(1, glyph.clone()),
+                local: vec![vec![]; font_dicts],
+                fd_select: Some(vec![3, 0, 1, 0, 0, 0, 0, 5]),
+                // Operators without operands, which the subsetter takes.
+                top_prefix: vec![0; TOP],
+                ..Spec::default()
+            }
+            .build();
+            let face = face_of(cff, 1000);
+            let before = DICT_BYTES.get();
+            face.check_subset_glyph(crate::font::GlyphId::new(1))
+                .unwrap();
+            assert_eq!(box_of(&face, 1), Some([100, 200, 140, 260]));
+            DICT_BYTES.get() - before
+        };
+        let (one, all) = (read(1), read(MAX_FONT_DICTS));
+        assert!(one >= TOP, "{one}");
+        assert!(all - one < TOP, "{one} bytes for one, {all} for all");
+    }
+
+    #[test]
+    fn bounds_what_finding_boxes_reads() {
+        let calls = |subr: u8, times: usize| {
+            let mut program = [subr + 32, 29].repeat(times);
+            program.push(11);
+            program
+        };
+        // Global subroutine 2 reads 12,006,001 operands and operators, so glyph 2, which calls
+        // it twice, is past the limit of a subset, and glyph 1 within it.
+        let global = [vec![11], calls(0, 2000), calls(1, 2000)];
+        let mut glyphs = glyphs_with(1, vec![34, 29, 14]);
+        glyphs[2] = vec![34, 29, 34, 29, 14];
+        glyphs[3] = [&AT[..], &[21], &RECTANGLE, &[14]].concat();
+        let cff = programs(&glyphs, &global, &[vec![]], None);
+        // A face reads no more for them than fits the size of its table, a few KB here, so
+        // glyph 1 has no box in it, which a subset can hold, and what it read is gone.
+        let face = face_of(cff.clone(), 1000);
+        let rectangle = Some([100, 200, 140, 260]);
+        assert_eq!(
+            [3, 1, 3, 4].map(|glyph| box_of(&face, glyph)),
+            [rectangle, None, rectangle, None]
+        );
+        face.check_subset_glyph(crate::font::GlyphId::new(1))
+            .unwrap();
+        assert_eq!(box_work(1000), 16_000);
+        assert_eq!(box_work(1 << 22), MAX_CHECK_WORK);
+        assert_eq!(box_work(1 << 23), MAX_CHECK_WORK);
+        // 16 times that is one past the greatest number.
+        assert_eq!(box_work(usize::MAX / 16 + 1), MAX_CHECK_WORK);
+        assert_eq!(box_work(usize::MAX), MAX_CHECK_WORK);
+
+        let font = crate::testing::TestFont::new("Test Sans")
+            .with_table(b"CFF ", cff)
+            .without_table(b"glyf")
+            .without_table(b"loca")
+            .build();
+        let font_ref = FontRef::new(&font).unwrap();
+        let (range, mut read) = CffGlyphs::read(&font_ref, &font).unwrap();
+        let cff = &font[range];
+        let mut work = MAX_CHECK_WORK;
+        let mut find = |glyph, work: &mut u32| glyph_box(cff, &mut read, glyph, 1000, work);
+        assert_eq!(find(1, &mut work), Some(BoundingBox::default()));
+        let left = MAX_CHECK_WORK - 12_006_004;
+        assert_eq!(work, left);
+        assert_eq!(find(2, &mut work), None);
+        assert_eq!(work, left - MAX_STEPS);
+        // Glyph 3 reads 8 operands and operators.
+        work = 8;
+        assert_eq!(
+            find(3, &mut work),
+            Some(BoundingBox::new([100, 200, 140, 260]))
+        );
+        assert_eq!(work, 0);
+        work = 7;
+        assert_eq!(find(3, &mut work), None);
+        assert_eq!(work, 0);
+        assert_eq!(find(4, &mut work), None);
+    }
+
     #[test]
     fn checks_the_font_name_of_each_glyphs_font_dict() {
         // Glyphs 0 to 2 in Font DICT 0, 3 and 4 in Font DICT 1, which names its font by
@@ -3534,14 +4116,23 @@ mod tests {
 
     #[test]
     fn reads_charstring_numbers_and_subroutine_biases_as_the_subsetter_does() {
-        assert_eq!(charstring_number(&[28, 0xFF, 0x9C]), Some((Some(-100), 3)));
-        assert_eq!(charstring_number(&[139]), Some((Some(0), 1)));
-        assert_eq!(charstring_number(&[247, 0]), Some((Some(108), 2)));
-        assert_eq!(charstring_number(&[254, 0xFF]), Some((Some(-1131), 2)));
-        // 16.16 fixed: 2.0 is whole, 1.5 is not.
-        assert_eq!(charstring_number(&[255, 0, 2, 0, 0]), Some((Some(2), 5)));
-        assert_eq!(charstring_number(&[255, 0, 1, 0x80, 0]), Some((None, 5)));
-        assert_eq!(charstring_number(&[28, 1]), None);
+        let number = |data: &[u8]| {
+            let (number, len) = charstring_number(data)?;
+            Some((whole(number), len))
+        };
+        assert_eq!(number(&[28, 0xFF, 0x9C]), Some((Some(-100), 3)));
+        assert_eq!(number(&[28, 0x80, 0]), Some((Some(-32768), 3)));
+        assert_eq!(number(&[139]), Some((Some(0), 1)));
+        assert_eq!(number(&[247, 0]), Some((Some(108), 2)));
+        assert_eq!(number(&[254, 0xFF]), Some((Some(-1131), 2)));
+        // 16.16 fixed: 2.0 is whole, 1.5 is not, and an `f32` does not hold the difference of
+        // the largest from 32768.
+        assert_eq!(number(&[255, 0, 2, 0, 0]), Some((Some(2), 5)));
+        assert_eq!(number(&[255, 0, 1, 0x80, 0]), Some((None, 5)));
+        assert_eq!(charstring_number(&[255, 0, 1, 0x80, 0]), Some((0x18000, 5)));
+        let largest = [255, 0x7F, 0xFF, 0xFF, 0xFF];
+        assert_eq!(number(&largest), Some((Some(32768), 5)));
+        assert_eq!(number(&[28, 1]), None);
         // The bias grows at 1,240 and 33,900 subroutines.
         let bytes = |len: usize| index_of(&vec![vec![11]; len]);
         fn subrs(bytes: &[u8]) -> Subroutines<'_> {

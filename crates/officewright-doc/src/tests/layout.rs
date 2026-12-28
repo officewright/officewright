@@ -3270,7 +3270,7 @@ fn translates_tables_with_their_rows_and_cells() {
     assert_eq!(
         left_out,
         [
-            "sections[0].blocks[0].rows[1]: the row's table property exceptions are not applied",
+            "sections[0].blocks[0].rows[1]: the row's table property exceptions (shading) are not applied; the table's are used",
             "sections[0].blocks[0].rows[2].cells[0]: a cell that does not end with a paragraph gets an empty one",
             "sections[0].blocks[0].rows[2].cells[1]: a cell that does not end with a paragraph gets an empty one",
             "sections[0].blocks[0].rows[3]: a row without cells is left out",
@@ -3839,6 +3839,33 @@ fn translates_where_a_table_floats() {
         ),
         ([0.0; 4], true)
     );
+}
+
+#[test]
+fn translates_the_spacing_between_cells_in_twips_alone() {
+    // Word takes a spacing in percent, or of type `auto` or `nil`, for none (MS-OI29500 2.1.152
+    // to 2.1.154), and so a row that has such a one under a table with none is like it.
+    let spacing = |written: &str| {
+        let body = format!(
+            r#"<w:tbl><w:tblPr>{written}</w:tblPr><w:tr><w:trPr>{written}</w:trPr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/>"#
+        );
+        let translation = translate(&open(&body));
+        assert!(translation.left_out().is_empty(), "{written}");
+        tables(&translation)[0].props().cell_spacing()
+    };
+    for (value, kind, expected) in [
+        ("15", "dxa", 0.75),
+        ("100", "dxa", 5.0),
+        ("0", "dxa", 0.0),
+        ("-15", "dxa", 0.0),
+        ("50", "pct", 0.0),
+        ("15", "auto", 0.0),
+        ("15", "nil", 0.0),
+    ] {
+        let written = format!(r#"<w:tblCellSpacing w:w="{value}" w:type="{kind}"/>"#);
+        assert_eq!(spacing(&written), Pt(expected), "{written}");
+    }
+    assert_eq!(spacing(""), Pt(0.0));
 }
 
 #[test]
@@ -5331,7 +5358,9 @@ fn translates_tables_with_their_style() {
         .collect();
     assert_eq!(
         left_out,
-        ["the table properties of the table style's conditional formats are not applied"]
+        [
+            "the table properties (cell spacing) of the table style's conditional formats are not applied"
+        ]
     );
     // What the style gives the text of its cells: bold.
     let ir = translation.document();

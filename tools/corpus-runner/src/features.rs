@@ -85,6 +85,12 @@ pub const MESSAGES: [(&str, Option<&str>); 161] = [
         Some("pictures"),
     ),
     // Tables (phase 1).
+    // Not required of the first release (decided 2026-12-28), as other styles of paragraph
+    // borders than single, thick and double.
+    (
+        "inset and outset borders of a table with spacing between its cells",
+        None,
+    ),
     (
         "rows that a vertically merged cell ties together",
         Some("tables"),
@@ -105,10 +111,6 @@ pub const MESSAGES: [(&str, Option<&str>); 161] = [
     ("a page field in a table row cut over pages", Some("tables")),
     (
         "header rows of a table in a table cell are not repeated",
-        Some("tables"),
-    ),
-    (
-        "spacing between table cells is laid out as none",
         Some("tables"),
     ),
     ("table borders are not drawn yet", Some("tables")),
@@ -392,6 +394,11 @@ mod tests {
                  large gaps, of waves, of stroked dashes or with a relief: such a border is \
                  drawn as one line of its width",
                 Class::Required("tables"),
+            ),
+            (
+                "inset and outset borders of a table with spacing between its cells are drawn as \
+                 single lines",
+                Class::NotRequired,
             ),
             (
                 "endnotes are not laid out yet: their texts are left out",

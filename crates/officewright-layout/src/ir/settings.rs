@@ -86,7 +86,8 @@ pub enum CompatFlag {
     /// `doNotAutofitConstrainedTables`: autofit does not apply to tables whose preferred
     /// widths do not fit.
     DoNotAutofitConstrainedTables,
-    /// `layoutRawTableWidth`: table widths ignore the cell spacing.
+    /// `layoutRawTableWidth`: whether a table goes beside a floating object is decided
+    /// without the space before the table.
     LayoutRawTableWidth,
     /// `layoutTableRowsApart`: rows of a table may be split from each other freely.
     LayoutTableRowsApart,

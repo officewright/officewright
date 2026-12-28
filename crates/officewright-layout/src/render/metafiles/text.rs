@@ -1186,17 +1186,90 @@ mod tests {
         assert!(after.starts_with("text \"A\" 20 at -2.5"), "{after}");
     }
 
-    /// In a font that does not say where the ink of its glyphs is.
+    /// In a font with CFF outlines.
     const NOTO: Asked<'_> = Asked {
         family: "Noto Sans",
         ..PLAIN
     };
 
-    /// What `records` in [`NOTO`] draw in `visible` of a picture as large as [`square`].
-    fn in_noto(records: &[Record], visible: Bounds) -> Said {
+    /// What `text`, asked for as `asked` with its baseline from `at` on, draws in `visible` of a
+    /// picture as large as [`square`] in Noto Sans, which has CFF outlines, without a word about
+    /// it.
+    fn in_noto(asked: Asked<'_>, text: &str, at: [i32; 2], visible: Bounds) -> Vec<String> {
         let noto = include_bytes!("../../../../../tests/fonts/noto/NotoSans-Regular.otf");
         let book = book(vec![noto.to_vec()]);
-        picture(Fonts::new(&book), records, square(), visible)
+        let records = [on_the_baseline(), font(asked), vec![write(text, at, &[])]].concat();
+        let (lines, notes, report) = picture(Fonts::new(&book), &records, square(), visible);
+        assert_eq!((notes, report), (Vec::new(), Vec::new()));
+        lines.expect("a drawing")
+    }
+
+    /// `font`, made from the test font, with glyphs of `A` and `Á` that do not say where their ink
+    /// is: from their side bearing on, their boxes go past the numbers a box can have.
+    fn without_boxes(font: Vec<u8>) -> Vec<u8> {
+        with_side_bearing(with_side_bearing(font, 2, i16::MAX), 4, i16::MAX)
+    }
+
+    #[test]
+    fn letters_of_cff_outlines_that_a_crop_hides_are_not_in_the_pdf() {
+        // The letters that `lines`, one text or none, draw.
+        let letters = |lines: Vec<String>| {
+            assert!(lines.len() <= 1, "{lines:?}");
+            lines.first().map_or_else(String::new, |line| {
+                line.split('"').nth(1).unwrap_or_default().to_owned()
+            })
+        };
+        let (lower, upper) = (
+            bounds(0.0, 0.0, 100.0, 50.0),
+            bounds(0.0, 50.0, 100.0, 50.0),
+        );
+        // Of a size of 20, an H is 14.28 high and stands on the baseline, an x is 10.7 high, a g
+        // goes down 4.8, and a hyphen is 4.6 to 6.4 up.
+        for (y, visible, shown) in [
+            (50, lower, "g"),
+            (51, lower, "Hgx"),
+            (54, lower, "Hgx"),
+            (55, lower, "Hgx-"),
+            (45, lower, ""),
+            (46, lower, "g"),
+            (65, upper, ""),
+            (64, upper, "H"),
+            (60, upper, "Hgx"),
+            (57, upper, "Hgx"),
+            (56, upper, "Hgx-"),
+        ] {
+            assert_eq!(
+                letters(in_noto(NOTO, "Hgx-", [10, y], visible)),
+                shown,
+                "{y}"
+            );
+        }
+        // An H 14.8 wide, its ink from 2 to 12.8 of that.
+        let one = |x| letters(in_noto(NOTO, "H", [x, 50], square()));
+        assert_eq!(
+            [-13, -12, 97, 98, 99].map(one),
+            ["", "H", "H", "H", ""].map(str::to_owned)
+        );
+        // A mark stands left of its place, and a space has no ink.
+        assert_eq!(in_noto(NOTO, "\u{301}", [101, 50], square()).len(), 1);
+        assert_eq!(in_noto(NOTO, "\u{301}", [107, 50], square()), [""; 0]);
+        assert_eq!(in_noto(NOTO, "H H", [10, 50], lower), [""; 0]);
+    }
+
+    #[test]
+    fn cff_letters_past_the_edge_of_their_own_picture_are_not_in_the_pdf() {
+        // Nothing is cropped. Below the picture, whose lower edge is at 100, above it, and beside
+        // it, by as little as leaves no ink in it, and a point less.
+        let shown = |text, at| in_noto(NOTO, text, at, square()).len();
+        for (text, outside, inside) in [
+            ("SECRET", [5, 115], [5, 114]),
+            ("SECRET", [5, -1], [5, 0]),
+            ("H", [99, 50], [98, 50]),
+            ("H", [-13, 50], [-12, 50]),
+        ] {
+            assert_eq!(shown(text, outside), 0, "{outside:?}");
+            assert_eq!(shown(text, inside), 1, "{inside:?}");
+        }
     }
 
     #[test]
@@ -1319,12 +1392,17 @@ mod tests {
     #[test]
     fn a_row_that_may_be_hidden_makes_the_picture_a_grey_box() {
         let lower = bounds(0.0, 0.0, 100.0, 50.0);
-        let drawn = |text: &str, at, turned, visible| {
-            let asked = Asked { turned, ..NOTO };
+        // The no-break space of the second font has the glyph of an A.
+        let fonts = [
+            without_boxes(minimal()),
+            without_boxes(remapped(minimal(), 1, 0x41, 0xA0)),
+        ];
+        let [letters, spaces] = fonts.map(|font| book(vec![font]));
+        let drawn = |fonts, asked, text: &str, at, visible| {
             let records = [on_the_baseline(), font(asked), vec![write(text, at, &[])]].concat();
-            in_noto(&records, visible)
+            picture(Fonts::new(fonts), &records, square(), visible)
         };
-        // The line is about 21 pt high above its baseline and 6 pt below.
+        // The line is 18 pt high above its baseline and 5 pt below.
         for (y, visible, lines) in [
             // Above what shows, across its edge, and below that.
             (40, lower, Some(0)),
@@ -1335,34 +1413,31 @@ mod tests {
             (98, lower, Some(1)),
             (5, square(), Some(1)),
         ] {
-            let (found, notes, report) = drawn("Hg 1", [10, y], 0, visible);
+            let (found, notes, report) = drawn(&letters, PLAIN, "AA A", [10, y], visible);
             assert_eq!(found.map(|found| found.len()), lines, "{y}");
             assert_eq!(report, [""; 0]);
             let why = "the edge of what shows runs along a line of it whose font does not say";
             assert_eq!(notes.len(), usize::from(lines.is_none()), "{notes:?}");
             assert!(notes.iter().all(|note| note.contains(why)), "{notes:?}");
         }
-        // Spaces have no ink to be hidden.
+        // Spaces have no ink to be hidden, whatever the font says.
         let lined = Asked {
             flags: [0, 1, 0, 0],
-            ..NOTO
+            ..PLAIN
         };
-        let blank = [
-            on_the_baseline(),
-            font(lined),
-            vec![write("  ", [10, 55], &[])],
-        ]
-        .concat();
-        assert_eq!(in_noto(&blank, lower).1, [""; 0]);
+        let blank = |text| drawn(&spaces, lined, text, [10, 55], lower).1;
+        assert_eq!(blank("  "), [""; 0]);
+        assert_eq!(blank("\u{A0}\u{A0}"), [""; 0]);
         // A letter turned in a strip narrower than the line is high: its foot shows where it begins
         // and its head where it ends, but nowhere both.
         let strip = bounds(44.0, 0.0, 12.0, 100.0);
-        assert_eq!(drawn("H", [50, 50], 450, strip).0, None);
+        let turned = |turned| Asked { turned, ..PLAIN };
+        assert_eq!(drawn(&letters, turned(450), "A", [50, 50], strip).0, None);
         // Upwards across the edge: the letters are there up to the one that it cuts.
-        let (found, notes, _) = drawn("HHHHHH", [50, 90], 900, lower);
+        let (found, notes, _) = drawn(&letters, turned(900), "AAAAAA", [50, 90], lower);
         assert_eq!(notes, [""; 0]);
         let found = found.expect("a drawing").concat();
-        assert!(found.starts_with("text \"HHH\" 20 at 50 10"), "{found}");
+        assert!(found.starts_with("text \"AAAA\" 20 at 50 10"), "{found}");
     }
 
     #[test]
@@ -1411,15 +1486,12 @@ mod tests {
         assert_eq!(mark([99, 50]), alone(99));
         assert_eq!(mark([101, 50]), [""; 0]);
         // A font that does not say where the mark's ink is may have it left of its place.
-        let set = [on_the_baseline(), font(NOTO)].concat();
-        let records = |x| [set.clone(), vec![write("\u{301}", [x, 50], &[])]].concat();
-        for (x, drawn) in [(101, true), (121, false)] {
-            let (lines, notes, _) = in_noto(&records(x), square());
-            assert_eq!(
-                (lines.expect("a drawing").len(), notes.len()),
-                (usize::from(drawn), 0)
-            );
-        }
+        let unknown = |x| {
+            let font = without_boxes(with_combining_acute(minimal()));
+            shown(font, "\u{301}", [x, 50])
+        };
+        assert_eq!(unknown(101), alone(101));
+        assert_eq!(unknown(121), [""; 0]);
         // The hyphen after a letter that is hidden, and one that is hidden after a letter.
         let hyphen = |text, at| shown(with_soft_hyphen(minimal()), text, at);
         let dash = |x| [format!("text \"\\u{{ad}}\" 20 at {x} 50 [0.0]")];
