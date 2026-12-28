@@ -24,15 +24,21 @@ pub(crate) const MIN_LINK: f64 = 0.01;
 /// A link takes one rectangle on each line it spans, and on each part of a line beside
 /// floating objects (`Line::parts`): across, from where the first of its pieces there
 /// starts to where the last ends, the hyphen drawn after the last included, but for the
-/// spaces that hang at the end; down, the line's box, from its top to its bottom. A
+/// spaces that hang at the end; down, the line's box, from its top to its bottom
+/// (`E-link-boxes`), on the first of `lines` from as far above it as `space_before` of the
+/// paragraph's space before is laid out there (`E-textbox-vml-inline-contexts` cases 04 and
+/// 05, #821): only the part of the space before that goes past the space after of the
+/// paragraph above, so none where that is as large, and with it the room of a top border,
+/// hypotheses both, as no render shows them. Not so where the line goes below a floating object, which no render shows; nor
+/// does one show table cells and text boxes, whose painters give no `space_before`. A
 /// bookmark marks the line's start edge and its top on the line that holds what follows
-/// it, or on the paragraph's last line when nothing does. Both are hypotheses until a Word
-/// export of a document with links shows its annotations.
+/// it, or on the paragraph's last line when nothing does, a hypothesis for a line below its
+/// paragraph's space before.
 pub(crate) fn paint(
     itemized: &Itemized,
     all: &[Line],
     lines: Range<usize>,
-    origin: Point,
+    (origin, space_before): (Point, f64),
     out: &mut Vec<DisplayItem>,
 ) {
     if itemized.links.is_empty() && itemized.bookmarks.is_empty() {
@@ -67,15 +73,21 @@ pub(crate) fn paint(
             });
         }
         marked = marked.max(upto);
+        let space = if index == lines.start && line.above.0 <= 0.0 {
+            space_before
+        } else {
+            0.0
+        };
+        let height = Pt(line.height.0 + space);
         for pieces in line.part_pieces() {
-            part_links(itemized, (pieces, line.height), (origin.x.0, top), out);
+            part_links(itemized, (pieces, height), (origin.x.0, top - space), out);
         }
         top += line.height.0;
     }
 }
 
-/// The links of `pieces`, those of a line `height` high or of a part of it, whose top is at
-/// `y`, in a column whose start edge is at `x`.
+/// The links of `pieces`, those of a line or of a part of it, whose links are `height` high
+/// with their top at `y`, in a column whose start edge is at `x`.
 fn part_links(
     itemized: &Itemized,
     (pieces, height): (&[Piece], Pt),
@@ -292,12 +304,24 @@ mod tests {
     /// The links and destinations that `lines` of `layout` draw, the first of them with
     /// its top at 20 pt, in a column whose start edge is at 50 pt.
     fn marks(layout: &ParagraphLayout, lines: Range<usize>) -> Vec<Mark> {
+        marks_below(layout, lines, 0.0)
+    }
+
+    /// [`marks`] with `space_before` of the paragraph's space before laid out above the
+    /// first line.
+    fn marks_below(layout: &ParagraphLayout, lines: Range<usize>, space_before: f64) -> Vec<Mark> {
         let mut out = Vec::new();
         let origin = Point {
             x: Pt(50.0),
             y: Pt(20.0),
         };
-        paint(&layout.itemized, &layout.lines, lines, origin, &mut out);
+        paint(
+            &layout.itemized,
+            &layout.lines,
+            lines,
+            (origin, space_before),
+            &mut out,
+        );
         let name = |text: &str| -> &'static str { Box::leak(text.to_owned().into_boxed_str()) };
         out.iter()
             .map(|item| match item {
@@ -346,6 +370,44 @@ mod tests {
     }
 
     #[test]
+    fn a_link_on_the_first_line_covers_the_space_before_the_paragraph() {
+        // E-textbox-vml-inline-contexts, cases 04 and 05 (#821): under 12 pt before, the
+        // link's area starts at the space, 12 pt above the first line, and ends at the
+        // line's bottom. The area on the second line is the line's box, and so is that on
+        // the first line a page shows of a paragraph it goes on with, which has no space
+        // above it. The bookmark stays at the line's top.
+        let (_, mut layout) = laid(30.0, ParagraphProps::default(), |style, _| {
+            vec![
+                Inline::bookmark("start"),
+                Inline::link_start(uri("u")),
+                Inline::text("AAA AAA", style),
+                Inline::link_end(),
+            ]
+        });
+        assert_eq!(
+            marks_below(&layout, 0..2, 12.0),
+            [
+                Mark::Destination(50.0, 20.0, "start"),
+                Mark::Link(50.0, 8.0, 18.0, 23.5, "u"),
+                Mark::Link(50.0, 31.5, 18.0, 11.5, "u"),
+            ]
+        );
+        assert_eq!(
+            marks_below(&layout, 1..2, 0.0),
+            [Mark::Link(50.0, 20.0, 18.0, 11.5, "u")]
+        );
+        // Below a floating object the area starts at the line's box.
+        layout.lines.first_mut().expect("a line").above = Pt(30.0);
+        assert_eq!(
+            marks_below(&layout, 0..1, 12.0),
+            [
+                Mark::Destination(50.0, 50.0, "start"),
+                Mark::Link(50.0, 50.0, 18.0, 11.5, "u"),
+            ]
+        );
+    }
+
+    #[test]
     fn links_given_one_target_draw_that_very_target_on_every_line() {
         // Two links to one URI, the second over two lines, given one `Arc`: every box goes
         // to that `Arc`, so the URI is kept once, however many links and lines (#612).
@@ -366,7 +428,13 @@ mod tests {
             x: Pt(0.0),
             y: Pt(0.0),
         };
-        paint(&layout.itemized, &layout.lines, 0..2, origin, &mut out);
+        paint(
+            &layout.itemized,
+            &layout.lines,
+            0..2,
+            (origin, 0.0),
+            &mut out,
+        );
         let targets: Vec<bool> = out
             .iter()
             .filter_map(|item| match item {

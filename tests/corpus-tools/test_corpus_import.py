@@ -422,24 +422,54 @@ class Import(unittest.TestCase):
                 self.assertIn(f"; rasters and geometry by poppler {version} at 110 dpi",
                               (self.corpus / "SOURCES.md").read_text(encoding="utf-8"))
 
-    def test_the_version_is_of_pdftotext_and_pdftoppm_alike(self):
-        def versions(**printed):
-            def run(args, **_):
-                (tool, flag) = args
-                self.assertEqual(flag, "-v")
-                return subprocess.CompletedProcess(args, 0, b"", printed[tool])
-            return mock.patch.object(importer.subprocess, "run", run)
+    def versions(self, status=0, **printed):
+        """Replaces the tools by ones that print this to stderr, or fail to start with it."""
+        def run(args, **_):
+            (tool, flag) = args
+            self.assertEqual(flag, "-v")
+            if isinstance(printed[tool], OSError):
+                raise printed[tool]
+            return subprocess.CompletedProcess(args, status, b"", printed[tool])
+        return mock.patch.object(importer.subprocess, "run", run)
 
+    def test_the_version_is_of_pdftotext_and_pdftoppm_alike(self):
+        versions = self.versions
         new, old = b"version 26.01.0\nCopyright", b"version 24.02.0\nCopyright"
         with versions(pdftotext=b"pdftotext " + new, pdftoppm=b"pdftoppm " + new):
             self.assertEqual(importer.poppler_version(), "26.01.0")
-        with versions(pdftotext=b"pdftotext " + old, pdftoppm=b"pdftoppm " + new):
-            with self.assertRaises(importer.Refused) as caught:
-                importer.poppler_version()
-        self.assertEqual(str(caught.exception),
-                         "pdftotext is of poppler 24.02.0, but pdftoppm of poppler 26.01.0")
+        newer = b"version 26.11.0\nCopyright"
+        for text, raster, said in ((old, new, ("24.02.0", "26.01.0")),
+                                   (new, newer, ("26.01.0", "26.11.0")),
+                                   (newer, new, ("26.11.0", "26.01.0"))):
+            with self.subTest(versions=said):
+                with versions(pdftotext=b"pdftotext " + text, pdftoppm=b"pdftoppm " + raster):
+                    with self.assertRaises(importer.Refused) as caught:
+                        importer.poppler_version()
+                self.assertEqual(str(caught.exception),
+                                 f"pdftotext is of poppler {said[0]}, but pdftoppm of poppler "
+                                 f"{said[1]}")
         with versions(pdftotext=b"no version", pdftoppm=b"no version"):
             self.assertEqual(importer.poppler_version(), "unknown")
+        # Some versions end with a status of their own after printing it.
+        with versions(status=99, pdftotext=b"pdftotext " + new, pdftoppm=b"pdftoppm " + new):
+            self.assertEqual(importer.poppler_version(), "26.01.0")
+
+    def test_refuses_a_poppler_tool_that_does_not_run(self):
+        works = b"pdftotext version 26.01.0"
+        missing = FileNotFoundError(2, "No such file or directory")
+        denied = PermissionError(13, "Permission denied")
+        library = b"error while loading shared libraries: libpoppler.so.157\n"
+        for status, printed, message in (
+                (0, (missing, works), "pdftotext is not installed (apt install poppler-utils)"),
+                (0, (works, missing), "pdftoppm is not installed (apt install poppler-utils)"),
+                (0, (works, denied), "pdftoppm cannot be started: Permission denied"),
+                (127, (works, library), "pdftoppm -v failed with exit status 127: "
+                                        "error while loading shared libraries: libpoppler.so.157")):
+            with self.subTest(message=message):
+                with self.versions(status, pdftotext=printed[0], pdftoppm=printed[1]):
+                    with self.assertRaises(importer.Refused) as caught:
+                        importer.poppler_version()
+                self.assertEqual(str(caught.exception), message)
 
     def test_rasters_are_grey_pngs_of_each_page(self):
         self.run_import()

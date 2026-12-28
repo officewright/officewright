@@ -158,6 +158,9 @@ pub(crate) struct Line {
     /// the list label's too, which adds none to that height. What draws no glyphs, such as
     /// a tab without a leader, counts only on a line of nothing else: its descent then.
     pub(crate) glyph_descent: Pt,
+    /// How far what the line holds reaches above its baseline with the leading its fonts
+    /// add: the top of the line but for the room its line spacing adds.
+    pub(crate) natural_top: Pt,
     /// The height, after the paragraph's line spacing.
     pub(crate) height: Pt,
     /// The baseline, from the top of the line.
@@ -1880,6 +1883,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             ascent: Pt(0.0),
             descent: Pt(0.0),
             glyph_descent: Pt(0.0),
+            natural_top: Pt(0.0),
             height: Pt(0.0),
             baseline: Pt(0.0),
             below_text: Pt(0.0),
@@ -2229,6 +2233,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         } else {
             extent.descent
         });
+        line.natural_top = Pt(top);
         line.height = Pt(height);
         line.baseline = Pt(baseline);
         line.below_text = Pt(below_text);
