@@ -5,8 +5,10 @@
 //! 9.2), so the bytes of one place in the pixel take part in no other's. The filtered bytes
 //! of some places alone are therefore the filtered rows of an image of those places alone,
 //! with the same filter types. The PDF takes them with a PNG predictor (ISO 32000-1,
-//! 7.4.4.4). What compresses well in the file so compresses well in the PDF, where samples
-//! without their filter could be noise (#842).
+//! 7.4.4.4). What compresses well in the file so usually compresses well in the PDF, where
+//! samples without their filter could be noise (#842). It does not where the file's rows
+//! repeat at a distance that only the whole pixels keep within Flate's reach of 32 KB; an
+//! `ImageAllowance` limits what such files take.
 
 use std::ops::Range;
 

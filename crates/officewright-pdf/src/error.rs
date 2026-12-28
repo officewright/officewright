@@ -148,8 +148,8 @@ pub enum Error {
         path: Option<PathBuf>,
     },
     #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
-    /// The decoded PNG images of a document would take more room than their files and an
-    /// [`ImageAllowance`](crate::ImageAllowance) let them.
+    /// The PNG images of a document hold more, once their pixels are taken apart, than their
+    /// files and an [`ImageAllowance`](crate::ImageAllowance) let them.
     DecodedImagesTooLarge {
         /// The image file, `None` for an image in memory.
         path: Option<PathBuf>,
@@ -351,8 +351,8 @@ impl fmt::Display for Error {
             ),
             Self::DecodedImagesTooLarge { path } => write!(
                 f,
-                "image {} is too large: decoded, the document's images would take far more \
-                 room than their files",
+                "image {} is too large: the document's images hold far more than the size of \
+                 their files lets expect",
                 image_name(path.as_deref())
             ),
             Self::TooManyClips => write!(

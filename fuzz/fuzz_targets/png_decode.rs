@@ -57,7 +57,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(image) = Image::from_bytes(with_crcs(data)) else {
         return;
     };
-    // Writing compresses the decoded pixels; large images only slow the fuzzer down.
+    // Writing copies what reading compressed; large images only slow the fuzzer down.
     if u64::from(image.width()) * u64::from(image.height()) > 1 << 20 {
         return;
     }

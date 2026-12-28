@@ -1944,10 +1944,15 @@ mod tests {
             officewright_core::Error::from(unsupported),
             officewright_core::Error::Unsupported(m) if m == "image a.gif cannot be used: y"
         ));
-        assert!(matches!(
-            officewright_core::Error::from(Error::ImageTooLarge { path: None }),
-            officewright_core::Error::LimitExceeded(_)
-        ));
+        for too_large in [
+            Error::ImageTooLarge { path: None },
+            Error::DecodedImagesTooLarge { path: None },
+        ] {
+            assert!(matches!(
+                officewright_core::Error::from(too_large),
+                officewright_core::Error::LimitExceeded(_)
+            ));
+        }
     }
 
     #[test]

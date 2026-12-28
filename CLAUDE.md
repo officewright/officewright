@@ -427,7 +427,8 @@ PDF output of officewright text-to-pdf (tests/pdf-output): qpdf --check without 
   whole font; characters that share a glyph read back through ActualText; the example primitives' page in both fonts:
   qpdf --check, pdffonts, pdftotext reads every text as written (ligatures, small capitals, a cluster of three glyphs),
   pdftoppm renders the subset exactly as the whole font and the shapes, colours and clips where the page puts them;
-  the example images' page: pdfimages lists every JPEG and PNG as passed through or decoded with a soft mask, pdftoppm
+  the example images' page: pdfimages lists every JPEG and PNG as passed through, with a soft mask where its alpha
+  needs one, or with its colours and alpha taken apart or decoded, pdftoppm
   shows their colours and transparency, a PNG with every filter type renders the same decoded by officewright as
   unfiltered by poppler, the committed fuzz seeds equal images.py's output; the example synthetic's page: qpdf --check,
   pdftotext reads every line, pdftoppm shows synthetic italic slanted by a third and synthetic bold bolder; the example

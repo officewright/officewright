@@ -28,6 +28,11 @@ pub enum Compression {
 /// the highest level.
 const LEVEL: u8 = 6;
 
+/// The level for the samples of pictures. Noise of a few values takes [`LEVEL`] over half a
+/// second for each megabyte written, and this level a quarter of that; the filtered rows of
+/// photographs take a third of its time and come out 2 % larger, screenshots a fifth.
+const PICTURE_LEVEL: u8 = 3;
+
 /// What compressed data adds to a stream's dictionary.
 const FLATE_FILTER: &str = " /Filter /FlateDecode";
 
@@ -41,7 +46,7 @@ fn digits(n: usize) -> usize {
 /// starts with a space.
 pub(crate) fn stream_object(entries: &str, data: &[u8], compression: Compression) -> Vec<u8> {
     let compressed = match compression {
-        Compression::Flate => compressed(data, usize::MAX),
+        Compression::Flate => compressed(data, usize::MAX, LEVEL),
         Compression::None => None,
     };
     match &compressed {
@@ -52,9 +57,9 @@ pub(crate) fn stream_object(entries: &str, data: &[u8], compression: Compression
 
 /// `data` compressed, if that makes the whole stream object smaller, the filter entry and
 /// the digits of `/Length` counted too, and takes at most `room` bytes.
-fn compressed(data: &[u8], room: usize) -> Option<Vec<u8>> {
+fn compressed(data: &[u8], room: usize, level: u8) -> Option<Vec<u8>> {
     // Longer than the data, it is of no use.
-    zlib(data, room.min(data.len())).filter(|compressed| {
+    zlib(data, room.min(data.len()), level).filter(|compressed| {
         compressed.len() + FLATE_FILTER.len() + digits(compressed.len())
             < data.len() + digits(data.len())
     })
@@ -62,9 +67,9 @@ fn compressed(data: &[u8], room: usize) -> Option<Vec<u8>> {
 
 /// The zlib stream of `data`; `None`, as soon as that shows, if it takes more than `room`
 /// bytes.
-fn zlib(data: &[u8], room: usize) -> Option<Vec<u8>> {
+fn zlib(data: &[u8], room: usize, level: u8) -> Option<Vec<u8>> {
     // A window of 15 bits asks for the zlib header; 0 is the default strategy.
-    let flags = create_comp_flags_from_zip_params(LEVEL.into(), 15, 0);
+    let flags = create_comp_flags_from_zip_params(level.into(), 15, 0);
     let mut stream = Vec::new();
     let mut compressor = CompressorOxide::new(flags);
     let (status, _) = compress_to_output(&mut compressor, data, TDEFLFlush::Finish, |part| {
@@ -88,9 +93,9 @@ fn object(filter: &str, entries: &str, data: &[u8]) -> Vec<u8> {
     object
 }
 
-/// The data of a stream object, kept until the document is written, which may be long: as
-/// the file stores it with [`Compression::Flate`], so that data that compresses well takes
-/// little memory until then.
+/// The samples of a picture, kept until the document is written, which may be long: as the
+/// file stores them with [`Compression::Flate`], so that those that compress well take little
+/// memory until then.
 pub(crate) struct Kept {
     data: Vec<u8>,
     /// How long the data is decompressed, if it is kept compressed.
@@ -98,23 +103,17 @@ pub(crate) struct Kept {
 }
 
 impl Kept {
-    pub(crate) fn new(data: Vec<u8>) -> Self {
-        let compressed = compressed(&data, usize::MAX);
-        Self::from_parts(data, compressed)
-    }
-
-    /// As [`new`](Self::new), but `None` if the data would be kept in more than `room`
-    /// bytes, which shows once that many are compressed.
+    /// Keeps `data`; `None` if that takes more than `room` bytes, which shows once that many
+    /// are compressed.
     pub(crate) fn within(data: Vec<u8>, room: usize) -> Option<Self> {
-        let compressed = compressed(&data, room);
-        (compressed.is_some() || data.len() <= room).then(|| Self::from_parts(data, compressed))
-    }
-
-    fn from_parts(data: Vec<u8>, compressed: Option<Vec<u8>>) -> Self {
+        let compressed = compressed(&data, room, PICTURE_LEVEL);
+        if compressed.is_none() && data.len() > room {
+            return None;
+        }
         let decompressed = compressed.is_some().then_some(data.len());
         let mut data = compressed.unwrap_or(data);
         data.shrink_to_fit();
-        Self { data, decompressed }
+        Some(Self { data, decompressed })
     }
 
     /// Whether the data is kept compressed, as it is whenever that makes it shorter.
@@ -133,7 +132,7 @@ impl Kept {
     }
 
     /// The data, decompressed; `None` if it does not decompress, which what
-    /// [`new`](Self::new) compressed always does.
+    /// [`within`](Self::within) compressed always does.
     pub(crate) fn data(&self) -> Option<Cow<'_, [u8]>> {
         match self.decompressed {
             Some(length) => decompress_to_vec_zlib_with_limit(&self.data, length)
@@ -143,7 +142,8 @@ impl Kept {
         }
     }
 
-    /// The stream object [`stream_object`] makes of the data.
+    /// The stream object of the data, as [`stream_object`] makes it but for the level it is
+    /// compressed with.
     pub(crate) fn stream_object(&self, entries: &str, compression: Compression) -> Vec<u8> {
         let decompressed = match compression {
             Compression::None => self.data(),
@@ -196,9 +196,9 @@ mod tests {
             [noise(40_000), vec![0; 100_000], noise(1000)].concat(),
         ] {
             let stream = compress_to_vec_zlib(&data, LEVEL);
-            assert_eq!(zlib(&data, stream.len()).as_ref(), Some(&stream));
-            assert_eq!(zlib(&data, usize::MAX), Some(stream.clone()));
-            assert_eq!(zlib(&data, stream.len() - 1), None);
+            assert_eq!(zlib(&data, stream.len(), LEVEL).as_ref(), Some(&stream));
+            assert_eq!(zlib(&data, usize::MAX, LEVEL), Some(stream.clone()));
+            assert_eq!(zlib(&data, stream.len() - 1, LEVEL), None);
         }
     }
 
@@ -206,7 +206,7 @@ mod tests {
     fn keeps_data_only_in_the_room_it_has() {
         // Data that compresses, and data that does not.
         for (data, compresses) in [(noise(5000), true), (vec![1, 2, 3], false)] {
-            let kept = Kept::new(data.clone());
+            let kept = Kept::within(data.clone(), usize::MAX).unwrap();
             assert_eq!(kept.is_compressed(), compresses);
             let room = kept.data.len();
             assert_eq!(room < data.len(), compresses);
@@ -309,19 +309,33 @@ mod tests {
     fn kept_data_gives_the_stream_objects_of_the_data() {
         // No data, data that is stored either way, and data that compresses.
         for data in [&b""[..], b"BT (a) Tj ET", &[7; 5000]] {
-            let kept = Kept::new(data.to_vec());
+            let kept = Kept::within(data.to_vec(), usize::MAX).unwrap();
             assert_eq!(kept.len(), data.len());
             assert_eq!(kept.data().unwrap(), data);
-            for compression in [Compression::Flate, Compression::None] {
-                assert_eq!(
-                    kept.stream_object(" /Length1 7", compression),
-                    stream_object(" /Length1 7", data, compression),
-                    "{} bytes, {compression:?}",
-                    data.len()
-                );
+            let object = kept.stream_object(" /Length1 7", Compression::None);
+            assert_eq!(
+                object,
+                stream_object(" /Length1 7", data, Compression::None)
+            );
+            // Compressed whenever `stream_object` compresses the data, at a level of its own.
+            let object = kept.stream_object(" /Length1 7", Compression::Flate);
+            let expected = stream_object(" /Length1 7", data, Compression::Flate);
+            let ((entries, stored), (_, other)) = (split(&object), split(&expected));
+            let compresses = other != data;
+            assert_eq!(compresses, data.len() == 5000);
+            let filter = if compresses { FLATE_FILTER } else { "" };
+            let length = stored.len();
+            assert_eq!(
+                entries,
+                format!("<< /Length {length}{filter} /Length1 7 >>")
+            );
+            match compresses {
+                true => assert_eq!(decompress_to_vec_zlib(stored).unwrap(), data),
+                false => assert_eq!(stored, data),
             }
         }
-        assert!(Kept::new(vec![7; 1_000_000]).room() < 2000);
+        let kept = Kept::within(vec![7; 1_000_000], usize::MAX).unwrap();
+        assert!(kept.room() < 2000);
     }
 
     #[test]

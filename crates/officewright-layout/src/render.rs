@@ -2128,8 +2128,8 @@ mod tests {
         assert_eq!(
             notes,
             [
-                "a picture is drawn as a grey box: image data is too large: decoded, the \
-                 document's images would take far more room than their files"
+                "a picture is drawn as a grey box: image data is too large: the document's \
+                 images hold far more than the size of their files lets expect"
             ]
         );
     }
