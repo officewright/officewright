@@ -470,8 +470,9 @@ class AbiTest(unittest.TestCase):
         book = self.new_book()
         added = c_size_t()
         self.check(lib.ow_font_book_add_dir(book, str(FONTS).encode(), byref(added)))
-        # Carlito and Liberation Sans, Serif and Mono in four styles each, and Noto Sans.
-        self.assertEqual(added.value, 17)
+        # Carlito, Gelasio and Liberation Sans, Serif and Mono in four styles each, and Noto
+        # Sans.
+        self.assertEqual(added.value, 21)
         resolver = self.resolver(book)
 
         self.resolve(resolver, "Liberation Sans")
