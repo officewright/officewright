@@ -197,8 +197,9 @@ pub(crate) fn report_list_formats(counters: &Counters, fonts: &mut Fonts<'_>) {
             ReportKind::ValueClamped,
             location,
             format!(
-                "list labels, and the templates they are written from, longer than {} \
-                 characters are cut there",
+                "list labels longer than {} characters are cut to that length, and the templates \
+                 they are written from are read up to {} characters",
+                crate::lists::MAX_SHOWN_CHARS,
                 crate::lists::MAX_LABEL_CHARS
             ),
         );
@@ -483,7 +484,7 @@ fn paginate_wrapping<S: PageSink>(
             footnotes: Vec::new(),
             placed: HashSet::new(),
             note_layouts: HashMap::new(),
-            specials: HashMap::new(),
+            specials: Specials::new(document),
             pending: Vec::new(),
             noted: Vec::new(),
         };
@@ -560,17 +561,21 @@ struct Totals {
 
 impl Totals {
     /// The counts of a document of `pages` pages, `by_section` of them in each section of
-    /// `document`: all of them, but one less when the first section has a title page and
-    /// numbers its pages from 0 (MS-OI29500 2.1.489 a). A section counts the page it starts
+    /// `document`: all of them, but one less when the first section has a title page numbered
+    /// 0 (MS-OI29500 2.1.489 a; an odd start raises that number to 1, and the title page then
+    /// counts, a hypothesis like the raise itself). A section counts the page it starts
     /// on when it is continuous, as the section before does (Word's render of
     /// `E-section-continuous-title.docx`; that a section whose first text goes on to the
-    /// next page starts there is a hypothesis, see `add_page`), and the blank page of its
-    /// odd or even start, a hypothesis until Word shows it (#298).
+    /// next page starts there is a hypothesis, see `add_page`). The blank page of an odd or
+    /// even start counts in the pages of the document but in no section's (Word's render
+    /// of `E-section-restart-parity.docx`).
     fn of(pages: usize, by_section: &[u32], document: &Document) -> Self {
         let count = |section: usize| by_section.get(section).copied().unwrap_or(0);
         let all = u32::try_from(pages).unwrap_or(u32::MAX);
         let less = document.sections().first().is_some_and(|section| {
-            section.title_page() && section.page_numbering().start() == Some(0)
+            section.title_page()
+                && section.page_numbering().start() == Some(0)
+                && section.start() != SectionStart::OddPage
         });
         Self {
             pages: all.saturating_sub(u32::from(less)),
@@ -1635,22 +1640,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // An odd or even start whose first page would have a number of the wrong parity
         // raises the number by one. The skipped number becomes a blank page only when the
         // section continues the numbering of the one before; the first section, and one
-        // that starts its numbering again, start on the next page, numbered one more
-        // (Word's renders of `E-section-odd.docx` and `E-section-odd-first.docx`, #301).
-        // Numbering that starts again at 0 is laid out as before those renders until Word
-        // shows it (#298): its number is not raised, and after the first section the
-        // skipped number is a blank page.
-        let raises = section
-            .page_numbering()
-            .start()
-            .is_some_and(|start| start > 0);
+        // that starts its numbering again, at 0 too, start on the next page, numbered one
+        // more (Word's renders of `E-section-odd.docx`, `E-section-odd-first.docx` and
+        // `E-section-restart-parity.docx`; that a first section numbered from 0 does so is
+        // a hypothesis).
+        let restarts = section.page_numbering().start().is_some();
         let wrong_parity = match section.start() {
             SectionStart::OddPage => self.next_number % 2 == 0,
             SectionStart::EvenPage => self.next_number % 2 == 1,
             _ => false,
         };
         let Some(current) = self.pages.last() else {
-            if wrong_parity && (raises || section.page_numbering().start().is_none()) {
+            if wrong_parity {
                 self.next_number = self.next_number.saturating_add(1);
             }
             self.new_page(index, section.page())?;
@@ -1677,7 +1678,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             }
             SectionStart::EvenPage | SectionStart::OddPage => {
                 if wrong_parity {
-                    if raises {
+                    if restarts {
                         self.next_number = self.next_number.saturating_add(1);
                     } else {
                         self.add_page(index, section.page(), true)?;
@@ -3092,14 +3093,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         for mut page in pages {
             // A page counts for its own section, and for every continuous one that starts
             // on it: Word's render of `E-section-continuous-title.docx` counts the page a
-            // continuous section starts on in that section's SECTIONPAGES as well.
+            // continuous section starts on in that section's SECTIONPAGES as well. A blank
+            // page before an odd or even start counts for none
+            // (`E-section-restart-parity.docx`).
             let last = self.last_section(&page);
-            for taken in self
-                .taken_by_section
-                .get_mut(page.section..=last)
-                .unwrap_or_default()
-            {
-                *taken = taken.saturating_add(1);
+            if !page.blank {
+                for taken in self
+                    .taken_by_section
+                    .get_mut(page.section..=last)
+                    .unwrap_or_default()
+                {
+                    *taken = taken.saturating_add(1);
+                }
             }
             self.taken += 1;
             // Its footnotes, now that nothing can add to them; their layouts are not needed
@@ -10488,15 +10493,55 @@ mod tests {
             let odd = document(|style| vec![section(style, SectionStart::OddPage, restart)]);
             assert_eq!(summary(&odd), [(0, number, false)], "{restart:?}");
         }
-        // Numbering that starts again at 0 is laid out as before #301 until Word shows it
-        // (#298): not raised in the first section, a blank page in a later one.
+        // Numbering that starts again at 0 is raised like any other, with no blank page
+        // (E-section-restart-parity).
         let zero = document(|style| {
             vec![
                 section(style, SectionStart::OddPage, Some(0)),
                 section(style, SectionStart::OddPage, Some(0)),
             ]
         });
-        assert_eq!(summary(&zero), [(0, 0, false), (1, 0, true), (1, 1, false)]);
+        assert_eq!(summary(&zero), [(0, 1, false), (1, 1, false)]);
+    }
+
+    #[test]
+    fn a_blank_page_counts_in_the_document_s_pages_and_in_no_section_s() {
+        use crate::ir::FieldKind;
+        // E-section-restart-parity: "page PAGE of NUMPAGES, SECTIONPAGES in this section"
+        // after a section restarted at 5 on an even page, then one that continues the
+        // numbering on an even page, behind a blank page.
+        let document = document(|style| {
+            let section = |start, restart, pages: usize| {
+                let footer = vec![fields(
+                    style,
+                    vec![
+                        FieldKind::Page,
+                        FieldKind::NumPages,
+                        FieldKind::SectionPages,
+                    ],
+                )];
+                let blocks = (0..pages)
+                    .map(|_| lines(style, 1, spacing(0.0, 0.0).with_page_break_before(true)));
+                Section::new(close_frames())
+                    .with_start(start)
+                    .with_page_numbering(crate::ir::PageNumbering::default().with_start(restart))
+                    .with_footers(HeaderFooterSet::default().with_primary(footer))
+                    .with_blocks(blocks.collect::<Vec<_>>())
+            };
+            vec![
+                section(SectionStart::NextPage, None, 1),
+                section(SectionStart::EvenPage, Some(5), 1),
+                section(SectionStart::EvenPage, None, 2),
+            ]
+        });
+        let (laid, _) = laid(&document, 100);
+        let footers: Vec<String> = laid
+            .expect("pages")
+            .pages
+            .iter()
+            .map(|page| texts(page).first().cloned().unwrap_or_default())
+            .collect();
+        assert_eq!(footers, ["151", "651", "", "852", "952"]);
     }
 
     #[test]
@@ -14080,39 +14125,45 @@ mod tests {
     #[test]
     fn numpages_leaves_out_a_title_page_numbered_0() {
         use crate::ir::{Field, FieldKind, PageNumbering};
-        let document = document(|style| {
-            let footer = vec![
-                Paragraph::new(style)
-                    .with_inlines([Inline::Field(Field::new(FieldKind::NumPages, style))])
-                    .into(),
-            ];
-            vec![
-                Section::new(close_frames())
-                    .with_title_page(true)
-                    .with_page_numbering(PageNumbering::default().with_start(Some(0)))
-                    .with_footers(
-                        HeaderFooterSet::default()
-                            .with_first(footer.clone())
-                            .with_primary(footer),
-                    )
-                    .with_blocks(
-                        (0..3)
-                            .map(|_| {
-                                lines(style, 1, spacing(0.0, 0.0).with_page_break_before(true))
-                            })
-                            .collect::<Vec<Block>>(),
-                    ),
-            ]
-        });
-        let (laid, _) = laid(&document, 100);
-        let laid = laid.expect("pages");
-        let numbers: Vec<u32> = laid.pages.iter().map(|page| page.number).collect();
-        assert_eq!(numbers, [0, 1, 2]);
-        assert!(
-            laid.pages
+        let pages = |start: SectionStart| {
+            let document = document(|style| {
+                let footer = vec![
+                    Paragraph::new(style)
+                        .with_inlines([Inline::Field(Field::new(FieldKind::NumPages, style))])
+                        .into(),
+                ];
+                vec![
+                    Section::new(close_frames())
+                        .with_start(start)
+                        .with_title_page(true)
+                        .with_page_numbering(PageNumbering::default().with_start(Some(0)))
+                        .with_footers(
+                            HeaderFooterSet::default()
+                                .with_first(footer.clone())
+                                .with_primary(footer),
+                        )
+                        .with_blocks(
+                            (0..3)
+                                .map(|_| {
+                                    lines(style, 1, spacing(0.0, 0.0).with_page_break_before(true))
+                                })
+                                .collect::<Vec<Block>>(),
+                        ),
+                ]
+            });
+            let (laid, _) = laid(&document, 100);
+            let shown = |page: &Page| (page.number, texts(page).first().cloned());
+            laid.expect("pages")
+                .pages
                 .iter()
-                .all(|page| texts(page).first().map(String::as_str) == Some("2"))
-        );
+                .map(shown)
+                .collect::<Vec<_>>()
+        };
+        let of = |numbers: [u32; 3], total: &str| numbers.map(|n| (n, Some(total.to_owned())));
+        assert_eq!(pages(SectionStart::NextPage), of([0, 1, 2], "2"));
+        assert_eq!(pages(SectionStart::EvenPage), of([0, 1, 2], "2"));
+        // An odd start numbers the title page 1, so it counts, and no number is past the total.
+        assert_eq!(pages(SectionStart::OddPage), of([1, 2, 3], "3"));
     }
 
     #[test]
@@ -14268,7 +14319,10 @@ mod tests {
         let places: Vec<String> = report
             .iter()
             .filter(|entry| {
-                entry.kind() == ReportKind::ValueClamped && entry.message().contains("list labels")
+                entry.kind() == ReportKind::ValueClamped
+                    && entry.message()
+                        == "list labels longer than 31 characters are cut to that length, and the \
+                            templates they are written from are read up to 256 characters"
             })
             .map(|entry| entry.location().to_string())
             .collect();
@@ -19415,4 +19469,382 @@ mod tests {
 
     /// The longest the references of the test above may take in all.
     const LINEAR_NOTES: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// What the report says of footnotes' separators and notices past their budget.
+    const SEPARATORS_LEFT_OUT: &str = "separators and continuation notices of footnotes are left \
+                                       out past 1048576 glyphs, characters, shapes and pieces on \
+                                       all pages together";
+
+    /// The texts of each page a sink took, without the page.
+    #[derive(Default)]
+    struct PageTexts(Vec<Vec<String>>);
+
+    impl PageSink for PageTexts {
+        fn take(&mut self, page: Page, _: usize, _: &mut Fonts<'_>) -> Result<()> {
+            let (_, texts) = separators_and_texts(&page);
+            self.0
+                .push(texts.into_iter().map(|(text, _)| text).collect());
+            Ok(())
+        }
+    }
+
+    /// The messages of `report` on what is left out or runs over.
+    fn overflows(report: &LayoutReport) -> Vec<String> {
+        report
+            .entries()
+            .iter()
+            .filter(|entry| entry.kind() == ReportKind::Overflow)
+            .map(|entry| entry.message().to_owned())
+            .collect()
+    }
+
+    /// The special notes of footnotes that repeat on pages.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Repeated {
+        Separator,
+        Continuation,
+        Notice,
+    }
+
+    /// A document in which a line of 1 pt of what `long` gives, in a style of 0.01 pt, is the
+    /// `repeated` note of footnotes, and the others are the usual ones of 20 pt, without a
+    /// notice; then the blocks `make` gives.
+    fn with_long_separator(
+        repeated: Repeated,
+        long: impl FnOnce(RunStyleId) -> Vec<Inline>,
+        make: impl FnOnce(&mut Document, RunStyleId, RunStyleId) -> Vec<Block>,
+    ) -> Document {
+        use crate::ir::{NoteKind, NotePosition, NoteSeparators};
+        with_notes(
+            setup(),
+            NotePosition::PageBottom,
+            Inline::separator,
+            |document, style, mark| {
+                let small = document.add_run_style(
+                    RunStyle::default()
+                        .with_fonts(RunFonts::new("Officewright Test"))
+                        .with_size(Pt(0.01)),
+                );
+                let height = Spacing::default()
+                    .with_line(LineSpacing::Exact(Pt(1.0)))
+                    .with_before(Pt(0.0))
+                    .with_after(Pt(0.0));
+                let long: Block = Paragraph::new(small)
+                    .with_props(ParagraphProps::default().with_spacing(height))
+                    .with_inlines(long(small))
+                    .into();
+                let line = |inline: Inline| [holding(style, vec![inline])];
+                let usual = NoteSeparators::default()
+                    .with_separator(line(Inline::separator(style)))
+                    .with_continuation_separator(line(Inline::continuation_separator(style)));
+                let separators = match repeated {
+                    Repeated::Separator => usual.with_separator([long]),
+                    Repeated::Continuation => usual.with_continuation_separator([long]),
+                    Repeated::Notice => usual.with_continuation_notice([long]),
+                };
+                document.set_note_separators(NoteKind::Footnote, separators);
+                make(document, style, mark)
+            },
+        )
+    }
+
+    /// `count` paragraphs, each at the top of a page, of a line that references a footnote of
+    /// one line.
+    fn noted_lines(
+        document: &mut Document,
+        styles: (RunStyleId, RunStyleId),
+        count: usize,
+    ) -> Vec<Block> {
+        (0..count)
+            .map(|_| {
+                let note = footnote(document, styles, 1, spacing(0.0, 0.0));
+                let props = spacing(0.0, 0.0).with_page_break_before(true);
+                referencing(styles.0, (0, 0), &[note], props)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn footnote_separators_and_notices_too_long_for_any_page_cost_no_time() {
+        // Of more characters than all pages together may draw, in notes over about 100 pages:
+        // never laid out, while the notes stay. Laid out and drawn on every page, each of the
+        // three alone takes over a minute (#889).
+        let started = std::time::Instant::now();
+        for repeated in [
+            Repeated::Separator,
+            Repeated::Continuation,
+            Repeated::Notice,
+        ] {
+            let document = with_long_separator(
+                repeated,
+                |small| vec![Inline::text("B".repeat((1 << 20) + 1), small)],
+                |document, style, mark| match repeated {
+                    Repeated::Separator => noted_lines(document, (style, mark), 100),
+                    _ => {
+                        let note = footnote(document, (style, mark), 700, spacing(0.0, 0.0));
+                        vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+                    }
+                },
+            );
+            let book = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let pages = paginate_into(&document, &mut fonts, &mut shaper, 1000, PageTexts::default)
+                .expect("pages")
+                .0;
+            assert!(pages.len() >= 88, "{repeated:?}: {} pages", pages.len());
+            let texts = || pages.iter().flatten();
+            assert!(!texts().any(|text| text.starts_with('B')), "{repeated:?}");
+            let lines = texts().filter(|text| *text == "N").count();
+            let expected = if repeated == Repeated::Separator {
+                100
+            } else {
+                700
+            };
+            assert_eq!(lines, expected, "{repeated:?}");
+            assert_eq!(overflows(&fonts.into_report()), [SEPARATORS_LEFT_OUT]);
+        }
+        assert!(
+            started.elapsed() < NEVER_LAID_OUT,
+            "took {:?}: separators past their budget are laid out",
+            started.elapsed()
+        );
+    }
+
+    /// The longest the documents of the test above may take in all.
+    const NEVER_LAID_OUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// The pages of `document` that draw text of `B`, each page's lines of notes and how many
+    /// lines it draws for separators, and what the report says is left out.
+    fn repeated_on(document: &Document) -> (Vec<usize>, Vec<(usize, usize)>, Vec<String>) {
+        let (result, report) = laid(document, 1000);
+        let pages: Vec<Separated> = result
+            .expect("pages")
+            .pages
+            .iter()
+            .map(separators_and_texts)
+            .collect();
+        let long = (0..pages.len())
+            .filter(|&page| pages[page].1.iter().any(|(text, _)| text.starts_with('B')))
+            .collect();
+        let shown = pages
+            .iter()
+            .map(|(lines, texts)| {
+                let notes = texts.iter().filter(|(text, _)| text == "N").count();
+                (notes, lines.len())
+            })
+            .collect();
+        (long, shown, overflows(&report))
+    }
+
+    #[test]
+    fn long_footnote_separators_are_left_out_past_their_budget() {
+        // One of 30,000 characters is laid out once and drawn on 33 pages within 2^20: the
+        // pages after have none, and their notes stay.
+        let document = with_long_separator(
+            Repeated::Separator,
+            |small| vec![Inline::text("B".repeat(30_000), small)],
+            |document, style, mark| noted_lines(document, (style, mark), 40),
+        );
+        let (long, shown, overflows) = repeated_on(&document);
+        assert_eq!(long, (0..33).collect::<Vec<_>>());
+        assert_eq!(shown, [(1, 0); 40]);
+        assert_eq!(overflows, [SEPARATORS_LEFT_OUT]);
+    }
+
+    #[test]
+    fn long_continuation_separators_of_footnotes_are_left_out_past_their_budget() {
+        // One of 30,000 characters is laid out for each of two widths of pages and drawn 32
+        // times within 2^20: on 9 narrow pages, then on 23 of the wide ones. The next page
+        // keeps its room in vain, and the one after has a line of the note there. The usual
+        // separators stay to the end.
+        let mut later = Vec::new();
+        let mut document = with_long_separator(
+            Repeated::Continuation,
+            |small| vec![Inline::text("B".repeat(30_000), small)],
+            |document, style, mark| {
+                let mut noted = |count| {
+                    let note = footnote(document, (style, mark), count, spacing(0.0, 0.0));
+                    let props = spacing(0.0, 0.0).with_page_break_before(true);
+                    referencing(style, (0, 0), &[note], props)
+                };
+                let narrow = vec![noted(6 + 7 * 9), noted(1)];
+                later = vec![noted(6 + 7 * 24 + 8), noted(1)];
+                narrow
+            },
+        );
+        let wide =
+            PageSetup::new(PageSize::new(Pt(320.0), Pt(200.0))).with_margins(setup().margins());
+        document.add_section(Section::new(wide).with_blocks(later));
+        let (long, shown, overflows) = repeated_on(&document);
+        assert_eq!(long, (1..10).chain(12..35).collect::<Vec<_>>());
+        let expected: Vec<_> = std::iter::once((6, 1))
+            .chain([(7, 0); 9])
+            .chain([(1, 1), (6, 1)])
+            .chain([(7, 0); 24])
+            .chain([(8, 0), (1, 1)])
+            .collect();
+        assert_eq!(shown, expected);
+        assert_eq!(overflows, [SEPARATORS_LEFT_OUT]);
+    }
+
+    #[test]
+    fn long_continuation_notices_of_footnotes_are_left_out_past_their_budget() {
+        // One of 30,000 characters is laid out once and drawn under 33 parts of a note within
+        // 2^20. The 34th page keeps its room in vain, those after have a line of the note
+        // there, and the usual separators stay. Where the note ends on the page after the
+        // 34th, nothing asks for the notice again, and its loss is reported all the same.
+        for after in [vec![7, 7], vec![5]] {
+            let count = 5 + 6 * 33 + after.iter().sum::<usize>();
+            let document = with_long_separator(
+                Repeated::Notice,
+                |small| vec![Inline::text("B".repeat(30_000), small)],
+                |document, style, mark| {
+                    let note = footnote(document, (style, mark), count, spacing(0.0, 0.0));
+                    vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+                },
+            );
+            let (long, shown, overflows) = repeated_on(&document);
+            assert_eq!(long, (0..33).collect::<Vec<_>>());
+            let expected: Vec<_> = std::iter::once(5)
+                .chain([6; 33])
+                .chain(after)
+                .map(|lines| (lines, 1))
+                .collect();
+            assert_eq!(shown, expected);
+            assert_eq!(overflows, [SEPARATORS_LEFT_OUT]);
+        }
+    }
+
+    /// `count` `PAGE` fields in words after a `B`, in `small`: "one" for each on the first page,
+    /// three letters where laying a field out costs one.
+    fn numbers_in_words(small: RunStyleId, count: usize) -> Vec<Inline> {
+        let words = crate::ir::Field::new(FieldKind::Page, small)
+            .with_format(Some(crate::ir::NumberFormat::CardinalText));
+        let mut inlines = vec![Inline::text("B", small)];
+        inlines.extend(std::iter::repeat_n(Inline::Field(words), count));
+        inlines
+    }
+
+    #[test]
+    fn footnote_separators_cost_what_they_lay_out_or_what_they_draw() {
+        // A separator of 30,000 empty texts, which are laid out and draw nothing, and one
+        // character goes on as many pages as one of 30,001 characters. One of 30,000 numbers
+        // in words goes on 11 pages, in its paragraph or in a text box it anchors.
+        let shown = |long: &dyn Fn(RunStyleId) -> Vec<Inline>| {
+            let document =
+                with_long_separator(Repeated::Separator, long, |document, style, mark| {
+                    noted_lines(document, (style, mark), 40)
+                });
+            let (long, _, overflows) = repeated_on(&document);
+            (long, overflows)
+        };
+        let empty = shown(&|small| {
+            let mut inlines = vec![Inline::text("", small); 30_000];
+            inlines.push(Inline::text("B", small));
+            inlines
+        });
+        let left_out = vec![SEPARATORS_LEFT_OUT.to_owned()];
+        assert_eq!(empty, ((0..33).collect(), left_out.clone()));
+        let fields = shown(&|small| numbers_in_words(small, 30_000));
+        assert_eq!(fields, ((0..11).collect(), left_out.clone()));
+        let boxed = shown(&|small| {
+            let text = Paragraph::new(small)
+                .with_props(spacing(0.0, 0.0))
+                .with_inlines(numbers_in_words(small, 30_000));
+            let text_box = text_box(vec![text.into()]);
+            vec![floating_box(text_box, (260.0, 20.0), (20.0, 20.0))]
+        });
+        assert_eq!(boxed, ((0..11).collect(), left_out));
+    }
+
+    #[test]
+    fn a_footnote_notice_that_draws_more_than_is_left_takes_no_other_separator_with_it() {
+        use crate::ir::{NoteKind, NoteSeparators};
+        // The separator above the note, of 500,000 characters laid out and drawn once, leaves
+        // about 48,000. The notice of 20,000 numbers in words is laid out within that and
+        // draws 60,000 letters, so it is drawn on no page. The first page keeps its room, and
+        // so does the second, laid out before the first is drawn; the continuation separators
+        // stay. A note that ends on the second page asks for no other notice, and the loss is
+        // reported all the same.
+        let lay = |count: usize| {
+            let document = with_long_separator(
+                Repeated::Separator,
+                |small| vec![Inline::text("C".repeat(500_000), small)],
+                |document, style, mark| {
+                    let small = document.add_run_style(
+                        RunStyle::default()
+                            .with_fonts(RunFonts::new("Officewright Test"))
+                            .with_size(Pt(0.01)),
+                    );
+                    let height = Spacing::default()
+                        .with_line(LineSpacing::Exact(Pt(1.0)))
+                        .with_before(Pt(0.0))
+                        .with_after(Pt(0.0));
+                    let notice = Paragraph::new(small)
+                        .with_props(ParagraphProps::default().with_spacing(height))
+                        .with_inlines(numbers_in_words(small, 20_000));
+                    let separators: NoteSeparators = document
+                        .note_separators(NoteKind::Footnote)
+                        .clone()
+                        .with_continuation_notice([notice.into()]);
+                    document.set_note_separators(NoteKind::Footnote, separators);
+                    let note = footnote(document, (style, mark), count, spacing(0.0, 0.0));
+                    vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+                },
+            );
+            let (long, shown, overflows) = repeated_on(&document);
+            assert_eq!(long, Vec::<usize>::new());
+            assert_eq!(overflows, [SEPARATORS_LEFT_OUT]);
+            shown
+        };
+        assert_eq!(lay(40), [(6, 0), (6, 1), (7, 1), (7, 1), (7, 1), (7, 1)]);
+        assert_eq!(lay(10), [(6, 0), (4, 1)]);
+    }
+
+    #[test]
+    fn a_footnote_keeps_its_place_under_the_room_of_a_separator_left_out() {
+        // A note of 40 paragraphs, one on a page, each with a picture at the top of its space
+        // before, 10 pt above its first line: under the usual separator, under the 33
+        // continuation separators drawn, and on the next page, which keeps the room of one in
+        // vain. The paragraphs after are the first in their room, where their space before is
+        // not counted.
+        let document = with_long_separator(
+            Repeated::Continuation,
+            |small| vec![Inline::text("B".repeat(30_000), small)],
+            |document, style, _| {
+                let pictures = from_paragraph_and_line(document, 13);
+                let paragraph = |count: usize| -> Block {
+                    let mut inlines = pictures.to_vec();
+                    for line in 0..count {
+                        if line > 0 {
+                            inlines.push(Inline::line_break(BreakClear::None, style));
+                        }
+                        inlines.push(Inline::text("N", style));
+                    }
+                    Paragraph::new(style)
+                        .with_props(spacing(10.0, 0.0))
+                        .with_inlines(inlines)
+                        .into()
+                };
+                let paragraphs = (0..40).map(|page| paragraph(if page == 0 { 5 } else { 7 }));
+                let note = document.add_note(crate::ir::Note::new(
+                    crate::ir::NoteKind::Footnote,
+                    paragraphs,
+                ));
+                vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+            },
+        );
+        let pages = laid(&document, 1000).0.expect("pages").pages;
+        let tops: Vec<_> = pages
+            .chunks(1)
+            .flat_map(paragraph_tops_above_lines)
+            .map(|(_, top)| top)
+            .collect();
+        let expected = [[10.0; 35].as_slice(), &[0.0; 5]].concat();
+        assert_eq!(tops.len(), expected.len());
+        for (page, (top, expected)) in tops.iter().zip(expected).enumerate() {
+            assert!((top - expected).abs() < 0.01, "page {page}: {top}");
+        }
+    }
 }

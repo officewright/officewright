@@ -60,6 +60,11 @@ impl NoteNumbers {
                 let start = u32::from(props.start());
                 let first = match props.restart() {
                     NoteRestart::Continuous => start.saturating_add(next.counted(kind)),
+                    // Word numbers each section from 1 and ignores `w:numStart`
+                    // (E-number-formats-labels, cases 14 to 18); that it does so for
+                    // endnotes too is a hypothesis.
+                    NoteRestart::EachSection => 1,
+                    // Whether Word ignores it here too no reference shows.
                     _ => start,
                 };
                 next.set(kind, first);
@@ -227,8 +232,10 @@ impl Walk<'_, '_> {
     }
 
     /// Numbers `note` at its first reference, whose style `style` gives the language of
-    /// a number in words: a hypothesis, as fields take theirs, until a Word reference
-    /// shows a note number in another language (#546).
+    /// a number in words, as fields take theirs: a hypothesis, which Word does not bear
+    /// out in one case, where it writes English words for references in `de-DE` in an
+    /// English document (E-number-formats-labels, case 18). Which language it takes is
+    /// not known (#815).
     fn reference(&mut self, note: NoteId, style: RunStyleId) {
         if self.numbers.numbers.contains_key(&note) {
             return;
@@ -394,22 +401,17 @@ mod tests {
         assert_eq!(
             numbers(NumberFormat::OrdinalText, 27, "fr-FR"),
             (
-                Some("twenty-seventh".to_owned()),
+                Some("Twenty-seventh".to_owned()),
                 Departures {
                     language: true,
                     ..none
                 }
             )
         );
+        // Letters start again after 780.
         assert_eq!(
             numbers(NumberFormat::UpperLetter, 781, "en-US"),
-            (
-                Some("781".to_owned()),
-                Departures {
-                    unrepresentable: true,
-                    ..none
-                }
-            )
+            (Some("A".to_owned()), none)
         );
     }
 
@@ -560,8 +562,8 @@ mod tests {
             .with_restart(NoteRestart::EachSection);
         let each_page = NoteProps::footnotes().with_restart(NoteRestart::EachPage);
         // V and VI; on through the next section, which numbers continuously from the same
-        // start, VII and VIII; then from its start in a section that starts again: 3 and
-        // 4; in a section that numbers continuously from 1 after it, the seventh note of
+        // start, VII and VIII; then from 1, whatever its start, in a section that starts
+        // again: 1 and 2 (E-number-formats-labels); in a section that numbers continuously from 1 after it, the seventh note of
         // the document, 7, as Word numbers it; from its start in a section that starts
         // again on each page, 1.
         let sections = [
@@ -586,8 +588,8 @@ mod tests {
                 Some("VI"),
                 Some("VII"),
                 Some("VIII"),
-                Some("3"),
-                Some("4"),
+                Some("1"),
+                Some("2"),
                 Some("7"),
                 Some("1")
             ]
