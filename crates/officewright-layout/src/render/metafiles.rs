@@ -3,7 +3,6 @@
 //! to the frame each way and cut to it).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use officewright_core::Pt;
 use officewright_metafile::{self as metafile, Limits, Metafile, Omission, Segment, Step};
@@ -13,10 +12,15 @@ use super::{Bounds, Drawn, ENLARGED, MAX_LINE_WIDTH, Notes, PDF_LIMIT};
 use crate::ir::ImageId;
 use crate::report::{Location, ReportKind};
 
-/// The most segments of paths the EMF and WMF pictures of a document take together, those
-/// of a picture counted each time it is drawn: a header with a picture of a few kilobytes
-/// could otherwise make a PDF of any size.
-const MAX_SEGMENTS: usize = 1 << 22;
+/// The most that the EMF and WMF pictures of a document [`cost`] together, each counted every
+/// time it is drawn. A picture of a few kilobytes in a header could otherwise make a PDF of any
+/// size, and one shown many times on a page take any amount of memory, since all a page draws
+/// is held at once. This much takes up to about 500 MB and 3 seconds.
+const MAX_COST: usize = 1 << 22;
+
+/// What a path costs besides its segments: its settings and its place among what a page draws
+/// take about as much memory and time as this many of them.
+const PATH_COST: usize = 8;
 
 /// The deepest that a picture's clips are nested: what a PDF nests, but for the clip of the
 /// display list around the picture and that of the picture's frame.
@@ -26,31 +30,48 @@ const MAX_CLIPS: usize = pdf::Page::MAX_CLIPS - 2;
 /// drawn without gaps, which nobody could see.
 const MIN_DASHES: f64 = 0.05;
 
-/// The EMF and WMF pictures read so far, and what they may still draw.
+/// The EMF and WMF pictures read so far, and what they may cost.
 pub(super) struct Metafiles {
     read: HashMap<ImageId, Picture>,
+    /// The most they cost in one layout pass, and what is left of it in this one.
+    most: usize,
     left: usize,
 }
 
 /// A picture that was read.
-#[derive(Clone)]
 struct Picture {
-    /// What it draws, with the segments of its steps; `None` for one to draw as a grey box.
-    metafile: Option<(Arc<Metafile>, usize)>,
+    /// `None` for one to draw as a grey box, and for one that there was no room to draw, which
+    /// has a cost and is not kept, so that such pictures do not fill the memory.
+    metafile: Option<Metafile>,
+    /// What drawing it costs, or, where reading it ended early, more than there was room for.
+    cost: usize,
     /// What the report says of it wherever it is used.
-    messages: Arc<[String]>,
+    messages: Vec<String>,
 }
 
 impl Default for Metafiles {
     fn default() -> Self {
-        Self {
-            read: HashMap::new(),
-            left: MAX_SEGMENTS,
-        }
+        Self::allowing(MAX_COST)
     }
 }
 
 impl Metafiles {
+    /// No pictures yet, those of each layout pass to cost at most `most`.
+    pub(super) fn allowing(most: usize) -> Self {
+        Self {
+            read: HashMap::new(),
+            most,
+            left: most,
+        }
+    }
+
+    /// Starts another layout pass, whose pictures have all the room again, since what the
+    /// passes before it drew is dropped. There are few (`MAX_PASSES` in `pages`), so the time
+    /// stays bounded.
+    pub(super) fn start_pass(&mut self) {
+        self.left = self.most;
+    }
+
     /// What picture `id`, the file `data`, draws in the box `whole`, of which only `visible`
     /// shows; `None`, noted, for a picture to draw as a grey box: one that cannot be read, that
     /// holds only what is not drawn yet, or one more than a document may draw.
@@ -66,37 +87,36 @@ impl Metafiles {
         let picture = self
             .read
             .entry(id)
-            .or_insert_with(|| {
-                let mut messages = Vec::new();
-                let metafile = read(data, left, &mut messages);
-                Picture {
-                    metafile,
-                    messages: messages.into(),
-                }
-            })
-            .clone();
-        for message in picture.messages.iter() {
-            unsupported(notes, message.clone());
+            .or_insert_with(|| Picture::read(data, left));
+        // One that an earlier pass had no room for. A pass reads it once at most, since the
+        // room only shrinks.
+        if picture.metafile.is_none() && (1..=left).contains(&picture.cost) {
+            *picture = Picture::read(data, left);
         }
-        let (picture, segments) = picture.metafile?;
-        let Some(left) = self.left.checked_sub(segments) else {
+        let Some(left) = left.checked_sub(picture.cost) else {
+            picture.metafile = None;
             unsupported(notes, too_many());
             return None;
         };
-        let Some(place) = Place::new(&picture, whole) else {
+        for message in &picture.messages {
+            unsupported(notes, message.clone());
+        }
+        let metafile = picture.metafile.as_ref()?;
+        let Some(place) = Place::new(metafile, whole) else {
             unsupported(notes, ENLARGED.to_owned());
             return None;
         };
         self.left = left;
-        Some(steps(&picture, &place, visible, notes))
+        Some(steps(metafile, &place, visible, notes))
     }
 }
 
-/// The message for a document whose pictures draw more than [`MAX_SEGMENTS`].
+/// The message for a document whose pictures cost more than [`MAX_COST`].
 fn too_many() -> String {
     format!(
-        "EMF and WMF pictures past the first {MAX_SEGMENTS} lines and curves of a document \
-         are drawn as grey boxes"
+        "EMF and WMF pictures past the first {MAX_COST} units of drawing in a document (one \
+         for each line, curve and dash, and {PATH_COST} more for each path) are drawn as grey \
+         boxes"
     )
 }
 
@@ -108,50 +128,56 @@ fn unsupported(notes: &mut Notes, message: String) {
     );
 }
 
-/// The picture in `data` and the number of its segments, at most `left`; `None` for one
-/// to draw as a grey box. What the report says of it goes into `messages`.
-fn read(data: &[u8], left: usize, messages: &mut Vec<String>) -> Option<(Arc<Metafile>, usize)> {
-    let own = Limits::default();
-    let most = own.max_segments();
-    let picture = match Metafile::from_bytes(data, &own.with_max_segments(most.min(left))) {
-        Ok(picture) => picture,
-        Err(metafile::Error::LimitExceeded { maximum, .. }) if maximum == left && left < most => {
-            messages.push(too_many());
-            return None;
-        }
-        Err(err) => {
-            messages.push(format!(
-                "EMF and WMF pictures that cannot be read are drawn as grey boxes: {err}"
-            ));
-            return None;
-        }
-    };
-    let mut nothing_drawn = true;
-    let mut segments = 0;
-    for step in picture.steps() {
-        segments += match step {
-            Step::Fill { path, .. } | Step::Stroke { path, .. } => {
-                nothing_drawn = false;
-                path.segments().len()
-            }
-            Step::PushClip { path, .. } => path.segments().len(),
-            _ => 0,
+/// What drawing `step` costs, in segments of paths.
+fn cost(step: &Step) -> usize {
+    match step {
+        Step::Fill { path, .. } => PATH_COST + path.segments().len(),
+        Step::Stroke { path, pen, .. } => PATH_COST + path.segments().len() + pen.dashes.len(),
+        Step::PushClip { path, .. } => PATH_COST + path.segments().len(),
+        _ => 0,
+    }
+}
+
+impl Picture {
+    /// The picture in `data`; reading ends early for one that costs more than `left`.
+    fn read(data: &[u8], left: usize) -> Self {
+        let grey_box = |cost, messages| Self {
+            metafile: None,
+            cost,
+            messages,
         };
+        let own = Limits::default();
+        let most = own.max_segments();
+        let metafile = match Metafile::from_bytes(data, &own.with_max_segments(most.min(left))) {
+            Ok(metafile) => metafile,
+            Err(metafile::Error::LimitExceeded { maximum, .. })
+                if maximum == left && left < most =>
+            {
+                return grey_box(left + 1, Vec::new());
+            }
+            Err(err) => {
+                let message = format!(
+                    "EMF and WMF pictures that cannot be read are drawn as grey boxes: {err}"
+                );
+                return grey_box(0, vec![message]);
+            }
+        };
+        let mut messages: Vec<String> = metafile.omissions().map(left_out_of_it).collect();
+        let draws = |step: &Step| matches!(step, Step::Fill { .. } | Step::Stroke { .. });
+        // A grey box shows that there is a picture, which an empty frame would not.
+        if !messages.is_empty() && !metafile.steps().iter().any(draws) {
+            messages.push(
+                "EMF and WMF pictures that hold only what is not drawn are drawn as grey boxes"
+                    .to_owned(),
+            );
+            return grey_box(0, messages);
+        }
+        Self {
+            cost: metafile.steps().iter().map(cost).sum(),
+            metafile: Some(metafile),
+            messages,
+        }
     }
-    let mut left_out = false;
-    for omission in picture.omissions() {
-        left_out = true;
-        messages.push(left_out_of_it(omission));
-    }
-    // A grey box shows that there is a picture, which an empty frame would not.
-    if nothing_drawn && left_out {
-        messages.push(
-            "EMF and WMF pictures that hold only what is not drawn are drawn as grey boxes"
-                .to_owned(),
-        );
-        return None;
-    }
-    Some((Arc::new(picture), segments))
 }
 
 /// What the report says of something a picture holds and its steps leave out.
@@ -784,35 +810,72 @@ mod tests {
         }
     }
 
+    /// Two boxes, filled and not outlined: ten segments in two paths.
+    const BOXES: [(u32, &[i32]); 3] = [
+        (SELECT, &[i32::MIN | 8]),
+        (RECTANGLE, &[0, 0, 10, 10]),
+        (RECTANGLE, &[20, 20, 30, 30]),
+    ];
+    const COST: usize = 10 + 2 * PATH_COST;
+
     #[test]
-    fn a_document_draws_so_many_lines_of_pictures() {
+    fn paths_cost_their_segments_their_dashes_and_their_settings() {
+        let frame = bounds(0.0, 0.0, 10.0, 10.0);
+        let pen = pen(0x1_0007, 5, &[10, 5, 20, 5]);
+        let dashed = [(PEN, &pen[..]), (SELECT, &[1]), LINE];
+        let clipped = [&[(CLIP, &[10, 10, 90, 90][..])], &BOXES[..]].concat();
+        for (records, cost) in [
+            (&BOXES[..], COST),
+            (&dashed, 2 + 4 + PATH_COST),
+            (&clipped, 5 + PATH_COST + COST),
+        ] {
+            let mut metafiles = Metafiles::default();
+            let [id] = ids();
+            let file = emf(100, 100, records);
+            for times in 1..=2 {
+                drawn(&mut metafiles, id, &file, frame, frame);
+                assert_eq!(metafiles.left, MAX_COST - times * cost);
+            }
+        }
+    }
+
+    #[test]
+    fn the_pictures_of_a_layout_pass_cost_so_much_at_most() {
         let [first, second] = ids();
         let frame = bounds(0.0, 0.0, 10.0, 10.0);
-        // Two boxes of five segments, filled and outlined.
-        let file = emf(
-            100,
-            100,
-            &[
-                (SELECT, &stock(8)),
-                (RECTANGLE, &[0, 0, 10, 10]),
-                (RECTANGLE, &[20, 20, 30, 30]),
-            ],
-        );
-        let mut metafiles = Metafiles {
-            left: 25,
-            ..Metafiles::default()
-        };
-        for left in [15, 5] {
-            let (lines, notes) = drawn(&mut metafiles, first, &file, frame, frame);
+        let (file, empty) = (emf(100, 100, &BOXES), emf(100, 100, &[]));
+        let grey_box = (None, vec![too_many()]);
+        // What the first leaves is enough to read the second, or not even that.
+        for most in [2 * COST - 1, COST + 1] {
+            let mut metafiles = Metafiles::allowing(most);
+            let mut draw = |id, file: &[u8]| {
+                let drawn = drawn(&mut metafiles, id, file, frame, frame);
+                (drawn, metafiles.left)
+            };
+            let ((lines, notes), left) = draw(first, &file);
             assert_eq!((lines.map(|lines| lines.len()), notes.len()), (Some(4), 0));
-            assert_eq!(metafiles.left, left);
+            assert_eq!(left, most - COST);
+            // Neither another picture nor the same again; the pass reads neither again, or
+            // it would draw the empty picture.
+            for (id, file) in [(second, &file), (second, &empty), (first, &empty)] {
+                assert_eq!(draw(id, file), (grey_box.clone(), left));
+            }
+            // Another pass has all the room again, and draws what the one before did not.
+            metafiles.start_pass();
+            let (lines, notes) = drawn(&mut metafiles, second, &file, frame, frame);
+            assert_eq!((lines.map(|lines| lines.len()), notes.len()), (Some(4), 0));
+            assert_eq!(metafiles.left, most - COST);
         }
-        // Neither the same picture again nor another.
-        for id in [first, second] {
-            let (lines, notes) = drawn(&mut metafiles, id, &file, frame, frame);
-            assert_eq!(lines, None);
-            assert_eq!(notes, [too_many()]);
-            assert_eq!(metafiles.left, 5);
+        // One past all the room is never read again, and leaves it to the others.
+        let mut metafiles = Metafiles::allowing(COST - 1);
+        for _ in 0..2 {
+            metafiles.start_pass();
+            for file in [&file, &empty] {
+                let refused = drawn(&mut metafiles, first, file, frame, frame);
+                assert_eq!(refused, grey_box);
+                assert!(metafiles.read[&first].metafile.is_none());
+            }
+            assert_eq!(metafiles.left, COST - 1);
         }
     }
 

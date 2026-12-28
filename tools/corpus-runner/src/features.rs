@@ -423,6 +423,11 @@ mod tests {
                 Class::NotRequired,
             ),
             (
+                "EMF and WMF pictures past the first 4194304 units of drawing in a document (one \
+                 for each line, curve and dash, and 8 more for each path) are drawn as grey boxes",
+                Class::NotRequired,
+            ),
+            (
                 "floating tables are laid out in the text where they are anchored",
                 Class::NotRequired,
             ),

@@ -413,11 +413,13 @@ struct Notes {
 }
 
 impl<'a> PdfPages<'a> {
+    /// The PDF of a layout pass that starts now.
     fn new(
         document: &'a Document,
         images: &'a RefCell<Images>,
         compression: pdf::Compression,
     ) -> Self {
+        images.borrow_mut().metafiles.start_pass();
         let mut pdf = pdf::Document::new();
         pdf.set_compression(compression);
         Self {
@@ -2675,6 +2677,38 @@ mod tests {
                     assert!(note.starts_with(start), "{notes:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn metafiles_that_fit_into_one_layout_pass_are_drawn_in_every_one() {
+        // Two pictures of a box without an outline, five segments and a path each.
+        let picture =
+            crate::testing::emf(100, 100, &[(37, &[i32::MIN | 8]), (43, &[0, 0, 50, 50])]);
+        let document = metafiles_on_three_pages(&[picture.clone(), picture], true);
+        let book = crate::testing::book(vec![crate::testing::minimal()]);
+        for (most, drawn) in [(26, 2), (25, 1)] {
+            let mut images = Images::default();
+            images.metafiles = metafiles::Metafiles::allowing(most);
+            let images = RefCell::new(images);
+            let mut passes = 0;
+            let painted = pages::paginate_into(
+                &document,
+                &mut Fonts::new(&book),
+                &mut Shaper::new(),
+                DEFAULT_MAX_PAGES,
+                || {
+                    passes += 1;
+                    PdfPages::new(&document, &images, pdf::Compression::None)
+                },
+            )
+            .expect("the pages");
+            assert_eq!((passes, painted.pdf.page_count()), (2, 3));
+            assert_eq!(painted.notes.entries.len(), 2 - drawn);
+            let bytes = painted.pdf.to_bytes().expect("the bytes");
+            // The boxes are filled by the even-odd rule, a grey box is not.
+            let text = String::from_utf8_lossy(&bytes);
+            assert_eq!(text.matches("\nf*\n").count(), drawn);
         }
     }
 
