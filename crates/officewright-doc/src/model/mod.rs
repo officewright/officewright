@@ -46,9 +46,9 @@ pub use numbering::{
 pub use properties::{
     ArtBorder, Border, BorderStyle, Color, ColorValue, FontHint, Highlight, Indentation,
     Justification, Language, Ligatures, LineSpacing, NumberFormat, NumberingReference,
-    ParagraphBorders, ParagraphProperties, RunFonts, RunProperties, Shading, ShadingPattern,
-    Spacing, TabKind, TabLeader, TabStop, ThemeColor, ThemeFont, Underline, UnderlineStyle,
-    VerticalPosition,
+    ParagraphBorders, ParagraphProperties, PositionTabAlignment, PositionTabBase, RunFonts,
+    RunProperties, Shading, ShadingPattern, Spacing, TabKind, TabLeader, TabStop, ThemeColor,
+    ThemeFont, Underline, UnderlineStyle, VerticalPosition,
 };
 pub use resolve::Formats;
 pub(crate) use resolve::assign_paragraph_styles;
@@ -78,8 +78,8 @@ pub use theme::{ColorScheme, FontCollection, FontScheme, SchemeColor, SystemColo
 pub(crate) use views::kind_index;
 pub use views::{
     Block, BookmarkEnd, BookmarkStart, Break, BreakClear, BreakKind, ContentControl, FieldCharKind,
-    HeaderFooter, Hyperlink, Inline, Note, Opaque, Paragraph, Revision, RevisionKind, RowContent,
-    Run, RunContent, Section, SimpleField, Table, TableCell, TableContent, TableRow,
+    HeaderFooter, Hyperlink, Inline, Note, Opaque, Paragraph, PositionTab, Revision, RevisionKind,
+    RowContent, Run, RunContent, Section, SimpleField, Table, TableCell, TableContent, TableRow,
 };
 #[cfg(feature = "pdf")]
 pub(crate) use views::{Detail, FormKind};
@@ -621,6 +621,7 @@ pub(crate) enum RunItem {
     FieldCode(Box<str>),
     DeletedFieldCode(Box<str>),
     Tab,
+    PositionTab(PositionTab),
     Break(Break),
     CarriageReturn,
     Symbol {

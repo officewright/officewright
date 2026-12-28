@@ -4,6 +4,7 @@
 use officewright_core::Pt;
 
 use super::drawing::Drawing;
+use super::properties::{PositionTabAlignment, PositionTabBase, TabLeader};
 use super::vml::{EmbeddedObject, VmlDrawing};
 use super::xml::Element;
 use super::xml::Span;
@@ -687,6 +688,8 @@ pub enum RunContent<'a> {
     DeletedFieldCode(&'a str),
     /// A tab character.
     Tab,
+    /// A tab to a place the paragraph's tab stops do not change (`w:ptab`).
+    PositionTab(PositionTab),
     /// A line, page or column break.
     Break(Break),
     /// A carriage return, a line break that never clears floating objects.
@@ -731,8 +734,8 @@ pub enum RunContent<'a> {
     Object(EmbeddedObject<'a>),
     /// Where Word's last layout broke the page; a hint, not a break.
     LastRenderedPageBreak,
-    /// An element kept without being understood, such as an absolute position tab
-    /// (`w:ptab`).
+    /// An element kept without being understood, such as a date placeholder
+    /// (`w:dayShort`).
     Other(Opaque<'a>),
 }
 
@@ -744,6 +747,7 @@ impl<'a> RunContent<'a> {
             RunItem::FieldCode(text) => Self::FieldCode(text),
             RunItem::DeletedFieldCode(text) => Self::DeletedFieldCode(text),
             RunItem::Tab => Self::Tab,
+            RunItem::PositionTab(tab) => Self::PositionTab(*tab),
             RunItem::Break(b) => Self::Break(*b),
             RunItem::CarriageReturn => Self::CarriageReturn,
             RunItem::Symbol { font, char } => Self::Symbol {
@@ -798,6 +802,45 @@ impl Break {
     /// For a line break, past which floating objects the next line starts.
     pub fn clear(self) -> BreakClear {
         self.clear
+    }
+}
+
+/// An absolute position tab (`w:ptab`): the text after it goes to the start, the middle or
+/// the end of the room between the page margins or the paragraph's indents, whatever the
+/// paragraph's tab stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PositionTab {
+    alignment: PositionTabAlignment,
+    base: PositionTabBase,
+    leader: TabLeader,
+}
+
+impl PositionTab {
+    pub(crate) fn new(
+        alignment: PositionTabAlignment,
+        base: PositionTabBase,
+        leader: TabLeader,
+    ) -> Self {
+        Self {
+            alignment,
+            base,
+            leader,
+        }
+    }
+
+    /// Where the text after the tab goes.
+    pub fn alignment(self) -> PositionTabAlignment {
+        self.alignment
+    }
+
+    /// What the place counts from.
+    pub fn base(self) -> PositionTabBase {
+        self.base
+    }
+
+    /// What fills the space before the place.
+    pub fn leader(self) -> TabLeader {
+        self.leader
     }
 }
 

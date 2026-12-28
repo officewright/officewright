@@ -2827,11 +2827,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-ptab.docx": {
-      "line_agreement": 0.3704,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9073,
-      "ssim_min": 0.8234,
-      "text_score": 0.8709
+      "ssim_mean": 0.9867,
+      "ssim_min": 0.9769,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-raised-below-picture-12.docx": {
       "line_agreement": 1.0,

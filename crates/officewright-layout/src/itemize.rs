@@ -17,7 +17,7 @@ use crate::east_asian::{self, Cell};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     BreakKind, CompatMode, Document, Field, FieldKind, Inline, LevelAlignment, LinkTarget, NoteId,
-    NumberFormat, RunFonts, RunStyle, RunStyleId, Suffix, VerticalPosition,
+    NumberFormat, PositionTab, RunFonts, RunStyle, RunStyleId, Suffix, VerticalPosition,
 };
 use crate::lines::no_font;
 use crate::lists::Label;
@@ -106,6 +106,8 @@ pub(crate) struct LabelItems {
 pub(crate) enum Item {
     Text(TextRun),
     Tab(RunStyleId),
+    /// An absolute position tab.
+    PositionTab(PositionTab, RunStyleId),
     Break(BreakKind, RunStyleId),
     /// An inline object, by its path.
     Object(InlinePath),
@@ -565,6 +567,7 @@ impl Builder<'_, '_, '_> {
             Inline::NoBreakHyphen { style, .. } => self.text("\u{2011}", *style),
             Inline::Field(field) => self.field(field),
             Inline::Tab { style, .. } => self.item(Item::Tab(*style)),
+            Inline::PositionTab { tab, style, .. } => self.item(Item::PositionTab(*tab, *style)),
             Inline::Break { kind, style, .. } => self.item(Item::Break(*kind, *style)),
             Inline::Object(_) => self.item(Item::Object(path)),
             Inline::Anchored(_) => self.item(Item::Anchored(path)),
@@ -1604,6 +1607,7 @@ fn inline_style(inline: &Inline) -> Option<RunStyleId> {
         | Inline::SoftHyphen { style, .. }
         | Inline::NoBreakHyphen { style, .. }
         | Inline::Tab { style, .. }
+        | Inline::PositionTab { style, .. }
         | Inline::Break { style, .. }
         | Inline::NoteReference { style, .. }
         | Inline::NoteNumber { style, .. }
