@@ -936,7 +936,8 @@ impl Builder<'_, '_, '_> {
     /// The size text of `style` is drawn at in the face of `choice` ([`drawn_size`]). That a
     /// character another face draws, since the style's own lacks it, takes the size that face
     /// recommends, so that one superscript can have two sizes, is a hypothesis: no reference of
-    /// Word shows one.
+    /// Word shows one. A letter that goes into another face for the sake of a mark keeps its
+    /// size ([`keep_together`](Self::keep_together)).
     fn size_in(&mut self, choice: Choice, style: &RunStyle, formatted: Pt, small: bool) -> Pt {
         // Only a superscript or a subscript takes its size from the face.
         let face = choice
@@ -1109,6 +1110,12 @@ impl Builder<'_, '_, '_> {
     /// has already, into the font for what their face lacks ([`Fonts::rest`]) where that
     /// face lacks the mark and that font has them all: a letter is drawn in one face with
     /// its marks.
+    ///
+    /// They keep the size they have. In a superscript or a subscript that is the size the face
+    /// they leave recommends ([`size_in`](Self::size_in)), which can be another than that of
+    /// the face that draws them: at 48 pt in Georgia, 29 pt for `a` with U+0338, by Gelasio,
+    /// but 31 pt for `й`, by Liberation Serif, which draws both. Which size Word gives such a
+    /// letter is not known.
     fn keep_together(&mut self, ch: char) {
         let Some(previous) = self.pending.last() else {
             return;
@@ -1119,8 +1126,7 @@ impl Builder<'_, '_, '_> {
         if shows_nothing(ch) || self.fonts.has_glyph(face, ch) {
             return;
         }
-        // The base and its marks, with what else is drawn for the character of the source
-        // the base stands for.
+        // The base and its marks, from the last.
         let mut cluster = Vec::new();
         let mut first = self.pending.len();
         for (index, placed) in self.pending.iter().enumerate().rev().take(MAX_MARKS + 1) {
@@ -1129,11 +1135,7 @@ impl Builder<'_, '_, '_> {
             };
             cluster.extend(drawn.chars());
             first = index;
-            let same_source = index
-                .checked_sub(1)
-                .and_then(|before| self.pending.get(before))
-                .is_some_and(|before| before.source == placed.source);
-            if !cluster.last().copied().is_some_and(attaches) && !same_source {
+            if !cluster.last().copied().is_some_and(attaches) {
                 break;
             }
         }

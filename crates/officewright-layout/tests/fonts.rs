@@ -343,7 +343,8 @@ fn draws_what_gelasio_lacks_of_georgia_in_liberation_serif() -> TestResult {
             ),
             ("● Item", vec![("●", liberation), (" Item", gelasio)]),
             // A mark takes its letter along, with the marks that letter has already; one
-            // that shows nothing does not, nor one Gelasio has.
+            // that shows nothing does not, though Gelasio has no soft hyphen, nor one
+            // Gelasio has.
             (
                 "Xa\u{301}\u{338}b",
                 vec![
@@ -353,6 +354,13 @@ fn draws_what_gelasio_lacks_of_georgia_in_liberation_serif() -> TestResult {
                 ],
             ),
             ("a\u{301}b\u{200D}c", vec![("a\u{301}b\u{200D}c", gelasio)]),
+            ("con\u{AD}tract", vec![("con\u{AD}tract", gelasio)]),
+            (
+                "a\u{301}\u{302}\u{338}",
+                vec![("a\u{301}\u{302}\u{338}", liberation)],
+            ),
+            // Neither font has a word joiner, which keeps no letter from its mark.
+            ("a\u{2060}\u{338}", vec![("a\u{2060}\u{338}", liberation)]),
         ] {
             let expected: Vec<(String, String)> = expected
                 .into_iter()
@@ -367,6 +375,22 @@ fn draws_what_gelasio_lacks_of_georgia_in_liberation_serif() -> TestResult {
     // Nor is a letter that has a mark none of the two draws torn from its text.
     let runs = in_georgia(&book, "a\u{20DD}b", false);
     assert_eq!(runs, [("a\u{20DD}b".to_owned(), gelasio.to_owned())]);
+    // A letter goes along with 30 marks, the most a text needs on one; with more it stays.
+    for (marks, family) in [(30, liberation), (31, gelasio)] {
+        let text = format!("a{}\u{338}", "\u{301}".repeat(marks));
+        let runs = in_georgia(&book, &text, false);
+        assert_eq!(runs, [(text, family.to_owned())], "{marks} marks");
+    }
+    // Each capital drawn for one character is a letter of its own: ŉ is ʼ and N.
+    let caps = RunStyle::default()
+        .with_fonts(RunFonts::new("Georgia"))
+        .with_caps(true);
+    let runs = families(&book, caps, |id| vec![Inline::text("\u{149}\u{338}", id)]);
+    let expected = [("\u{2BC}", gelasio), ("N\u{338}", liberation)];
+    assert_eq!(
+        runs,
+        expected.map(|(text, family)| (text.to_owned(), family.to_owned()))
+    );
     Ok(())
 }
 
