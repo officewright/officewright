@@ -4,22 +4,23 @@
 //! The gap between two cells, across and down, is twice the value written, since each of the
 //! two keeps the value on its side (Rich Text Format specification 1.9.1, `\trspdl` and its
 //! like for the other sides: the spacing between adjacent cells "is equal to the sum" of both).
-//! The grid lines run in the middle of the gaps, and at the table's edges round all of it, the
-//! gap and the outer border included ([MS-DOC] 2.9.321 and 2.9.322): the gaps come out of the
-//! cells, and the columns keep their widths. So Word writes them: in two tables it saved, the
-//! preferred width of a cell, which [MS-DOC] 2.9.313 has without the spacing, is twice the
-//! value less than its column, and three times the value less in the first and the last column,
-//! which leaves the gap between two cells at the table's edge too; and the columns of three
-//! tables as wide as their page's text, in modes before Word 2013, are together as wide as the
-//! text, the first cell's start margin, the last one's end margin, four times the value and
-//! both outer borders. The only column of a table in LibreOffice's `floattable-del-empty` is as
-//! wide as the picture in it, the margins of its cell and four times the value.
+//! The grid lines run in the middle of the gaps, and at the table's edges round "all cell
+//! spacing" ([MS-DOC] 2.9.321), "out to the outer border" (2.9.322), which lies inside them, as
+//! the widths below show: the gaps come out of the cells, and the columns keep their widths. So
+//! Word writes them: in two tables it saved, the preferred width of a cell, which [MS-DOC]
+//! 2.9.313 has without the spacing, is twice the value less than its column, and three times
+//! the value less in the first and the last column, which leaves the gap between two cells at
+//! the table's edge too; and the columns of three tables as wide as their page's text, in modes
+//! before Word 2013, are together as wide as the text, the first cell's start margin, the last
+//! one's end margin, four times the value and both outer borders. The only column of a table in
+//! LibreOffice's `floattable-del-empty` is as wide as the picture in it, the margins of its
+//! cell and four times the value.
 //!
-//! In such a table all the borders of the cells and the outer ones of the table are drawn, and
-//! none meets another (MS-OI29500 2.1.169 a; Part 1, §17.4.38 and §17.4.66): the outline round
-//! the table, and a frame inside the edges of each box, whose sides are the cell's own borders
-//! or, where it has none, the table's borders between cells. The table's shading fills the gaps
-//! alone (MS-OI29500 2.1.143 a), a cell's its box.
+//! In such a table all the borders of the cells and the outer ones of the table are drawn
+//! (MS-OI29500 2.1.169 a): the outline round the table, and a frame inside the edges of each
+//! box, whose sides are the cell's own borders or, where it has none, the table's borders
+//! between cells. The table's shading fills the gaps alone (MS-OI29500 2.1.143 a), a cell's its
+//! box.
 //!
 //! That Word leaves the same gap between two rows, and each of the borders above and below it its
 //! room, its own page breaks show in Apache POI's `bib-chernigovka.netdo.ru_download_docs_17459`
@@ -29,6 +30,11 @@
 //!
 //! No reference render shows such a table yet, so the rest are hypotheses:
 //!
+//! - A cell's own border is drawn whatever the table's border between cells there weighs.
+//!   Microsoft's notes may mean the heavier of the two: with spacing the table's inside borders
+//!   "may still conflict with cell borders", resolved as between two cells (MS-OI29500 2.1.150
+//!   a and b, on Part 1, §17.4.38; 2.1.151 on §17.4.39), and the look of `insideH` and `insideV`
+//!   "is still subject to the conflict resolution algorithm" (2.1.136 a and 2.1.138 a).
 //! - The gap above the first row and below the last is that between two rows.
 //! - A row of an exact height holds the gap above it in that height, as it does the border there
 //!   ([`Prepared::heights`]), while one of a least height has it, and the borders of its boxes,
@@ -41,7 +47,9 @@
 //!   the wider one, in the room beside the narrower.
 //! - A page that ends between two rows, or inside one, keeps the gap below what it shows, and the
 //!   next the gap above what goes on, repeated header rows included, both open: the outline is
-//!   closed only above the table's first row and below its last.
+//!   closed only above the table's first row and below its last, and there on every page such a
+//!   row is cut over. A table in a cell has the gap above what goes on as it is between the two
+//!   rows, with the outline round the wider.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -454,14 +462,6 @@ impl<'d> Prepared<'d, '_> {
         }
     }
 
-    /// The row right above row `row` on its page, of a band from `first` on under `above`.
-    fn shown_above(&self, first: usize, row: usize, above: &Above) -> Option<usize> {
-        if row > first {
-            row.checked_sub(1)
-        } else {
-            above.row
-        }
-    }
     /// The table's shading in the gap above band `band` as the band before it draws it
     /// ([`Self::paint_gaps`]), from the top of `band`: what a page that starts with `band` lacks
     /// where the bands are drawn before pages cut them. None for the first band and in a table
@@ -484,6 +484,14 @@ impl<'d> Prepared<'d, '_> {
         )
     }
 
+    /// The row right above row `row` on its page, of a band from `first` on under `above`.
+    fn shown_above(&self, first: usize, row: usize, above: &Above) -> Option<usize> {
+        if row > first {
+            row.checked_sub(1)
+        } else {
+            above.row
+        }
+    }
 
     /// The frames of the boxes of the rows `shown`, and the outline beside them, above them
     /// and, where they are closed, below them.
