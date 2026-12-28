@@ -3891,7 +3891,8 @@ fn report_glyphs_past_edge(
         fonts.report_once(
             ReportKind::Overflow,
             location,
-            "a line's text is drawn past the bottom edge of its page, where no page shows it"
+            "a line's text or picture is drawn past the bottom edge of its page, where no page \
+             shows it"
                 .to_owned(),
         );
     }

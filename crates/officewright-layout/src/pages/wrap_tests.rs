@@ -3384,7 +3384,7 @@ fn a_page_goes_around_an_object_at_the_first_item_it_left_out() {
 
 /// The message of a line whose glyphs reach past the bottom edge of its page (#677).
 const TEXT_PAST_PAGE: &str =
-    "a line's text is drawn past the bottom edge of its page, where no page shows it";
+    "a line's text or picture is drawn past the bottom edge of its page, where no page shows it";
 
 /// Where the entries of `report` say that a line's text is drawn past the bottom edge of
 /// its page, each of the kind `overflow`.
@@ -3560,6 +3560,22 @@ fn lowered_text_of_a_footer_and_of_a_footnote_past_the_page_s_edge_is_reported()
     let note = vec!["notes[0].blocks[0]".to_owned()];
     assert_eq!(laid(false, -30.0), (1, 206.0, note));
     assert_eq!(laid(false, 0.0), (1, 176.0, Vec::new()));
+}
+
+#[test]
+fn a_picture_on_a_line_past_the_page_s_edge_is_reported() {
+    // A first line stays on its page however tall: a picture 250 pt high in a line of its
+    // own stands on a baseline at 270, past the page's edge at 200.
+    let document = document(|style, document| {
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let picture = Inline::Object(crate::ir::InlineObject::new(
+            ObjectContent::Picture(Picture::new(image)),
+            Size::new(Pt(50.0), Pt(250.0)),
+        ));
+        vec![Paragraph::new(style).with_inlines([picture]).into()]
+    });
+    let (_, report) = lay(&document);
+    assert_eq!(text_past_page(&report), ["sections[0].blocks[0]"]);
 }
 
 #[test]
