@@ -92,6 +92,9 @@ pub(crate) struct Page {
     /// The room that the continuation separator of endnotes takes at the top of its body, if
     /// it is there.
     pub(crate) under_separator: Option<Pt>,
+    /// The bottom of the continuation notice of endnotes, which is none of its fragments, if
+    /// it is there.
+    pub(crate) notice_bottom: Option<Pt>,
 }
 
 /// The area of a page the body text flows in, in points from the page's top left
@@ -3435,6 +3438,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             blank,
             footer_top: Pt(below),
             under_separator: None,
+            notice_bottom: None,
         });
         self.footnotes.push(PageNotes::default());
         if !blank {

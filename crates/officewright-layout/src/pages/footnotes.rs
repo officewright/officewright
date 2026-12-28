@@ -1665,7 +1665,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return;
         }
         // Where the text ends: below the room multiple line spacing adds under the text of
-        // each fragment's last line, or above it where that room reaches `over` the notes.
+        // each fragment's last line, or above it where that room reaches `over` the notes;
+        // the continuation notice of endnotes ends the text of its page.
+        let notice = page.notice_bottom.map_or(0.0, |bottom| bottom.0);
         let text_bottom = |over: bool| {
             page.fragments
                 .iter()
@@ -1673,7 +1675,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     let reach = if over { fragment.below_text.0 } else { 0.0 };
                     fragment.top.0 + fragment.height.0 - reach
                 })
-                .fold(page.body.top.0, f64::max)
+                .fold(page.body.top.0.max(notice), f64::max)
         };
         let section = self.document.sections().get(page.section);
         let position = section.map_or(NotePosition::PageBottom, |section| {
