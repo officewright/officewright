@@ -14983,7 +14983,7 @@ class RuleCellWidth(unittest.TestCase):
         self.assertEqual(shown, [[("default", "rIdheader2")]] * 2)
         header = doc_part(doc, "word/header2.xml")
         self.assertEqual("".join(header.itertext()).strip(), "")
-        self.assertEqual([e.tag for e in header], [f"{W}p"])
+        self.assertEqual([(e.tag, len(e)) for e in header], [(f"{W}p", 0)])
 
     def test_answers_differ(self):
         """The widths Word may take for each rule are clearly apart, in points."""

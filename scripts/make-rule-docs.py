@@ -13499,8 +13499,8 @@ def table_vmerge_rows() -> Doc:
 # reaches no higher than 4 pt and no lower than 184 pt, so it stays below the case's label, and
 # whether it takes the lines of 12.65 pt above its frame shows which of those readings Word
 # follows. Only if the effect extent of cases 15 and 16 is added to the turned box, as
-# LibreOffice does, does the picture start 32 pt above its paragraph and move the label, which
-# tells that reading.
+# LibreOffice does, does that box start 32 pt above its paragraph, 36 pt above the picture in
+# it, and move the label, which tells that reading.
 TURNED_DOWN = 40
 TURNED_ACROSS = 72
 # The effect extent Word writes for a turn by 90 degrees of a picture of 144 x 72 pt.
