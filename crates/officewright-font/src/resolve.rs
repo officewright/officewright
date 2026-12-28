@@ -421,6 +421,30 @@ impl Resolution {
         self.line_height.and_then(|line| line.baseline)
     }
 
+    /// Whether the lines of [`line_height`](Self::line_height) are those of a font for East
+    /// Asian text. Such a font has the East Asian characters of its text itself, so a caller
+    /// that sets lines puts all the text of the family on these. Word draws the East Asian
+    /// characters of text in any other font, such as Georgia, in another one, whose lines they
+    /// are on. `false` where there is no line height.
+    ///
+    /// ```
+    /// use officewright_font::{FontBook, FontOrigin, FontRequest};
+    ///
+    /// // A book with one font, which stands in for every other.
+    /// let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/minimal.ttf"))?;
+    /// let mut book = FontBook::new();
+    /// book.add_bytes_as(data, FontOrigin::User, "DejaVu Serif")?;
+    ///
+    /// let georgia = book.resolve(&FontRequest::new("Georgia").character_fallback(true));
+    /// assert!(georgia.line_height().is_some());
+    /// assert!(!georgia.line_is_east_asian());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn line_is_east_asian(&self) -> bool {
+        self.line_height
+            .is_some_and(|line| line.native_key.is_some())
+    }
+
     /// Whether the output will differ from the document as its author saw it: another
     /// family, another instance, a synthesized style, or a face bolder than requested.
     pub fn is_substitution(&self) -> bool {
@@ -662,6 +686,8 @@ struct MeasuredLine {
     height: u16,
     /// How far the baseline is below the top of the line, where that was measured.
     baseline: Option<u16>,
+    /// For a font for East Asian text, its normalized name in the language it is for.
+    native_key: Option<&'static str>,
 }
 
 impl MeasuredLine {
@@ -673,6 +699,7 @@ impl MeasuredLine {
             family,
             height,
             baseline: Some(baseline),
+            native_key: None,
         }
     }
 }
@@ -1653,6 +1680,7 @@ mod tests {
                 family: "Georgia",
                 height: 11361,
                 baseline: None,
+                native_key: None,
             }),
             ..georgia
         };
@@ -1697,6 +1725,31 @@ mod tests {
             let resolution = fonts.resolve(&request);
             assert_eq!(resolution.family(), Some("Georgia"));
             assert_eq!(resolution.line_height(), None);
+        }
+    }
+
+    #[test]
+    fn the_lines_of_an_east_asian_font_are_told_from_others() {
+        static LATIN: MeasuredLine = MeasuredLine::new("latin", "Latin", 11500, 9000);
+        static EAST_ASIAN: MeasuredLine = MeasuredLine {
+            native_key: Some("\u{5B8B}\u{4F53}"),
+            ..MeasuredLine::new("east asian", "East Asian", 13000, 10000)
+        };
+        for (line_height, east_asian) in [
+            (None, false),
+            (Some(&LATIN), false),
+            (Some(&EAST_ASIAN), true),
+        ] {
+            let request = by_character("Nowhere");
+            let resolution = Resolution {
+                line_height,
+                ..Resolution::new(&request, None, ResolutionKind::Fallback)
+            };
+            assert_eq!(
+                resolution.line_is_east_asian(),
+                east_asian,
+                "{line_height:?}"
+            );
         }
     }
 
