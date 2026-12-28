@@ -601,47 +601,83 @@ class KnownHeight(unittest.TestCase):
 
 
 class Control(unittest.TestCase):
-    """The control of family 9: SimSun must stand on the lines family 2 has."""
-
-    PITCH = 1.297
+    """The checks of family 9: Word had the fonts asked for, and SimSun stands on the lines
+    family 2 has."""
 
     def row(self, size: float = 12, off: float = 0, sample: str = "Hxgp", font: str = "SimSun",
-            **more) -> dict:
-        row = KnownHeight.row(self.PITCH * size + off, font, size, **{"group": "lines15", **more})
+            found: str = "", **more) -> dict:
+        row = KnownHeight.row(1.297 * size + off, font, size, **{"group": "lines15", **more})
+        if isinstance(row["measured"], dict):
+            row["measured"]["font"] = found or font.replace(" ", "")
         return {**row, "params": {**row["params"], "sample": sample}}
 
     def known(self) -> dict:
+        # The last three are no lines of SimSun of the group named that family 2 shows.
         return {"S2-1": KnownHeight.row(13.428),
                 "S2-2": self.row(group="named"), "S2-3": self.row(18, group="named"),
-                "S2-4": self.row(24, group="named", held_out=True, measured="held out")}
+                "S2-4": self.row(24, group="named", held_out=True, measured="held out"),
+                "S2-5": self.row(off=1, group="named", font="DengXian"),
+                "S2-6": self.row(off=1, group="top")}
 
-    def check(self, *rows: dict) -> tuple[int, list[str]]:
-        return run.family(9).check({f"S9-{n}": row for n, row in enumerate(rows, 1)},
-                                   self.known())
+    def check(self, *rows: dict) -> tuple[tuple[int, list[str]], tuple[int, list[str]]]:
+        """What the check of the fonts and the control give."""
+        fonts, control = run.family(9).check({f"S9-{n}": row for n, row in enumerate(rows, 1)},
+                                             self.known())
+        self.assertEqual([fonts[0], control[0]],
+                         ["the fonts of family 9", "the control of family 9"])
+        return fonts[1:], control[1:]
 
     def test_the_lines_of_family_2_agree_and_others_do_not(self):
-        self.assertEqual(self.check(self.row(), self.row(18)), (2, []))
-        # A dot more on the last of twelve lines; the lines of another font.
+        self.assertEqual(self.check(self.row(), self.row(18))[1], (2, []))
+        # A dot more, or less, on the last of twelve lines.
         other = "S9-2: SimSun at 12 pt has other lines than in family 2"
-        for wrong in (self.row(off=0.12 / 11), self.row(off=-0.12 / 11),
-                      {**self.row(), "measured": self.row(font="SimHei")["measured"]}):
-            self.assertEqual(self.check(self.row(18), wrong), (2, [other]))
+        for off in (0.12 / 11, -0.12 / 11):
+            self.assertEqual(self.check(self.row(18), self.row(off=off))[1], (2, [other]))
 
     def test_a_case_without_a_number_or_of_one_copy_does_not_agree(self):
         failed = self.row()
         del failed["measured"]
-        for row in (failed, self.row(copies=1)):
-            self.assertEqual(self.check(row), (1, ["S9-1: not measured in two copies"]))
+        for row, named in ((failed, 0), (self.row(copies=1), 1)):
+            self.assertEqual(self.check(row),
+                             ((named, []), (1, ["S9-1: not measured in two copies"])))
 
     def test_only_cases_shown_in_both_families_count(self):
         held = self.row(held_out=True, measured="held out")
         self.assertEqual(self.check(held, self.row(24), self.row(sample="永国东高", off=1),
                                     self.row(font="KaiTi", off=1),
-                                    self.row(group="lines14", off=1)), (0, []))
+                                    self.row(group="lines14", off=1))[1], (0, []))
 
-    def test_the_command_fails_with_the_control(self):
+    def test_a_font_word_did_not_have_is_named(self):
+        """SimSun in the place of a missing font would give the very height that is expected."""
+        missing = self.row(font="KaiTi", found="SimSun")
+        self.assertEqual(self.check(self.row(), missing),
+                         ((2, ["S9-2: KaiTi asked for, SimSun in the PDF"]), (1, [])))
+        for asked, group in (("SimHei", "lines14"), ("Georgia", "pages")):
+            self.assertEqual(self.check(self.row(font=asked, group=group, found="Calibri"))[0],
+                             (1, [f"S9-1: {asked} asked for, Calibri in the PDF"]))
+        # Copies that differ name a font each; a case held out shows none.
+        torn = self.row(font="KaiTi")
+        torn["copies_differ"] = {"a": torn.pop("measured"), "b": missing["measured"]}
+        self.assertEqual(self.check(torn, self.row(held_out=True, measured="held out"))[0],
+                         (1, ["S9-1: KaiTi asked for, SimSun in the PDF"]))
+
+    def test_a_font_goes_by_the_names_word_writes(self):
+        for asked, found, same in (
+                ("Microsoft YaHei", "MicrosoftYaHei", True),
+                ("Microsoft YaHei", "Microsoft YaHei", True),
+                ("Microsoft YaHei", "MicrosoftYaHeiRegular", True),
+                ("Microsoft YaHei", "MicrosoftYaHei-Regular", True),
+                ("Microsoft YaHei", "MicrosoftYaHeiUI", False),
+                ("Microsoft YaHei", "MicrosoftYaHei-Bold", False),
+                ("KaiTi", "KaiTi_GB2312", False), ("SimSun", "NSimSun", False),
+                ("SimSun", "SimSun-ExtB", False), ("Georgia", "Georgia", True)):
+            wrong = self.check(self.row(font=asked, found=found))[0][1]
+            self.assertEqual(wrong == [], same, found)
+
+    def test_the_command_fails_with_a_check(self):
+        missing = {"S9-1": self.row(), "S9-2": self.row(font="KaiTi", found="SimSun")}
         for rows, code in ((None, 0), ({"S9-1": self.row()}, 0), ({"S9-1": self.row(off=1)}, 1),
-                           ({}, 1)):
+                           (missing, 1), ({"S9-1": self.row(font="KaiTi")}, 1), ({}, 1)):
             with tempfile.TemporaryDirectory() as folder, mock.patch("builtins.print"):
                 for name, cases in (("S2", self.known()), ("S9", rows)):
                     if cases is not None:
@@ -980,7 +1016,7 @@ class Markup(unittest.TestCase):
                 named = re.search(r"1[1245]$", group)
                 # A document without the setting is in mode 12.
                 self.assertIn(modes, [[named[0]]] + [[]] * (named[0] == "12") if named
-                              else [["14"], ["15"]], group)
+                              else [["15"]] if number == 9 else [["14"], ["15"]], group)
 
     def test_family_7(self):
         for group, p, blocks, *_ in self.cases(7, 5):
@@ -1172,7 +1208,8 @@ class Markup(unittest.TestCase):
     def test_family_9(self):
         """Every case is asked for once, and its markup says what its parameters say; a page of
         Georgia is as full as the known height of its lines lets it be, with a line of room."""
-        fonts, han = ("SimHei", "FangSong", "KaiTi", "SimSun"), "永国东高"
+        fonts = ("SimHei", "FangSong", "KaiTi", "Microsoft YaHei", "SimSun")
+        han = "永国东高"
         self.assertEqual(len(han.encode("gb2312")), 8)  # characters every Chinese font has
         expected = {("lines15", font, size, sample) for font in fonts for sample in ("Hxgp", han)
                     for size in (8, 9, 10, 10.5, 11, 12, 14, 18, 24, 36)}
@@ -1217,7 +1254,7 @@ class Markup(unittest.TestCase):
             # Gelasio has Georgia's widths; the lines keep a tenth of the 468 pt free.
             gelasio = sweep.ROOT / "tests/fonts/gelasio/Gelasio-Regular.ttf"
             self.assertLess(max(carlito_width(line, p["size"], gelasio) for line in said), 421, p)
-        self.assertEqual((sorted(asked, key=str), len(expected)), (sorted(expected, key=str), 112))
+        self.assertEqual((sorted(asked, key=str), len(expected)), (sorted(expected, key=str), 136))
         self.assertEqual([len(texts[n]) for n in (1, 2)], [1, 1])
         self.assertNotEqual(texts[1], texts[2])
 
@@ -1401,6 +1438,11 @@ class Measuring(unittest.TestCase):
 
 
 class Families(unittest.TestCase):
+    def test_every_family_of_the_folder_is_one_the_command_takes(self):
+        folder = sweep.ROOT / "tools" / "word-sweep"
+        self.assertEqual({path.stem for path in folder.glob("family*.py")},
+                         {f"family{number}" for number in run.FAMILIES})
+
     def test_every_family_writes_documents_word_can_read(self):
         for number in run.FAMILIES:
             with self.subTest(family=number):

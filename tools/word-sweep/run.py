@@ -6,6 +6,7 @@
                                             TABLES/S<N>.json from the PDFs of the documents
     run.py check TABLES                     whether family 2 gives the known height of a line,
                                             and family 9, if read, the lines of family 2 again
+                                            and every line in the font asked for
 
 A table names the builds of Word that made the PDFs and lists every case, on a line of its own,
 with its parameters and, unless the case is held out, what the family measures on its pages.
@@ -198,7 +199,7 @@ def check(tables: Path) -> int:
     checks = [("the known height of a line", *family(2).check(known))]
     if (tables / "S9.json").exists():
         rows = json.loads((tables / "S9.json").read_text("utf-8"))["cases"]
-        checks.append(("the control of family 9", *family(9).check(rows, known)))
+        checks += family(9).check(rows, known)
     for what, count, wrong in checks:
         print("\n".join(wrong[:20]))
         print(f"{what}: {count - len(wrong)} of {count} cases shown agree")

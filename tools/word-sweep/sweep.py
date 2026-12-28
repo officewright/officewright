@@ -122,8 +122,10 @@ def _digest(key: str) -> int:
 def _drawn_by(family: int, group: Group, key: str) -> str:
     """The key by which cases are drawn to be held out. The same case in two groups, which differ
     in the mode, say, mostly gives the same numbers, so a group's name in the key would let one
-    group show what the other holds out (#940). Families 1 to 8 have the name in it, because
-    Word's pages and the tables were made with that draw."""
+    group show what the other holds out (#940). Without it the case is held out in both or in
+    neither, if both groups name the same steps: scans are drawn by what the steps leave. Families
+    1 to 8 have the name in the key, because Word's pages and the tables were made with that
+    draw."""
     return f"{family}:{group.name}:{key}" if family < 9 else f"{family}:{key}"
 
 

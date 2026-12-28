@@ -1,11 +1,19 @@
-"""Family 9 (#935, #904): the height and the baseline of lines in the Chinese fonts SimHei, FangSong
-and KaiTi, and the height of Georgia's lines over whole pages.
+"""Family 9 (#935, #904): the height and the baseline of lines in the Chinese fonts SimHei,
+FangSong, KaiTi and Microsoft YaHei, and the height of Georgia's lines over whole pages.
 
-Group lines15 asks them of every font of FONTS at the sizes of family 2's group named, twelve
-lines a case, once with family 2's sample and once with Han characters; lines14 and lines12 ask
-the Han sample again in those modes. SimSun is the control: its cases with family 2's sample are
-family 2's own, so they must give its lines again (check). Group pages has a page of one size of
-Georgia per case, filled with paragraphs of one line.
+Windows 10 and 11 always have Microsoft YaHei and SimSun; the other three come with an optional
+feature, the Chinese (Simplified) Supplemental Fonts. Without it Word takes another font for them,
+which shows in the font's name in the PDF, so check compares that name with the one asked for.
+
+Group lines15 asks every font of FONTS at the sizes of family 2's group named, twelve lines a
+case, once with family 2's sample and once with Han characters; lines14 and lines12 ask the Han
+sample again in those modes. Group pages has a page of one size of Georgia per case, filled with
+paragraphs of one line.
+
+SimSun is the control: its cases with family 2's sample are family 2's own, so they must give its
+lines again (check). Each family draws its held-out cases for itself, so some of them are held
+out in family 2's table and shown here, or the other way round. That gives nothing away: the
+height of SimSun's lines is known already, and no rule is to be found or checked with them.
 
 The parameters: the font; size in points; rule and line as w:spacing writes them; sample, the
 text of every line. In group pages text is 1, or 2 for a second page of that size with other
@@ -18,11 +26,12 @@ import family2
 from sweep import LABEL_LINE, Group, Page, agree, case, rules
 
 NUMBER = 9
-TITLE = "the height of lines in SimHei, FangSong and KaiTi, and of whole pages in Georgia"
+TITLE = ("the height of lines in SimHei, FangSong, KaiTi and Microsoft YaHei, and of whole pages "
+         "in Georgia")
 CONTROL = "SimSun"
-FONTS = ("SimHei", "FangSong", "KaiTi", CONTROL)
+FONTS = ("SimHei", "FangSong", "KaiTi", "Microsoft YaHei", CONTROL)
 SIZES = (8, 9, 10, 10.5, 11, 12, 14, 18, 24, 36)
-# Characters of GB 2312, which all four fonts have.
+# Characters of GB 2312, which all five fonts have.
 HAN = "永国东高"
 SINGLE = ("auto", 240)
 
@@ -86,22 +95,39 @@ def measure(params: dict, pages: list[Page]) -> dict:
     return family2.measure(params, pages)
 
 
-def check(rows: dict, known: dict) -> tuple[int, list[str]]:
-    """The control: how many cases of SimSun with family 2's sample are shown both here and in
-    family 2's table (known), and those whose lines do not stand where family 2 has them."""
+def is_font(asked: str, found: str) -> bool:
+    """Whether a PDF's name of a font is that of the regular face asked for: Word writes it with
+    or without its spaces, and some with Regular at the end. A name that goes on otherwise is
+    another font (KaiTi_GB2312, Microsoft YaHei UI)."""
+    return re.sub("[ -]", "", found).removesuffix("Regular") == asked.replace(" ", "")
+
+
+def check(rows: dict, known: dict) -> list[tuple[str, int, list[str]]]:
+    """Two checks of the cases shown, each as its name, how many cases it takes and what is wrong
+    with some of them: that Word had the font asked for, in every case whose copies name one, and
+    the control, that SimSun with family 2's sample stands on the lines that family 2's table
+    (known) shows for it."""
     before = {row["params"]["size"]: row["measured"] for row in known.values()
               if row["group"] == "named" and row["params"]["font"] == CONTROL
               and not row["held_out"] and "measured" in row}
-    count, wrong = 0, []
+    named, other, controls, moved = 0, [], 0, []
     for label, row in rows.items():
+        if row["held_out"]:
+            continue
         params = row["params"]
-        if (row["held_out"] or row["group"] != "lines15" or params["font"] != CONTROL
+        copies = [row["measured"]] if "measured" in row else row.get("copies_differ", {}).values()
+        fonts = {copy["font"] for copy in copies}
+        named += bool(fonts)
+        wrong = sorted(font for font in fonts if not is_font(params["font"], font))
+        if wrong:
+            other.append(f"{label}: {params['font']} asked for, {', '.join(wrong)} in the PDF")
+        if (row["group"] != "lines15" or params["font"] != CONTROL
                 or params["sample"] != family2.SAMPLE or params["size"] not in before):
             continue
-        count += 1
+        controls += 1
         if "measured" not in row or row["copies"] < 2:
-            wrong.append(f"{label}: not measured in two copies")
+            moved.append(f"{label}: not measured in two copies")
         elif not agree(row["measured"], before[params["size"]]):
-            wrong.append(f"{label}: {CONTROL} at {params['size']} pt has other lines than in "
+            moved.append(f"{label}: {CONTROL} at {params['size']} pt has other lines than in "
                          "family 2")
-    return count, wrong
+    return [("the fonts of family 9", named, other), ("the control of family 9", controls, moved)]
