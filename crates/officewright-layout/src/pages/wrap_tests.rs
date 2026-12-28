@@ -3818,7 +3818,11 @@ fn a_picture_turned_by_a_quarter_that_keeps_its_upright_room_is_reported() {
                 ),
                 None => Inline::Object(InlineObject::new(content, size)),
             };
-            vec![paragraph(style, vec![object], 3)]
+            // Below two lines, where the turned picture is all on the page.
+            vec![
+                paragraph(style, Vec::new(), 2),
+                paragraph(style, vec![object], 3),
+            ]
         });
         let (_, report) = lay(&document);
         messages(&report)
