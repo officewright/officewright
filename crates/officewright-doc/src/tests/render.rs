@@ -995,3 +995,143 @@ fn every_way_of_saving_reports_a_damaged_picture_that_is_cropped() {
     assert!(names(&bytes, DAMAGED));
     assert_eq!(said(&report), [""; 0]);
 }
+
+/// A picture as metafiles hold them: a bitmap header whose compression is that of a
+/// JPEG file (4, [MS-WMF] 2.1.1.7), and the file.
+fn bitmap_of(jpeg: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(jpeg.len()).unwrap();
+    let mut bitmap = Vec::new();
+    for number in [40, 8, 8, 1, 4, length, 0, 0, 0, 0] {
+        bitmap.extend(u32::to_le_bytes(number));
+    }
+    bitmap.extend(jpeg);
+    bitmap.resize(bitmap.len().next_multiple_of(4), 0);
+    bitmap
+}
+
+/// An EMF picture of 100 by 100 units: a box, and a bitmap that holds `jpeg`
+/// (EMR_STRETCHDIBITS, [MS-EMF] 2.3.1.7).
+fn emf_with_bitmap(jpeg: &[u8]) -> Vec<u8> {
+    let bitmap = bitmap_of(jpeg);
+    let length = u32::try_from(bitmap.len()).unwrap() - 40;
+    let header = [
+        &[0, 0, 99, 99, 0, 0, 1000, 1000, 0x464D_4520, 0x1_0000][..],
+        &[0, 0, 0, 0, 0, 0, 1000, 2000, 100, 200],
+    ]
+    .concat();
+    let place = [
+        0, 0, 99, 99, 0, 0, 0, 0, 8, 8, 80, 40, 120, length, 0, 0xCC_0020, 100, 100,
+    ];
+    let mut file = Vec::new();
+    for (kind, numbers, data) in [
+        (1, &header[..], &[][..]),
+        (43, &[10, 10, 50, 50], &[]),
+        (81, &place, &bitmap),
+        (14, &[0, 0, 20], &[]),
+    ] {
+        let size = u32::try_from(8 + 4 * numbers.len() + data.len()).unwrap();
+        for number in [&[kind, size], numbers].concat() {
+            file.extend(number.to_le_bytes());
+        }
+        file.extend(data);
+    }
+    file
+}
+
+/// A WMF picture of 100 by 100 units: a box, and a bitmap that holds `jpeg` (META_STRETCHDIB,
+/// [MS-WMF] 2.3.1.6).
+fn wmf_with_bitmap(jpeg: &[u8]) -> Vec<u8> {
+    let mut file = vec![0xD7, 0xCD, 0xC6, 0x9A];
+    let header = [
+        0, 0, 0, 100, 100, 100, 0, 0, 0, 1, 9, 0x300, 0, 0, 0, 0, 0, 0,
+    ];
+    file.extend(header.into_iter().flat_map(u16::to_le_bytes));
+    for (kind, numbers, data) in [
+        (0x041B, &[50, 50, 10, 10][..], vec![]),
+        (
+            0x0F43,
+            &[0x20, 0xCC, 0, 8, 8, 0, 0, 100, 100, 0, 0],
+            bitmap_of(jpeg),
+        ),
+        (0, &[], vec![]),
+    ] {
+        let words = u32::try_from(3 + numbers.len() + data.len() / 2).unwrap();
+        file.extend(words.to_le_bytes());
+        file.extend(
+            [&[kind], numbers]
+                .concat()
+                .into_iter()
+                .flat_map(u16::to_le_bytes),
+        );
+        file.extend(data);
+    }
+    file
+}
+
+#[test]
+fn a_pdf_holds_nothing_of_pictures_that_they_do_not_show() {
+    // #1013: what a photo's file says of where, when and by whom it was taken, and what is below
+    // the picture in the file of a PNG image. The text is in all of these files.
+    const HIDDEN: &[u8] = b"taken by Ada Example";
+    /// A row of one red pixel, more data below it in the stream, and more after the stream.
+    const PNG: &[u8] = b"\x89PNG\r\n\x1A\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0\x90wS\xDE\
+        \0\0\x007IDATx\x01\x01\x18\0\xE7\xFF\0\xFF\0\0taken by Ada Examplea5\x08 \
+        taken by Ada Exampleg\xD2\xFDT\0\0\0\0IEND\xAEB`\x82";
+    /// A JPEG file of 8 by 8 pixels, whose tables have one code each.
+    const JPEG: [&[u8]; 3] = [
+        b"\xFF\xD8",
+        b"\xFF\xE0\0\x10JFIF\0\x01\x02\0\0\x01\0\x01\0\0",
+        b"\xFF\xC0\0\x0B\x08\0\x08\0\x08\x01\x01\x11\0\
+          \xFF\xC4\0\x14\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\
+          \xFF\xC4\0\x14\x10\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\
+          \xFF\xDA\0\x08\x01\x01\0\0\x3F\0\x3F\xFF\xD9",
+    ];
+    let segment = |code: u8, name: &[u8]| {
+        let length = u16::try_from(2 + name.len() + HIDDEN.len()).unwrap();
+        [&[0xFF, code][..], &length.to_be_bytes(), name, HIDDEN].concat()
+    };
+    let [start, jfif, picture] = JPEG;
+    let exif = segment(0xE1, b"Exif\0\0MM\0\x2A");
+    let comment = segment(0xFE, b"");
+    let table = [&b"\xFF\xDB\0\x43\0"[..], &[1; 64]].concat();
+    let jpeg = [start, jfif, &exif, &comment, &table, picture, HIDDEN].concat();
+    let plain = [start, jfif, &table, picture].concat();
+
+    let (emf, wmf) = (emf_with_bitmap(&jpeg), wmf_with_bitmap(&jpeg));
+    let files = [
+        ("picture.jpg", &jpeg[..]),
+        ("picture.png", PNG),
+        ("picture.emf", &emf),
+        ("picture.wmf", &wmf),
+    ];
+    for (name, file) in files {
+        assert!(names(file, HIDDEN), "{name}");
+        let picture = super::drawing::inline_picture("rIdPicture")
+            .replace(r#"<a:srcRect l="10000" b="-5000"/>"#, "")
+            .replace(r#" rot="-5400000" flipH="1""#, "");
+        let package = files_package(
+            &format!("<w:p>{picture}</w:p>"),
+            &format!(
+                r#"<Relationship Id="rIdPicture" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{name}"/>"#
+            ),
+            &[(&format!("word/media/{name}"), file)],
+            r#"<Default Extension="jpg" ContentType="image/jpeg"/><Default Extension="png" ContentType="image/png"/><Default Extension="emf" ContentType="image/x-emf"/><Default Extension="wmf" ContentType="image/x-wmf"/>"#,
+        );
+        let document = Document::from_bytes(package).unwrap();
+        for compression in [Compression::Flate, Compression::None] {
+            let options = without_system_fonts().with_compression(compression);
+            let (pdf, report) = document.save_pdf_bytes(&options).unwrap();
+            assert!(!names(&pdf, HIDDEN), "{name}");
+            // The picture is drawn: the JPEG file without what it hides, the PNG image, and the
+            // box of the metafiles, whose bitmaps are named in the report.
+            let of_metafile = name.ends_with("mf");
+            assert_eq!(names(&pdf, b"/Subtype /Image "), !of_metafile, "{name}");
+            assert_eq!(names(&pdf, &plain), name == "picture.jpg", "{name}");
+            let mut said = entries(&report);
+            said.retain(|entry| entry.contains("picture"));
+            let bitmaps = said.iter().any(|entry| entry.contains("bitmaps"));
+            let count = usize::from(of_metafile);
+            assert_eq!((said.len(), bitmaps), (count, of_metafile), "{said:?}");
+        }
+    }
+}
