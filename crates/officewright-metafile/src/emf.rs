@@ -110,7 +110,11 @@ pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
         }
         player.dc.at = record.at;
         if player.play(&record)?.is_none() {
-            player.dc.omit(Omission::Damaged);
+            match record.kind {
+                // Those that change the clips.
+                26 | 29 | 30 | 67 | 75 => player.dc.damaged_clip(),
+                _ => player.dc.omit(Omission::Damaged),
+            }
         }
     }
     let (steps, omissions) = player.dc.finish();
@@ -199,6 +203,32 @@ impl Player<'_> {
         state.mode.takes_extents().then_some(extent)
     }
 
+    /// Keeps the units of both axes the same where the mapping mode asks for it, now that an
+    /// extent has changed: the viewport "MUST be adjusted" ([MS-EMF] 2.1.21, MM_ISOTROPIC), and
+    /// what is set later starts from it. An extent of nothing, which leaves no scale, makes every
+    /// clip doubtful.
+    fn settle(&mut self) {
+        let state = &mut self.dc.state;
+        let (window, viewport) = (state.window.1, &mut state.viewport.1);
+        let (x, y) = (viewport.x / window.x, viewport.y / window.y);
+        if window.x * window.y * viewport.x * viewport.y == 0.0 {
+            self.dc.doubt();
+        } else if state.mode == MapMode::Isotropic {
+            let both = x.abs().min(y.abs());
+            *viewport = Point::new(window.x * both.copysign(x), window.y * both.copysign(y));
+        }
+    }
+
+    /// Sets the world transformation. One of numbers past all, or that leaves an area nothing,
+    /// makes every clip doubtful: whether GDI takes it is not documented.
+    fn transform_world(&mut self, world: Transform, change: Transform) {
+        let whole = |by: Transform| by.determinant().is_normal();
+        if !whole(world) || !whole(change) {
+            self.dc.doubt();
+        }
+        self.dc.state.world = world;
+    }
+
     /// Plays a record. `None` when it is damaged, and then it draws nothing.
     fn play(&mut self, record: &Record<'_>) -> Result<Option<()>> {
         let mut fields = Fields::new(record.data);
@@ -256,6 +286,7 @@ impl Player<'_> {
                 let size = field!(point(&mut fields, false));
                 if let Some(extent) = self.extent(kind == 11) {
                     *extent = size;
+                    self.settle();
                 }
             }
             10 => dc.state.window.0 = field!(point(&mut fields, false)),
@@ -266,23 +297,29 @@ impl Player<'_> {
             }
             kind @ (31 | 32) => {
                 let [x, x_by, y, y_by] = field!(numbers(&mut fields));
-                if x_by == 0.0 || y_by == 0.0 {
+                // None of them may be 0 ([MS-EMF] 2.3.11.7 and 2.3.11.8).
+                if x * x_by * y * y_by == 0.0 {
                     return Ok(None);
                 }
                 if let Some(extent) = self.extent(kind == 31) {
                     *extent = Point::new(extent.x * x / x_by, extent.y * y / y_by);
+                    self.settle();
                 }
             }
-            35 => dc.state.world = field!(transform(&mut fields)),
+            35 => {
+                let world = field!(transform(&mut fields));
+                self.transform_world(world, world);
+            }
             36 => {
                 let change = field!(transform(&mut fields));
-                dc.state.world = match field!(fields.u32()) {
-                    1 => Transform::IDENTITY,
-                    2 => change.then(dc.state.world),
-                    3 => dc.state.world.then(change),
-                    4 => change,
+                let (world, change) = match field!(fields.u32()) {
+                    1 => (Transform::IDENTITY, Transform::IDENTITY),
+                    2 => (change.then(dc.state.world), change),
+                    3 => (dc.state.world.then(change), change),
+                    4 => (change, change),
                     _ => return Ok(None),
                 };
+                self.transform_world(world, change);
             }
             // What drawing looks like.
             19 => {
@@ -318,7 +355,15 @@ impl Player<'_> {
             }
             27 => dc.move_to(field!(point(&mut fields, false))),
             33 => dc.save()?,
-            34 => dc.restore(field!(fields.i32())),
+            34 => {
+                let index = field!(fields.i32());
+                // It "MUST be negative" ([MS-EMF] 2.3.11.6). One above 0 is taken as the number
+                // of the state, as RestoreDC does, but no clip is sure after it.
+                if index >= 0 {
+                    dc.doubt();
+                }
+                dc.restore(index);
+            }
             // Objects.
             37 => {
                 let handle = field!(fields.u32());
@@ -421,7 +466,13 @@ impl Player<'_> {
                 if size == 0 {
                     dc.clip_region(None, mode);
                 } else {
-                    dc.clip_region(Some(&field!(region(&mut fields))), mode);
+                    let size = field!(usize::try_from(size).ok());
+                    let data = field!(fields.take(size));
+                    let boxes = field!(region(&mut Fields::new(data)));
+                    if !describes(data, boxes.len()) {
+                        return Ok(None);
+                    }
+                    dc.clip_region(Some(&boxes), mode);
                 }
             }
             71 => {
@@ -504,15 +555,12 @@ impl Player<'_> {
                     dc.omit(Omission::EmfPlus);
                 }
             }
-            115 => {
-                if field!(fields.u32()) & 1 != 0 {
-                    dc.omit(Omission::Other);
-                }
-            }
+            115 => dc.lay_out(field!(fields.u32())),
             // The path's outline, a region's outline, a flood fill and OpenGL.
             53 | 66 | 72 | 102 | 103 => dc.omit(Omission::Other),
             // What changes nothing here: settings of brushes, bitmaps, palettes and
-            // colour management, flattened paths and messages to a printer.
+            // colour management, flattened paths and messages to a printer, whose clip
+            // (CLIP_TO_PATH, [MS-WMF] 2.3.6.6) is one of PostScript alone.
             13
             | 16
             | 21
@@ -729,6 +777,9 @@ fn write(dc: &mut Dc<'_>, text: RecordText<'_>, advanced: bool) -> Result<Option
             }
         }
     }
+    if options & CLIPPED != 0 && options & NO_RECT != 0 {
+        dc.omit(Omission::Clips);
+    }
     let clip = (options & CLIPPED != 0).then_some(text.rect);
     dc.write(written, clip)?;
     Ok(Some(()))
@@ -773,10 +824,26 @@ fn transform(fields: &mut Fields<'_>) -> Option<Transform> {
     })
 }
 
+/// The kind of a region made of boxes, the only one there is.
+const RECTANGLES: u32 = 1;
+
+/// Whether the header of the region `data` ([MS-EMF] 2.2.25) has the one size it can have, and
+/// gives that of its `count` boxes, or 0 where the writer did not know it (RGNDATAHEADER).
+fn describes(data: &[u8], count: usize) -> bool {
+    const HEADER_SIZE: u32 = 32;
+    let mut fields = Fields::new(data);
+    let size = fields.u32();
+    fields.take(8); // the kind, and the number of boxes
+    let boxes = fields.u32().map(|size| size as usize);
+    size == Some(HEADER_SIZE) && (boxes == Some(0) || boxes == count.checked_mul(16))
+}
+
 /// The boxes of a region ([MS-EMF] 2.2.24, RegionData).
 fn region(fields: &mut Fields<'_>) -> Option<Vec<Rect>> {
     let size = usize::try_from(fields.u32()?).ok()?;
-    fields.u32()?;
+    if fields.u32()? != RECTANGLES {
+        return None;
+    }
     let count = usize::try_from(fields.u32()?).ok()?;
     fields.take(size.checked_sub(12)?)?; // the size of the boxes, and their bounds
     let mut boxes = Fields::new(fields.take(count.checked_mul(16)?)?);

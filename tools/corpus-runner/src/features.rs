@@ -609,8 +609,19 @@ mod tests {
                 Class::NotRequired,
             ),
             (
-                "some clips in EMF and WMF pictures, such as those joined out of several areas, \
-                 cut off nothing",
+                "EMF and WMF pictures with a clip other than an upright rectangle that may cut \
+                 what they draw are drawn as grey boxes: the PDF would hold what the clip hides",
+                Class::NotRequired,
+            ),
+            (
+                "EMF and WMF pictures whose text cannot all be drawn are drawn as grey boxes: the \
+                 edge of what shows runs along a line of it whose font does not say where the ink \
+                 of its letters is",
+                Class::NotRequired,
+            ),
+            (
+                "EMF and WMF pictures with clips that are not followed, such as those joined out \
+                 of several areas, are drawn as grey boxes: the PDF would hold what the clips hide",
                 Class::NotRequired,
             ),
             (

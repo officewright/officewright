@@ -49,8 +49,11 @@ crates/
                         by the OOXML readers; ZIP and XML are our own code, DEFLATE is miniz_oxide
   officewright-metafile  EMF and WMF pictures ([MS-EMF], [MS-WMF]) as steps to draw: paths filled and stroked and
                         lines of text inside clips, in the picture's own units, with what a picture
-                        holds and the steps leave out named (not yet: bitmaps, hatched and patterned
-                        fills, gradients, clips joined out of several areas, EMF+)
+                        holds and the steps leave out named, and every clip that is not carried out
+                        exactly (not yet: bitmaps, hatched and patterned fills, gradients, clips
+                        joined out of several areas, regions of WMF pictures as clips, clips of a
+                        WMF picture that sets its viewport or its mapping mode while they hold,
+                        more than 64 clips at one time, EMF+)
   officewright-layout   page layout engine (shaping, text flow, line breaking, tables) — the core of DOCX→PDF;
                         its input is the layout IR (module `ir`), which the format crates build: public,
                         but exempt from semver until 1.0 and hidden in the docs unless feature `unstable-ir`;
@@ -101,17 +104,20 @@ crates/
                         modes, are hypotheses, the second reported where the turned frame reaches
                         past that room), EMF and
                         WMF pictures as the vector graphics officewright-metafile reads in them,
-                        their lines and shapes cut at the edge of what shows, and of their text
-                        only the letters whose ink shows in part, so that of what the crop, the
-                        frame or the page hides the PDF holds no more than the ends of lines, half
-                        their width past the edge or 1.4 times that where they are square, the
-                        pointed corners whose tips show, the rest of such letters, and, past a side
-                        that no crop cuts or beside the left or right edge of a crop, letters whose
-                        line comes into what shows and whose ink officewright-font cannot find,
-                        which the report does not name yet, #1082 (a
-                        grey box for one that cannot be read, holds only what is not drawn, is
-                        past what such pictures may cost a document, or has the edge of a crop
-                        run along a row of text with such letters, each reported), with their
+                        their lines and shapes cut at the edge of what shows, and of their text only
+                        the letters whose ink shows in part, so that of what the crop, the frame,
+                        the page or the picture's own clips hide the PDF holds no more than the ends
+                        of lines, half their width past the edge or 1.4 times that where they are
+                        square, the pointed corners whose tips show, the rest of such letters, and,
+                        past a side that no crop or clip cuts or beside the left or right edge of a
+                        crop or a clip, letters whose line comes into what shows and whose ink
+                        officewright-font cannot find, which the report does not name yet, #1082 (a
+                        grey box for one that cannot be read, holds only what is not drawn, is past
+                        what such pictures may cost a document, has a clip that officewright-metafile
+                        does not follow exactly, whether it hides anything or not, or one other than
+                        an upright rectangle that may hide a part of what it draws, or has the edge
+                        of a crop or a clip, such as the box a text is shown in, run along a row of
+                        text with such letters, each reported), with their
                         text in the document's fonts, turned as the picture says (a grey box, with
                         the reason in the report, for one whose text cannot all be drawn: text the
                         reader leaves out, right-to-left text, scripts whose letters join, fonts

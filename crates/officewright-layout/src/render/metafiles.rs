@@ -1,7 +1,8 @@
 //! EMF and WMF pictures, drawn as vector graphics inside their frames, as Word draws them
 //! (`word-rules/E-barcode-pictures.docx`: each picture is one drawing in Word's PDF, scaled
 //! to the frame each way and cut to it), with their text in the fonts of the document (`text`).
-//! Of their lines and shapes the PDF holds what shows (`cut`).
+//! Of their lines and shapes the PDF holds what shows (`cut`), inside the clips the pictures set
+//! themselves too (`cut::clips`).
 
 use std::collections::HashMap;
 
@@ -14,9 +15,11 @@ use crate::ir::ImageId;
 use crate::report::{Location, ReportKind};
 
 mod cut;
+#[cfg(test)]
+mod model;
 mod text;
 
-use cut::{Cropped, Cutter, TooMany};
+use cut::{Cropped, Cutter, Left, TooMany};
 use text::{Said, Text};
 
 /// The most that the EMF and WMF pictures of a document [`cost`] together, each counted every
@@ -37,13 +40,39 @@ const CHARACTER_COST: usize = 6;
 /// The miter limit of every line in a PDF, which officewright-pdf leaves at the default.
 const MITER_LIMIT: f64 = 10.0;
 
-/// The deepest that a picture's clips are nested: what a PDF nests, but for the clip of the
-/// display list around the picture and that of the picture's frame.
-const MAX_CLIPS: usize = pdf::Page::MAX_CLIPS - 2;
-
 /// The shortest sum of a line's dashes and gaps, in points: a line with a shorter pattern is
 /// drawn without gaps, which nobody could see.
 const MIN_DASHES: f64 = 0.05;
+
+/// Why a picture that was read is drawn as a grey box.
+enum Refused {
+    /// Drawing it would cost more than there is room for.
+    TooMany,
+    /// Some of its text cannot be drawn, for this reason.
+    Text(String),
+    /// One of its own clips that is no upright rectangle may hide a part of what it draws.
+    Clip,
+}
+
+impl From<TooMany> for Refused {
+    fn from(_: TooMany) -> Self {
+        Self::TooMany
+    }
+}
+
+impl Refused {
+    /// What the report says.
+    fn message(&self) -> String {
+        match self {
+            Self::TooMany => too_many(),
+            Self::Text(why) => without_text(why),
+            Self::Clip => "EMF and WMF pictures with a clip other than an upright rectangle that \
+                           may cut what they draw are drawn as grey boxes: the PDF would hold what \
+                           the clip hides"
+                .to_owned(),
+        }
+    }
+}
 
 /// The EMF and WMF pictures read so far, and what they may cost.
 pub(super) struct Metafiles {
@@ -123,25 +152,26 @@ impl Metafiles {
             unsupported(&mut painter.notes, ENLARGED.to_owned());
             return None;
         };
-        // The room is taken even when the text then cannot be drawn, since the time is.
-        self.left = left;
-        // Before anything else, so that nothing is left of a picture without its text.
-        let (texts, noted) = match painter.texts(metafile, &place, visible) {
-            Ok(texts) => texts,
-            Err(why) => {
-                unsupported(&mut painter.notes, without_text(&why));
+        let mut cutter = Cutter::new(&place, visible, left);
+        let mut said = (Notes::default(), Vec::new());
+        // The texts before anything else, so that nothing is left of a picture without them.
+        let texts = painter.texts(metafile, &place, &mut cutter);
+        let drawn = texts.and_then(|(texts, noted)| {
+            let drawn = steps(metafile, &place, texts, visible, &mut cutter, &mut said)?;
+            Ok((drawn, noted))
+        });
+        // The room is taken even when the picture then cannot be drawn, since the time is.
+        self.left = cutter.left;
+        let (drawn, noted) = match drawn {
+            Ok(drawn) => drawn,
+            Err(refused) => {
+                if matches!(refused, Refused::TooMany) {
+                    self.left = 0;
+                }
+                unsupported(&mut painter.notes, refused.message());
                 return None;
             }
         };
-        let mut cutter = Cutter::new(&place, visible, left);
-        let mut said = (Notes::default(), Vec::new());
-        let Ok(drawn) = steps(metafile, &place, texts, visible, &mut cutter, &mut said) else {
-            // The time that the room stands for is gone.
-            self.left = 0;
-            unsupported(&mut painter.notes, too_many());
-            return None;
-        };
-        self.left = cutter.left;
         let (said, fonts) = said;
         painter.report(fonts, noted);
         let notes = &mut painter.notes;
@@ -231,9 +261,14 @@ impl Picture {
                 return grey_box(0, vec![message]);
             }
         };
-        let without = |left_out| metafile.omissions().any(|omission| omission == left_out);
-        if without(Omission::Text) {
-            return grey_box(0, vec![left_out_of_it(Omission::Text)]);
+        // Without a part of its text a picture tells something else, and without a clip the PDF
+        // holds what the clip hides.
+        let refused = metafile.omissions();
+        let refused =
+            refused.filter(|left_out| matches!(left_out, Omission::Text | Omission::Clips));
+        let refused: Vec<String> = refused.map(left_out_of_it).collect();
+        if !refused.is_empty() {
+            return grey_box(0, refused);
         }
         let mut messages: Vec<String> = metafile.omissions().map(left_out_of_it).collect();
         let draws = |step: &Step| match step {
@@ -276,8 +311,8 @@ fn left_out_of_it(omission: Omission) -> String {
             return without_text("some of it cannot be read, is mirrored or is part of a path");
         }
         Omission::Clips => {
-            "some clips in EMF and WMF pictures, such as those joined out of several areas, cut \
-             off nothing"
+            "EMF and WMF pictures with clips that are not followed, such as those joined out of \
+             several areas, are drawn as grey boxes: the PDF would hold what the clips hide"
         }
         Omission::Mixing => {
             "drawing that mixes with the colours under it in EMF and WMF pictures covers them"
@@ -287,51 +322,100 @@ fn left_out_of_it(omission: Omission) -> String {
     what.to_owned()
 }
 
+/// What a picture draws, each item in a clip to the box that all the picture's clips in effect
+/// leave together, so that the PDF has one of them at a time however deep they lie in each other.
+struct Inside {
+    drawn: Vec<Drawn>,
+    /// The box of the clip that has not ended, besides that of what shows of the picture.
+    open: Option<Bounds>,
+}
+
+impl Inside {
+    /// Draws `items` inside `clip`, or outside of any of the picture's own.
+    fn draw(&mut self, clip: Option<Bounds>, items: impl IntoIterator<Item = Drawn>) {
+        let mut items = items.into_iter().peekable();
+        if items.peek().is_some() {
+            self.go_on_in(clip);
+            self.drawn.extend(items);
+        }
+    }
+
+    /// Ends the clip that is open and starts `clip`, unless they are the same.
+    fn go_on_in(&mut self, clip: Option<Bounds>) {
+        if self.open == clip {
+            return;
+        }
+        if self.open.is_some() {
+            self.drawn.push(Drawn::PopClip);
+        }
+        if let Some((x, y, width, height)) = clip {
+            // By its corners: a width would add its own rounding to that of the edge it leads to,
+            // enough for viewers to draw a row of pixels past the clip.
+            let (right, top) = (Pt(x.0 + width.0), Pt(y.0 + height.0));
+            let mut edges = pdf::GraphicsPath::new(x, y);
+            edges
+                .line_to(x, top)
+                .line_to(right, top)
+                .line_to(right, y)
+                .close();
+            self.drawn.push(Drawn::PushClip(edges));
+        }
+        self.open = clip;
+    }
+}
+
 /// The steps of `picture` drawn at `place` inside `visible`, cut to it by `cutter`, with what each
 /// of its texts draws in `texts`; what the report then says of them and of the fonts of the texts
-/// that no clip hides goes into the last.
+/// goes into the last.
 fn steps<'t>(
-    picture: &Metafile,
+    picture: &'t Metafile,
     place: &Place,
     texts: Vec<Text<'t>>,
     visible: Bounds,
-    cutter: &mut Cutter<'_>,
+    cutter: &mut Cutter<'t>,
     (notes, fonts): &mut (Notes, Vec<Said<'t>>),
-) -> Result<Vec<Drawn>, TooMany> {
+) -> Result<Vec<Drawn>, Refused> {
     let mut texts = texts.into_iter();
     let (x, y, width, height) = visible;
-    let mut drawn = vec![Drawn::PushClip(pdf::GraphicsPath::rect(
-        x, y, width, height,
-    ))];
-    // The picture's clips in effect: whether the PDF has each.
-    let mut clips: Vec<bool> = Vec::new();
-    let mut set = 0;
-    // How many of the clips in effect are the first that leaves nothing or inside of it.
-    let mut hiding = 0_usize;
-    let mut too_deep = false;
+    let edges = pdf::GraphicsPath::rect(x, y, width, height);
+    let mut inside = Inside {
+        drawn: vec![Drawn::PushClip(edges)],
+        open: None,
+    };
     let (mut thinned, mut other_corners) = (false, false);
     for step in picture.steps() {
         match step {
-            Step::PushClip { .. } if hiding > 0 => hiding += 1,
-            Step::PopClip if hiding > 0 => hiding -= 1,
+            Step::PushClip { path, rule, .. } => cutter.enter(path, fill_rule(*rule)),
+            Step::PopClip => cutter.leave(),
+            // One that the clips hide draws nothing.
             Step::Text(_) => {
-                if let Some((text, mut said)) = texts.next().filter(|_| hiding == 0) {
-                    drawn.extend(text);
+                if let Some((text, mut said)) = texts.next() {
+                    inside.draw(cutter.own(), text);
                     fonts.append(&mut said);
                 }
             }
-            _ if hiding > 0 => {}
             Step::Fill {
                 path, rule, color, ..
             } => {
+                if !shown_whole(cutter, &place.around(path))? {
+                    continue;
+                }
                 let path = cutter.fill(path, fill_rule(*rule))?;
-                drawn.extend(path.map(|path| Drawn::Fill(path, *color)));
+                let fill = path.map(|path| Drawn::Fill(path, *color));
+                inside.draw(cutter.own(), fill);
             }
             Step::Stroke { path, pen, .. } => {
                 let width = place.width(pen);
                 let pointed = pen.join == metafile::LineJoin::Miter;
                 // As far as the line could show at its full width.
                 let halves = if pointed { MITER_LIMIT } else { 1.0 };
+                let Some(visible) = cutter.shown() else {
+                    continue;
+                };
+                let ink = cutter.ink(path, width.min(MAX_LINE_WIDTH) / 2.0, pointed);
+                if !shown_whole(cutter, &ink)? {
+                    continue;
+                }
                 thinned |=
                     width > MAX_LINE_WIDTH && place.reaches(path, width / 2.0 * halves, visible);
                 let lines = cutter.stroke(path, place.stroke(pen))?;
@@ -343,40 +427,14 @@ fn steps<'t>(
                     && (!lines.is_empty()
                         || pen.miter_limit > MITER_LIMIT && place.reaches(path, own, visible));
                 let lines = lines.into_iter();
-                drawn.extend(lines.map(|(path, stroke)| Drawn::Stroke(path, stroke)));
-            }
-            Step::PushClip { path, rule, .. } => {
-                let Some(path) = cutter.fill(path, fill_rule(*rule))? else {
-                    hiding = 1;
-                    continue;
-                };
-                let room = set < MAX_CLIPS;
-                too_deep |= !room;
-                clips.push(room);
-                if room {
-                    set += 1;
-                    drawn.push(Drawn::PushClip(path));
-                }
-            }
-            Step::PopClip => {
-                if clips.pop() == Some(true) {
-                    set -= 1;
-                    drawn.push(Drawn::PopClip);
-                }
+                let lines = lines.map(|(path, stroke)| Drawn::Stroke(path, stroke));
+                inside.draw(cutter.own(), lines);
             }
             _ => {}
         }
     }
-    drawn.extend((0..set).map(|_| Drawn::PopClip));
-    drawn.push(Drawn::PopClip);
-    if too_deep {
-        unsupported(
-            notes,
-            format!(
-                "more than {MAX_CLIPS} clips at one time in EMF and WMF pictures cut off nothing"
-            ),
-        );
-    }
+    inside.go_on_in(None);
+    inside.drawn.push(Drawn::PopClip);
     if thinned {
         notes.add(ReportKind::ValueClamped, &Location::default(), too_thick());
     }
@@ -390,7 +448,18 @@ fn steps<'t>(
             ),
         );
     }
-    Ok(drawn)
+    Ok(inside.drawn)
+}
+
+/// Whether what reaches no farther than `reach` shows, as far as the picture's clips of another
+/// form than an upright rectangle go: wholly, or not at all. A picture of which one may hide a part
+/// is not drawn.
+fn shown_whole(cutter: &mut Cutter<'_>, reach: &Reached) -> Result<bool, Refused> {
+    match cutter.left_of(reach)? {
+        Left::Whole => Ok(true),
+        Left::Nothing => Ok(false),
+        Left::Unsure => Err(Refused::Clip),
+    }
 }
 
 /// Where a picture's units are on the page.
@@ -431,6 +500,11 @@ impl Place {
 
     /// Whether the box around `path` comes within `reach` of the box `visible`.
     fn reaches(&self, path: &metafile::Path, reach: f64, visible: Bounds) -> bool {
+        self.around(path).comes_within(reach, visible)
+    }
+
+    /// The box around `path` on the page, with the points that bend its curves.
+    fn around(&self, path: &metafile::Path) -> Reached {
         let mut reached = Reached::default();
         let mut add = |point: &metafile::Point| reached.add(self.of(*point));
         for segment in path.segments() {
@@ -440,7 +514,7 @@ impl Place {
                 _ => {}
             }
         }
-        reached.comes_within(reach, visible)
+        reached
     }
 
     /// How long a unit of a line's width and dashes is on the page. A picture stretched more
@@ -500,6 +574,14 @@ impl Reached {
     fn add(&mut self, (x, y): (f64, f64)) {
         self.least = (self.least.0.min(x), self.least.1.min(y));
         self.most = (self.most.0.max(x), self.most.1.max(y));
+    }
+
+    /// The box with every edge `by` farther out.
+    fn widened(self, by: f64) -> Self {
+        Self {
+            least: (self.least.0 - by, self.least.1 - by),
+            most: (self.most.0 + by, self.most.1 + by),
+        }
     }
 
     /// Whether the box comes within `reach` of `bounds`.
@@ -576,21 +658,9 @@ mod tests {
         metafiles: &mut Metafiles,
         id: ImageId,
         file: &[u8],
-        (whole, visible): (Bounds, Bounds),
+        boxes: (Bounds, Bounds),
     ) -> (Option<Vec<String>>, Vec<String>, Vec<String>) {
-        let document = Document::default();
-        let mut painter = Painter {
-            document: &document,
-            fonts: &mut fonts,
-            pdf_fonts: HashMap::new(),
-            images: Images::default(),
-            pdf: pdf::Document::new(),
-            notes: Notes::default(),
-            links: Links::default(),
-        };
-        let drawn = metafiles.draw(id, file, whole, visible, &mut painter);
-        let notes = painter.notes.entries.into_iter();
-        let notes = notes.map(|(_, _, message)| message).collect();
+        let (drawn, notes) = painted(&mut fonts, metafiles, id, file, boxes);
         let mut pdf = pdf::Document::new();
         let page = pdf.add_page(PageSize::A4).expect("a page");
         // The display list may have set one clip around the picture.
@@ -661,6 +731,29 @@ mod tests {
         (lines, notes, report.collect())
     }
 
+    /// The items that the picture `file` puts into the PDF, and what the report says of it.
+    pub(super) fn painted(
+        fonts: &mut Fonts<'_>,
+        metafiles: &mut Metafiles,
+        id: ImageId,
+        file: &[u8],
+        (whole, visible): (Bounds, Bounds),
+    ) -> (Option<Vec<Drawn>>, Vec<String>) {
+        let document = Document::default();
+        let mut painter = Painter {
+            document: &document,
+            fonts,
+            pdf_fonts: HashMap::new(),
+            images: Images::default(),
+            pdf: pdf::Document::new(),
+            notes: Notes::default(),
+            links: Links::default(),
+        };
+        let drawn = metafiles.draw(id, file, whole, visible, &mut painter);
+        let notes = painter.notes.entries.into_iter();
+        (drawn, notes.map(|(_, _, message)| message).collect())
+    }
+
     /// ` red`, and nothing for the other colours.
     fn named(color: Color) -> String {
         match (color.red(), color.green(), color.blue()) {
@@ -670,7 +763,7 @@ mod tests {
     }
 
     /// The numbers and operators of a path in one line.
-    fn outline(path: &pdf::GraphicsPath) -> String {
+    pub(super) fn outline(path: &pdf::GraphicsPath) -> String {
         let mut document = pdf::Document::new();
         document.set_compression(pdf::Compression::None);
         let page = document.add_page(PageSize::A4).expect("a page");
@@ -841,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn fills_and_clips_keep_their_fill_rules() {
+    fn a_fill_keeps_its_fill_rule_and_a_clip_is_its_box() {
         for (mode, rule) in [(1, "EvenOdd"), (2, "Nonzero")] {
             let (lines, notes) = inside(&[
                 (SELECT, &stock(8)),
@@ -854,13 +947,13 @@ mod tests {
                 (RECTANGLE, &[0, 0, 100, 100]),
             ]);
             assert_eq!(notes, [""; 0]);
-            let square = "10 60 m 35 60 l 35 40 l 10 40 l h";
-            let whole = "10 60 m 60 60 l 60 20 l 10 20 l h";
+            let square = "10 40 m 10 60 l 35 60 l 35 40 l h";
+            let cut = "35 60 m 35 40 l 10 40 l 10 60 l h";
             assert_eq!(
                 lines,
                 [
-                    format!("clip {rule} {square}"),
-                    format!("fill {rule} {whole}"),
+                    format!("clip Nonzero {square}"),
+                    format!("fill {rule} {cut}"),
                     "end".to_owned()
                 ]
             );
@@ -911,8 +1004,8 @@ mod tests {
     }
 
     #[test]
-    fn clips_nest_as_deep_as_a_pdf_has_room_for() {
-        // Two clips that stay apart, since the second follows a turn of the picture.
+    fn clips_nest_deeper_than_a_pdf_has_room_for() {
+        // Two clips, the second after a quarter turn of the picture.
         let quarter = [
             0,
             1.0_f32.to_bits() as i32,
@@ -939,14 +1032,11 @@ mod tests {
             .iter()
             .map(|line| line.split(' ').next().unwrap_or_default())
             .collect();
-        assert_eq!(
-            kinds,
-            ["clip", "fill", "stroke", "end", "fill"],
-            "{lines:?}"
-        );
+        // The outline of the first rectangle is where the clips leave nothing of it.
+        assert_eq!(kinds, ["clip", "fill", "end", "fill"], "{lines:?}");
 
         // Each clip leans a little more than the one before, so none joins another.
-        for (deep, reported) in [(MAX_CLIPS, false), (MAX_CLIPS + 1, true)] {
+        for deep in [1, 2 * pdf::Page::MAX_CLIPS] {
             let one = 1.0_f32.to_bits() as i32;
             let leaning: Vec<[i32; 6]> = (0..deep)
                 .map(|n| [one, (n as f32 / 1000.0).to_bits() as i32, 0, one, 0, 0])
@@ -955,12 +1045,12 @@ mod tests {
             for transform in &leaning {
                 records.extend([(35, &transform[..]), (CLIP, &[10, 10, 90, 90])]);
             }
-            records.push((RECTANGLE, &[0, 0, 100, 100]));
+            records.push((RECTANGLE, &[45, 40, 55, 50]));
             let (lines, notes) = inside(&records);
             let count = |what: &str| lines.iter().filter(|line| line.starts_with(what)).count();
-            assert_eq!((count("clip"), count("end")), (MAX_CLIPS, MAX_CLIPS));
+            assert_eq!((count("clip"), count("end")), (1, 1), "{lines:?}");
             assert_eq!((count("fill"), count("stroke")), (1, 1));
-            assert_eq!(notes.len(), usize::from(reported), "{notes:?}");
+            assert_eq!(notes, [""; 0]);
         }
     }
 
@@ -1202,5 +1292,115 @@ mod tests {
         let huge = bounds(0.0, 0.0, 1e300, 1e300);
         let (lines, _) = drawn(&mut metafiles, id, &file, huge, frame);
         assert_eq!(lines.map(|lines| lines.len()), Some(4));
+    }
+
+    /// ExtSelectClipRgn with a region of one box ([MS-EMF] 2.3.2.2), by this mode.
+    fn region(mode: i32, sides: [i32; 4]) -> (u32, Vec<i32>) {
+        let mut data = vec![48, mode, 32, 1, 1, 16, 0, 0, 100, 100];
+        data.extend(sides);
+        (75, data)
+    }
+
+    /// SelectClipPath with a triangle, by this mode.
+    fn path_clip(mode: i32) -> Vec<(u32, Vec<i32>)> {
+        let corners = [(27, [0, 0]), (54, [90, 0]), (54, [0, 90])];
+        let mut records = vec![(59, vec![])];
+        records.extend(corners.map(|(kind, at)| (kind, at.to_vec())));
+        records.extend([(61, vec![]), (60, vec![]), (67, vec![mode])]);
+        records
+    }
+
+    #[test]
+    fn a_picture_with_a_clip_that_is_not_followed_is_a_grey_box() {
+        let clip = || (CLIP, vec![0, 0, 90, 60]);
+        // Below all of the clips, but for those that leave everything.
+        let hidden = || (RECTANGLE, vec![30, 90, 50, 95]);
+        let read = |records: Vec<(u32, Vec<i32>)>| {
+            let records: Vec<(u32, &[i32])> = records.iter().map(|(k, n)| (*k, &n[..])).collect();
+            in_frame(&emf(100, 100, &records))
+        };
+        let grey = (None, vec![left_out_of_it(Omission::Clips)]);
+        let all = [0, 0, 100, 100];
+        for records in [
+            // Joined with what there is: RGN_OR and RGN_XOR.
+            vec![clip(), region(2, [0, 60, 10, 70]), hidden()],
+            vec![clip(), region(3, [0, 60, 10, 70]), hidden()],
+            // The outside of a path by the winding rule.
+            [vec![(19, vec![2])], path_clip(4), vec![hidden()]].concat(),
+            // One more than are followed at one time.
+            [vec![path_clip(1); 65].concat(), vec![hidden()]].concat(),
+            // What seems to hide nothing is one too: all of the picture joined to a clip or to
+            // none, a clip that another takes away before anything is drawn, and one after which
+            // nothing is.
+            vec![clip(), region(2, all), hidden()],
+            vec![region(2, all), hidden()],
+            vec![region(2, all), (75, vec![0, 5]), hidden()],
+            vec![hidden(), region(3, all)],
+        ] {
+            assert_eq!(read(records.clone()), grey, "{records:?}");
+        }
+        // Clips that are followed: a part of a region, a region alone, 64 paths and none.
+        for (records, lines) in [
+            (vec![clip(), region(1, all), hidden()], 0),
+            (vec![clip(), region(5, all), hidden()], 2),
+            (
+                [vec![path_clip(1); 64].concat(), vec![hidden()]].concat(),
+                0,
+            ),
+            (vec![clip(), (75, vec![0, 5]), hidden()], 2),
+        ] {
+            let (drawn, notes) = read(records.clone());
+            assert_eq!(notes, [""; 0], "{records:?}");
+            let drawn = drawn.expect("a drawing");
+            let shapes = drawn
+                .iter()
+                .filter(|l| l.starts_with("fill") || l.starts_with("stroke"));
+            assert_eq!(shapes.count(), lines, "{records:?}: {drawn:?}");
+        }
+    }
+
+    #[test]
+    fn a_wmf_picture_with_a_region_as_its_clip_is_a_grey_box() {
+        // A picture of 100 by 100 units, 1,440 in an inch ([MS-WMF] 2.3.2.3).
+        let wmf = |records: &[(u16, &[i16])]| {
+            let mut file = vec![0xCDD7_u16 as i16, 0x9AC6_u16 as i16];
+            file.extend([0, 0, 0, 100, 100, 1440, 0, 0, 0]);
+            file.extend([1, 9, 0x300, 0, 0, 0, 0, 0, 0]);
+            for (kind, numbers) in records.iter().chain([&(0, &[][..])]) {
+                file.extend([numbers.len() as i16 + 3, 0, *kind as i16]);
+                file.extend(*numbers);
+            }
+            let bytes = file.iter().flat_map(|number| number.to_le_bytes());
+            in_frame(&bytes.collect::<Vec<u8>>())
+        };
+        // CreateRegion, SelectClipRegion of the object 0, and Rectangle.
+        let region: (u16, &[i16]) = (0x06FF, &[0; 11]);
+        let clip: (u16, &[i16]) = (0x012C, &[0]);
+        let shape: (u16, &[i16]) = (0x041B, &[95, 50, 90, 30]);
+        assert_eq!(
+            wmf(&[region, clip, shape]),
+            (None, vec![left_out_of_it(Omission::Clips)])
+        );
+        // Without a region the record takes the clip away.
+        let (lines, notes) = wmf(&[clip, shape]);
+        assert_eq!((lines.map(|lines| lines.len()), notes), (Some(4), vec![]));
+    }
+
+    #[test]
+    fn a_picture_that_is_a_grey_box_for_two_reasons_has_both_in_the_report() {
+        // A text of the numbers of glyphs, which are not read.
+        let mut glyphs = vec![0, 0, 0, 0, 1, 0, 0, 5, 5, 1, 76, 0x10, 0, 0, 0, 0, 0];
+        glyphs.push(0x41);
+        let (kind, joined) = region(2, [0, 0, 100, 100]);
+        assert_eq!(
+            in_frame(&emf(100, 100, &[(TEXT, &glyphs), (kind, &joined)])),
+            (
+                None,
+                vec![
+                    left_out_of_it(Omission::Text),
+                    left_out_of_it(Omission::Clips)
+                ]
+            )
+        );
     }
 }

@@ -1,8 +1,9 @@
 //! Cuts what EMF and WMF pictures draw at the edges of what shows of them, so that the PDF holds
-//! nothing of what a crop, the picture's frame or the page hides: anybody can take a shape that
-//! is only hidden by a clip out of a PDF, and the values of a chart with it.
+//! nothing of what a crop, the picture's frame, the page or a clip of the picture's own hides:
+//! anybody can take a shape that is only hidden by a clip out of a PDF, and the values of a chart
+//! with it.
 //!
-//! Fills and clips end at the edges. Lines end where their ink does: half their width past an
+//! Fills end at the edges. Lines end where their ink does: half their width past an
 //! edge, a little more where they have square ends, and at a pointed corner farther out only
 //! when its tip shows, of which a short piece stays. A curve that is cut becomes straight
 //! pieces, since the control points of a part of a curve tell where the rest of it goes.
@@ -13,6 +14,11 @@ use officewright_pdf as pdf;
 
 use super::super::{Bounds, PDF_LIMIT};
 use super::{MITER_LIMIT, PATH_COST, Place};
+
+mod clips;
+
+pub(super) use clips::Left;
+use clips::Level;
 
 /// A point of the page.
 type At = (f64, f64);
@@ -39,10 +45,17 @@ pub(super) struct TooMany;
 /// Cuts the paths of one picture.
 pub(super) struct Cutter<'p> {
     place: &'p Place,
-    /// What shows of the picture.
+    /// The box around what shows of the picture inside its clips in effect.
     edges: Edges,
+    /// The clips in effect that leave something.
+    levels: Vec<Level>,
+    /// Those of them that are no upright rectangles.
+    others: Vec<(&'p metafile::Path, pdf::FillRule)>,
+    /// How many clips in effect are the first that leaves nothing or inside of it.
+    hiding: usize,
     /// The room for what cutting adds to the picture's cost: a unit for each straight piece of a
-    /// curve and for each piece of a path, and the cost of a path for each more that is drawn.
+    /// curve and for each piece of a path, the cost of a path for each more that is drawn, and
+    /// what looking along the outlines of clips takes ([`left_of`](Self::left_of)).
     pub(super) left: usize,
 }
 
@@ -164,8 +177,14 @@ impl<'p> Cutter<'p> {
     /// Cuts the paths of a picture at `place`, of which only `visible` shows, for `left` units
     /// at most.
     pub(super) fn new(place: &'p Place, visible: Bounds, left: usize) -> Self {
-        let edges = Edges::of(visible);
-        Self { place, edges, left }
+        Self {
+            place,
+            edges: Edges::of(visible),
+            levels: Vec::new(),
+            others: Vec::new(),
+            hiding: 0,
+            left,
+        }
     }
 
     fn spend(&mut self, units: usize) -> Result<(), TooMany> {
@@ -173,7 +192,7 @@ impl<'p> Cutter<'p> {
         Ok(())
     }
 
-    /// What shows of `path` as a fill or a clip with this rule; `None` when nothing does.
+    /// What shows of `path` as a fill with this rule; `None` when nothing does.
     pub(super) fn fill(
         &mut self,
         path: &metafile::Path,
@@ -533,20 +552,15 @@ impl<'p> Cutter<'p> {
             return false;
         }
         let (come, go) = (
-            towards(run.arrives_from(), corner),
-            towards(corner, next.leaves_to()),
+            towards(arrives_from(&run.points), corner),
+            towards(corner, leaves_to(&next.points)),
         );
-        // Half the turn the line makes there: the tip is this much farther out than half the
-        // width, and the corner is cut off when that is too far.
-        let cos = ((1.0 + dot(come, go)) / 2.0).max(0.0).sqrt();
-        let out = (come.0 - go.0, come.1 - go.1);
-        let turn = out.0.hypot(out.1);
-        if cos * MITER_LIMIT < 1.0 || turn < 1e-9 {
+        let Some(tip) = tip(come, go) else {
             return false;
-        }
+        };
         let beside = |along: At| {
             let normal = (-along.1, along.0);
-            let sign = if dot(normal, out) < 0.0 { -1.0 } else { 1.0 };
+            let sign = if dot(normal, tip) < 0.0 { -1.0 } else { 1.0 };
             (sign * normal.0, sign * normal.1)
         };
         let (one, other) = (beside(come), beside(go));
@@ -554,7 +568,7 @@ impl<'p> Cutter<'p> {
         let point = [
             corner,
             from_corner(one, line.half),
-            from_corner(out, line.half / cos / turn),
+            from_corner(tip, line.half),
             from_corner(other, line.half),
         ];
         let (least, most) = (self.edges.least, self.edges.most);
@@ -600,6 +614,30 @@ fn dot(a: At, b: At) -> f64 {
 fn towards(a: At, b: At) -> At {
     let length = distance(a, b);
     ((b.0 - a.0) / length, (b.1 - a.1) / length)
+}
+
+/// The point a stretch with the points of a Bézier curve goes to at its start.
+fn leaves_to(&[from, ref rest @ ..]: &[At; 4]) -> At {
+    let next = rest.iter().find(|&&point| point != from);
+    next.copied().unwrap_or(from)
+}
+
+/// The point it comes from at its end.
+fn arrives_from(&[ref rest @ .., to]: &[At; 4]) -> At {
+    let before = rest.iter().rev().find(|&&point| point != to);
+    before.copied().unwrap_or(to)
+}
+
+/// How far the tip of a pointed corner is from the corner, in halves of the line's width each
+/// way, where the line comes there by the way `come` and goes on by the way `go`; `None` where
+/// it goes straight on, or turns by so much that the tip would be too far and is cut off.
+fn tip(come: At, go: At) -> Option<At> {
+    // Of half the turn: the tip is this much farther out than half the width.
+    let cos = ((1.0 + dot(come, go)) / 2.0).max(0.0).sqrt();
+    let out = (come.0 - go.0, come.1 - go.1);
+    let turn = out.0.hypot(out.1);
+    let far = 1.0 / cos / turn;
+    (cos * MITER_LIMIT >= 1.0 && turn >= 1e-9).then_some((out.0 * far, out.1 * far))
 }
 
 /// The two halves of a curve.
@@ -685,8 +723,14 @@ impl Edges {
     }
 
     /// The shares of the straight way from `a` to `b` between which it is in the box; `None`
-    /// when no length of it is (Liang and Barsky).
+    /// when no length of it is.
     fn stretch(&self, a: At, b: At) -> Option<(f64, f64)> {
+        self.within(a, b).filter(|(start, end)| start < end)
+    }
+
+    /// As [`stretch`](Self::stretch), with a way of which one point is in the box (Liang and
+    /// Barsky).
+    fn within(&self, a: At, b: At) -> Option<(f64, f64)> {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let (mut start, mut end) = (0.0_f64, 1.0_f64);
         for (towards, room) in [
@@ -705,7 +749,7 @@ impl Edges {
                 end = end.min(room / towards);
             }
         }
-        (start < end).then_some((start, end))
+        (start <= end).then_some((start, end))
     }
 }
 
@@ -829,21 +873,6 @@ fn reversed(chain: &[Node]) -> impl Iterator<Item = Node> {
 }
 
 impl Run {
-    /// The point it goes to at its start.
-    fn leaves_to(&self) -> At {
-        let [from, rest @ ..] = self.points;
-        rest.into_iter()
-            .find(|&point| point != from)
-            .unwrap_or(from)
-    }
-
-    /// The point it comes from at its end.
-    fn arrives_from(&self) -> At {
-        let [rest @ .., to] = self.points;
-        let mut back = rest.into_iter().rev();
-        back.find(|&point| point != to).unwrap_or(to)
-    }
-
     /// Gives `piece` where each part of it that `line` leaves starts and ends: what is within the
     /// line's edges, or a short piece at each end where the tip of the corner shows. Never both:
     /// towards an edge to which one of its two lines goes, a corner's tip is no farther than half
@@ -864,7 +893,7 @@ impl Run {
             (share, far, (from.0 + far * way.0, from.1 + far * way.1))
         };
         if tip {
-            piece(start, short(from, self.leaves_to()));
+            piece(start, short(from, leaves_to(&self.points)));
         }
         if let Some((first, last)) = line.edges.stretch(from, to) {
             let stop = |share: f64| {
@@ -880,7 +909,7 @@ impl Run {
             );
         }
         if next_tip {
-            let (share, far, at) = short(to, self.arrives_from());
+            let (share, far, at) = short(to, arrives_from(&self.points));
             piece((1.0 - share, (self.length - far).max(0.0), at), end);
         }
     }
@@ -952,12 +981,12 @@ mod tests {
     use crate::testing::emf;
 
     /// The records of an EMF file.
-    type Records = Vec<(u32, Vec<i32>)>;
+    pub(super) type Records = Vec<(u32, Vec<i32>)>;
 
     /// How a picture draws a path: filled by the even-odd rule or by the other one, or as a line
     /// with the pen 1.
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum How {
+    pub(super) enum How {
         EvenOdd,
         Nonzero,
         Line,
@@ -965,7 +994,7 @@ mod tests {
 
     /// The figures of `path`, written as a PDF writes them: `m` and `l` after a point, `c` after
     /// three and `h` to close a figure.
-    fn figures_of(path: &str) -> Records {
+    pub(super) fn figures_of(path: &str) -> Records {
         let mut records = Records::new();
         let mut numbers = Vec::new();
         for word in path.split_whitespace() {
@@ -988,7 +1017,7 @@ mod tests {
     }
 
     /// The records that draw `path`.
-    fn path_of(path: &str, how: How) -> Records {
+    pub(super) fn path_of(path: &str, how: How) -> Records {
         let mut records = vec![(59, vec![])];
         records.extend(figures_of(path));
         records.push((60, vec![]));
@@ -1000,14 +1029,14 @@ mod tests {
         records
     }
 
-    const SOLID: i32 = 0x1_0000;
+    pub(super) const SOLID: i32 = 0x1_0000;
     const DASHED: i32 = 0x1_0007;
     const SQUARE: i32 = 0x100;
     const FLAT_ENDS: i32 = 0x200;
-    const POINTED: i32 = 0x2000;
+    pub(super) const POINTED: i32 = 0x2000;
 
     /// Creates and selects the pen 1.
-    fn pen(style: i32, width: i32, dashes: &[i32]) -> Records {
+    pub(super) fn pen(style: i32, width: i32, dashes: &[i32]) -> Records {
         let mut pen = vec![1, 0, 0, 0, 0, style, width, 0, 0, 0, dashes.len() as i32];
         pen.extend(dashes);
         vec![(95, pen), (37, vec![1])]
@@ -1015,12 +1044,12 @@ mod tests {
 
     /// The part of a picture of 100 by 100 units that shows in these tests, in a frame that
     /// makes a unit a point: 20 to 80 from its left, and 30 to 70 from its bottom.
-    const SHOWN: (f64, f64, f64, f64) = (20.0, 30.0, 60.0, 40.0);
+    pub(super) const SHOWN: (f64, f64, f64, f64) = (20.0, 30.0, 60.0, 40.0);
 
     /// What `records` draw where `shown` shows, without the clip of the frame, and what the
     /// report says. The points of a picture are measured from its top: the numbers of the tests
     /// are, those of what is drawn are not.
-    fn shown(
+    pub(super) fn shown(
         records: &Records,
         whole: Bounds,
         shown: (f64, f64, f64, f64),
@@ -1533,50 +1562,6 @@ mod tests {
                 .collect();
             assert_eq!(lines, pieces, "{path}");
         }
-    }
-
-    #[test]
-    fn clips_are_cut_and_one_with_nothing_left_hides_what_is_in_it() {
-        const SAVE: (u32, &[i32]) = (33, &[]);
-        const RESTORE: (u32, &[i32]) = (34, &[-1]);
-        let own = |records: &[(u32, &[i32])]| -> Records {
-            records.iter().map(|(k, n)| (*k, n.to_vec())).collect()
-        };
-        // Clips to `path` and fills all of the picture, after which the clip ends.
-        let clipped = |path: &str, inner: &str| {
-            let mut records = own(&[(19, &[1]), SAVE, (59, &[])]);
-            records.extend(figures_of(path));
-            records.extend(own(&[(60, &[]), (67, &[5])]));
-            if !inner.is_empty() {
-                records.push((59, vec![]));
-                records.extend(figures_of(inner));
-                records.extend(own(&[(60, &[]), (67, &[1])]));
-            }
-            records.extend(path_of("0 0 m 100 0 l 100 100 l 0 100 l h", How::EvenOdd));
-            records.extend(own(&[RESTORE]));
-            records.extend(path_of("50 50 m 60 50 l 60 60 l h", How::EvenOdd));
-            let (lines, notes) = shown(&records, bounds(0.0, 0.0, 100.0, 100.0), SHOWN);
-            assert_eq!(notes, [""; 0]);
-            lines
-        };
-        let (all, after) = (
-            "fill EvenOdd 80 70 m 80 30 l 20 30 l 20 70 l h",
-            "fill EvenOdd 50 50 m 60 50 l 60 40 l h",
-        );
-        let (seen, hidden) = (
-            "10 50 m 50 40 l 50 60 l h",
-            "0 0 m 100 0 l 100 25 l 0 25 l h",
-        );
-        let cut = "clip EvenOdd 20 52.5 m 50 60 l 50 40 l 20 47.5 l h";
-        let within = "clip EvenOdd 40 60 m 50 60 l 50 50 l h";
-        assert_eq!(clipped(seen, ""), [cut, all, "end", after]);
-        assert_eq!(
-            clipped(seen, "40 40 m 50 40 l 50 50 l h"),
-            [cut, within, all, "end", "end", after]
-        );
-        assert_eq!(clipped(hidden, ""), [after]);
-        assert_eq!(clipped(hidden, seen), [after]);
-        assert_eq!(clipped(seen, hidden), [cut, "end", after]);
     }
 
     #[test]

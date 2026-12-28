@@ -223,8 +223,14 @@ pub enum Omission {
     Patterns,
     /// Colour gradients, which are left out.
     Gradients,
-    /// Clips joined out of several areas, and those past the first 64 at one time, which cut
-    /// off nothing.
+    /// Clips that are not followed, whether anything is drawn in them or not, so that the steps
+    /// may show what they hide: those joined out of several areas, those past the first 64 at one
+    /// time, regions of WMF pictures, damaged ones, those that records give in a way whose meaning
+    /// is not known, those moved where nothing says how far the area around the picture reaches,
+    /// those of a WMF picture that then moves its units by ones of the device, which it does not
+    /// know (its viewport, its mapping modes), and all those of a picture with a damaged record, a
+    /// record that places what is drawn by a value it cannot have, or a layout from right to left,
+    /// which may have something else in them.
     Clips,
     /// Drawing that mixes its colour with what lies under it, which covers that instead.
     Mixing,
