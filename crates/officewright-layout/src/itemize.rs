@@ -21,7 +21,7 @@ use crate::ir::{
 };
 use crate::lines::no_font;
 use crate::lists::Label;
-use crate::metrics::{LineMetrics, TypoRule, line_metrics};
+use crate::metrics::{LineMetrics, StandInLine, TypoRule, line_metrics};
 use crate::notes::NoteNumbers;
 use crate::numbers::{UNREPRESENTABLE, Words, Written, cased, in_language, written};
 use crate::report::{Location, ReportKind};
@@ -147,6 +147,9 @@ pub(crate) struct TextRun {
     /// The face stands in for a font whose PDF Word writes with its typographic ascent
     /// (`Choice::typographic_ascent`).
     pub(crate) typographic_ascent: bool,
+    /// How high its lines are where the face stands in for a font whose line height is
+    /// known (`Choice::line_height`).
+    pub(crate) line_height: Option<StandInLine>,
     /// The script, as an ISO 15924 code such as `Latn`; `Zyyy` for text that only has
     /// characters common to scripts.
     pub(crate) script: [u8; 4],
@@ -160,7 +163,7 @@ impl TextRun {
     /// The vertical metrics of the run at the size its formatting gives, which small
     /// capitals, superscripts and subscripts do not change; `face` is its face.
     pub(crate) fn line_metrics(&self, face: Option<&ShapingFace>) -> LineMetrics {
-        text_metrics(self.cell, face, self.formatted_size)
+        text_metrics(face, self.cell, self.line_height, self.formatted_size)
     }
 
     /// The horizontal scale of the run's glyphs in `face`, with the character scale of its
@@ -171,16 +174,21 @@ impl TextRun {
     }
 }
 
-/// The vertical metrics of text at `size` in `face`, or in the `cell` of an East Asian font
-/// the layout lacks.
+/// The vertical metrics of text at `size` in `face`, or those of the font the face stands in
+/// for where they are known: in the `cell` of an East Asian font the layout lacks, or on lines
+/// as `line_height` says. Text in a cell that a stand-in for another font of its run draws
+/// has the line of the cell, since it is in the East Asian font that Word has it.
 pub(crate) fn text_metrics(
-    cell: Option<Cell>,
     face: Option<&ShapingFace>,
+    cell: Option<Cell>,
+    line_height: Option<StandInLine>,
     size: Pt,
 ) -> LineMetrics {
     match (cell, face) {
         (Some(_), _) => Cell::line(size),
-        (None, Some(face)) => line_metrics(face.face(), size, TypoRule::default()),
+        (None, Some(face)) => {
+            line_metrics(face.face(), size, TypoRule::default()).standing_in(line_height, size)
+        }
         (None, None) => no_font(size),
     }
 }
@@ -196,9 +204,21 @@ struct Look {
     synthetic_bold: bool,
     synthetic_italic: bool,
     typographic_ascent: bool,
+    line_height: Option<StandInLine>,
     /// Shared between the characters of a language, as each character has a look.
     language: Option<Arc<str>>,
     cell: Option<Cell>,
+}
+
+impl Look {
+    /// Takes the face of `choice`.
+    fn take(&mut self, choice: Choice) {
+        self.face = choice.face;
+        self.synthetic_bold = choice.synthetic_bold;
+        self.synthetic_italic = choice.synthetic_italic;
+        self.typographic_ascent = choice.typographic_ascent;
+        self.line_height = choice.line_height;
+    }
 }
 
 /// A character on its way into a run.
@@ -450,6 +470,12 @@ fn right_to_left(ch: char) -> bool {
 /// harakat, viramas). Spacing marks of combining class 0, such as Devanagari vowel signs,
 /// take the font chosen for them.
 pub(crate) fn attaches(ch: char) -> bool {
+    shows_nothing(ch) || ch.script() == Script::Inherited || combining_class(ch) > 0
+}
+
+/// Those of the characters that [`attaches`] names which show nothing themselves, so that
+/// it does not matter whether a face has a glyph for them.
+fn shows_nothing(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
@@ -460,9 +486,13 @@ pub(crate) fn attaches(ch: char) -> bool {
             | '\u{2066}'..='\u{2069}'
             | '\u{FE00}'..='\u{FE0F}'
             | '\u{E0100}'..='\u{E01EF}'
-    ) || ch.script() == Script::Inherited
-        || combining_class(ch) > 0
+    )
 }
+
+/// The most characters that attach to one base which [`Builder::keep_together`] looks back
+/// over: those of the Stream-Safe Text Format (UAX #15, section 13), which no language
+/// needs more of.
+const MAX_MARKS: usize = 30;
 
 /// The text Word's PDF gives for symbol `code`, as written, of a symbol font that draws it
 /// with its code `drawn`: that code, but for a code of Symbol or Wingdings written at
@@ -955,6 +985,7 @@ impl Builder<'_, '_, '_> {
             synthetic_italic: choice.synthetic_italic,
             typographic_ascent: choice.typographic_ascent,
             cell: choice.cell,
+            line_height: choice.line_height,
             language,
         }
     }
@@ -1071,6 +1102,7 @@ impl Builder<'_, '_, '_> {
         if !attaches(ch) {
             return false;
         }
+        self.keep_together(ch);
         let Some(previous) = self.pending.last() else {
             return false;
         };
@@ -1079,11 +1111,72 @@ impl Builder<'_, '_, '_> {
         true
     }
 
-    /// The face that draws `ch`: the chosen one if it has the character, else another
-    /// of the run's four fonts, else any font that has it; else the chosen one, which
-    /// draws its missing-glyph shape; East Asian text that only a font Word has would draw
-    /// keeps that font's room ([`Cell`]). White space and control characters stay in the
-    /// chosen face, which gives them its width whether it has glyphs for them or not.
+    /// Moves the character before `ch`, a mark that [`attaches`] to it, and the marks it
+    /// has already, into the font for what their face lacks ([`Fonts::rest`]) where that
+    /// face lacks the mark and that font has them all: a letter is drawn in one face with
+    /// its marks.
+    fn keep_together(&mut self, ch: char) {
+        let Some(previous) = self.pending.last() else {
+            return;
+        };
+        let (id, Some(face)) = (previous.look.style, previous.look.face) else {
+            return;
+        };
+        if shows_nothing(ch) || self.fonts.has_glyph(face, ch) {
+            return;
+        }
+        // The base and its marks, with what else is drawn for the character of the source
+        // the base stands for.
+        let mut cluster = Vec::new();
+        let mut first = self.pending.len();
+        for (index, placed) in self.pending.iter().enumerate().rev().take(MAX_MARKS + 1) {
+            let Some(drawn) = self.out.text.get(placed.text.clone()) else {
+                return;
+            };
+            cluster.extend(drawn.chars());
+            first = index;
+            let same_source = index
+                .checked_sub(1)
+                .and_then(|before| self.pending.get(before))
+                .is_some_and(|before| before.source == placed.source);
+            if !cluster.last().copied().is_some_and(attaches) && !same_source {
+                break;
+            }
+        }
+        let Some(&base) = cluster.last().filter(|&&base| !attaches(base)) else {
+            return;
+        };
+        let style = self.style(id);
+        let (_, (bold, italic), family, chosen) = self.font_of(base, &style);
+        // Text in a font of its own, as a symbol's is, has no other for its rest.
+        if chosen.face != Some(face) {
+            return;
+        }
+        let Some(rest) = self.fonts.rest(family, bold, italic) else {
+            return;
+        };
+        let Some(other) = rest.face else {
+            return;
+        };
+        cluster.push(ch);
+        if !cluster
+            .iter()
+            .all(|&ch| shows_nothing(ch) || self.fonts.has_glyph(other, ch))
+        {
+            return;
+        }
+        for placed in self.pending.iter_mut().skip(first) {
+            placed.look.take(rest);
+        }
+        self.fonts.report_fallback(family, other, ch, self.location);
+    }
+
+    /// The face that draws `ch`: the chosen one if it has the character, else the font for
+    /// what that one lacks ([`Fonts::drawing`]), else another of the run's four fonts, else
+    /// any font that has it; else the chosen one, which draws its missing-glyph shape.
+    /// East Asian text that only a font Word has would draw keeps that font's room
+    /// ([`Cell`]). White space and control characters stay in the chosen face, which gives
+    /// them its width whether it has glyphs for them or not.
     ///
     /// A face that cannot be embedded at all puts nothing into the PDF, so there white
     /// space and control characters, like the letters around them, are drawn in the face
@@ -1116,7 +1209,8 @@ impl Builder<'_, '_, '_> {
                 ..other
             };
         }
-        if self.fonts.has_glyph(face, ch) {
+        let drawing = self.fonts.drawing(ch, choice, family, bold, italic);
+        if drawing.is_some_and(|drawing| drawing.face == choice.face) {
             return choice;
         }
         // Word draws a non-breaking hyphen of a font that has none with the font's
@@ -1134,9 +1228,15 @@ impl Builder<'_, '_, '_> {
             return choice;
         }
         let missing = choice.cell.is_some();
-        if let Some(other) = self.fallback(ch, style, bold, italic, family) {
-            if let Some(face) = other.face {
-                self.fonts.report_fallback(family, face, ch, self.location);
+        if let Some(other) = drawing.or_else(|| self.fallback(ch, style, bold, italic, family)) {
+            match other.face {
+                Some(other) if self.fonts.has_glyph(face, ch) => {
+                    self.fonts.report_script(family, other, ch, self.location);
+                }
+                Some(other) => {
+                    self.fonts.report_fallback(family, other, ch, self.location);
+                }
+                None => {}
             }
             // Another font of the run that is installed is one Word has too, with its line,
             // unless Word has the character in the font the layout lacks.
@@ -1160,8 +1260,9 @@ impl Builder<'_, '_, '_> {
         Choice { cell, ..choice }
     }
 
-    /// The face that draws `ch` in place of `family`, which lacks it: another of the
-    /// run's four fonts that has it, else any font that has it.
+    /// The face that draws `ch` in place of the one chosen for `family`, which lacks it: the
+    /// font for what that one lacks ([`Fonts::drawing`]), another of the run's four fonts
+    /// that has it, else any font that has it.
     fn fallback(
         &mut self,
         ch: char,
@@ -1170,16 +1271,17 @@ impl Builder<'_, '_, '_> {
         italic: bool,
         family: &str,
     ) -> Option<Choice> {
+        let chosen = self.fonts.choose(family, bold, italic);
+        if let Some(drawing) = self.fonts.drawing(ch, chosen, family, bold, italic) {
+            return Some(drawing);
+        }
         for other in Slot::ALL {
             let other_family = other.family(style.fonts());
             if crate::slot::same_family(other_family, family) {
                 continue;
             }
             let other = self.fonts.choose(other_family, bold, italic);
-            if other
-                .face
-                .is_some_and(|face| self.fonts.has_glyph(face, ch))
-            {
+            if let Some(other) = self.fonts.drawing(ch, other, other_family, bold, italic) {
                 return Some(other);
             }
         }
@@ -1365,6 +1467,7 @@ impl Builder<'_, '_, '_> {
                 synthetic_italic: first.look.synthetic_italic,
                 typographic_ascent: first.look.typographic_ascent,
                 cell: first.look.cell,
+                line_height: first.look.line_height,
                 script: iso15924(script),
                 formatted_size: first.look.formatted_size,
                 language: first.look.language.as_deref().map(str::to_owned),

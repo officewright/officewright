@@ -1000,11 +1000,11 @@
       "text_score": 0.9997
     },
     "tests/corpus/business/contract-usds-statement-of-objectives.docx": {
-      "line_agreement": 0.3404,
-      "page_break_agreement": 0.0769,
-      "ssim_mean": 0.6653,
-      "ssim_min": 0.0,
-      "text_score": 0.5705
+      "line_agreement": 1.0,
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.9809,
+      "ssim_min": 0.9681,
+      "text_score": 1.0
     },
     "tests/corpus/business/form-cfpb-credit-form-c1.docx": {
       "line_agreement": 0.7162,
