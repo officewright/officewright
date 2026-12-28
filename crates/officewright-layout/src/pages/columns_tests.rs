@@ -1499,3 +1499,67 @@ fn a_chain_that_starts_past_columns_of_a_footnote_s_rest_moves_whole() {
         ]
     );
 }
+
+#[test]
+fn a_paragraph_that_begins_with_a_column_break_starts_with_the_text_after_it() {
+    use crate::ir::{Indent, Level, LevelTextPart, ListDefinition, ListInstance, ListItem};
+    // A line, then a list item with 24 pt above it that begins with a column break: its
+    // label, its first-line indent of 30 pt and the space above it go with its text to the
+    // second column, whose 160 pt that is fitted to. At the top of the column the space is
+    // dropped from Word 2013 on and kept before, as at the top of a page: hypotheses until a
+    // Word render (#785).
+    for (mode, down) in [(CompatMode::Word2013, 0.0), (CompatMode::Word2010, 24.0)] {
+        let document = document_in(mode, |style, document| {
+            let level = Level::default().with_text([LevelTextPart::Literal("Á".into())]);
+            let list = document.add_list(ListDefinition::default().with_levels([level]));
+            let instance = document.add_list_instance(ListInstance::new(list));
+            let spacing = Spacing::default()
+                .with_line(LineSpacing::Exact(Pt(20.0)))
+                .with_before(Pt(24.0));
+            let props = exact()
+                .with_spacing(spacing)
+                .with_indent(Indent::default().with_first_line(Pt(30.0)));
+            let item = Paragraph::new(style)
+                .with_props(props)
+                .with_list(Some(ListItem::new(instance, 0, style)))
+                .with_inlines([Inline::column_break(style), words(12, style)]);
+            vec![
+                Section::new(setup())
+                    .with_columns(wide(&[80.0, 160.0]))
+                    .with_blocks(vec![lines(style, 1, exact()), item.into()]),
+            ]
+        });
+        let (laid, _) = lay(&document);
+        assert_eq!(laid.pages.len(), 1, "{mode:?}");
+        let page = &laid.pages[0];
+        let tops: Vec<Vec<f64>> = filled(page)
+            .iter()
+            .map(|column| column.iter().map(|(.., top)| *top).collect())
+            .collect();
+        assert_eq!(tops, [vec![20.0, 40.0], vec![20.0 + down]], "{mode:?}");
+        let texts: Vec<(String, f64, f64)> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyphs(run) => Some((
+                    run.clusters.iter().map(|c| c.text.as_str()).collect(),
+                    run.origin.x.0,
+                    run.origin.y.0,
+                )),
+                _ => None,
+            })
+            .filter(|(text, ..): &(String, f64, f64)| text != " ")
+            .collect();
+        // The label 30 pt into the column, the text at the tab after it: three words of
+        // 24 pt, 2.5 pt apart, to the column's end at 280, then six on a line and the rest.
+        let line = |text: &str, x: f64, y: f64| (text.to_owned(), x, y + down);
+        let expected = [
+            ("A".to_owned(), 20.0, 36.0),
+            line("Á", 150.0, 36.0),
+            line("AAAA AAAA AAAA", 192.0, 36.0),
+            line("AAAA AAAA AAAA AAAA AAAA AAAA", 120.0, 56.0),
+            line("AAAA AAAA AAAA", 120.0, 76.0),
+        ];
+        assert_eq!(texts, expected, "{mode:?}");
+    }
+}
