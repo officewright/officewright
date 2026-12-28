@@ -4980,7 +4980,7 @@ class Packages(unittest.TestCase):
                     self.assertRegex(words[0], r"^ \S", f"{doc.name}: {i}")
                     for word in words[1:]:
                         self.assertNotRegex(word, r"^\s", f"{doc.name}: {i}")
-        self.assertEqual(documents_with_notes, 54)
+        self.assertEqual(documents_with_notes, 58)
 
     def test_settings_follow_the_schema_order(self):
         # CT_Settings 17.15.1.78 is a sequence (here the elements the script writes), and so
@@ -18644,6 +18644,221 @@ class StrokesAndPatterns(ColumnsAndFloats, unittest.TestCase):
                          ["2160", "1440"])
         self.assertIsNotNone(doc_part(doc_named("E-para-border-bar-mirror"),
                                       "word/settings.xml").find(f"{W}mirrorMargins"))
+
+
+class TextCutBetweenPages(unittest.TestCase):
+    """E-table-vmerge-pages, E-footnote-rest-width, E-table-nested-pages and E-anchor-cells:
+    labels against markup, the room each case leaves on its page, and numbered words whose lines
+    end clear of the width."""
+
+    WORDS = re.compile(r"(?:.*? )??((\w)\d{3}(?: \2\d{3})*)")
+
+    def cases(self, name):
+        """(label, blocks) of each case, whose first paragraph starts a section."""
+        found, first = [], True
+        for block in b19_paragraphs(doc_named(name))[1]:
+            if block.tag == f"{W}sectPr":
+                break
+            text_ = b14_text(block)
+            match = re.fullmatch(r"Case (\d\d): (.*)", text_) if block.tag == f"{W}p" else None
+            if match:
+                self.assertTrue(first, f"{text_} starts no section")
+                self.assertEqual(int(match[1]), len(found) + 1)
+                found.append((match[2], []))
+            elif text_ != "End of the document.":
+                found[-1][1].append(block)
+            first = block.find(f"{W}pPr/{W}sectPr") is not None
+        return found
+
+    def a_line(self, word, width, size=11):
+        """How many such words a line of this width holds; fewer or more by 1 pt are none."""
+        one = carlito_width(word, size, LIBERATION_SERIF)
+        space = carlito_width(" ", size, LIBERATION_SERIF)
+        count = int((width + space) // (one + space))
+        self.assertGreater(width - count * (one + space) + space, 1, (word, width))
+        self.assertGreater((count + 1) * (one + space) - space - width, 1, (word, width))
+        return count
+
+    def words(self, paragraph):
+        match = self.WORDS.fullmatch(b14_text(paragraph))
+        return match[1].split() if match else []
+
+    def rows(self, table_):
+        """The rows of a table: (its w:trPr's children, [(cell, width, w:tcPr's children)])."""
+        return [([e.tag[len(W):] for e in row.findall(f"{W}trPr/*")],
+                 [(c, int(c.find(f"{W}tcPr/{W}tcW").get(f"{W}w")) / 20,
+                   {e.tag[len(W):]: e.get(f"{W}val") for e in c.find(f"{W}tcPr")})
+                  for c in row.findall(f"{W}tc")]) for row in table_.findall(f"{W}tr")]
+
+    def above(self, blocks):
+        """The lines of the page above the table, the label with them."""
+        return 1 + [b.tag for b in blocks].index(f"{W}tbl")
+
+    def lines(self, content, width):
+        """The lines a cell's own paragraphs take."""
+        count = 0
+        for p in content.findall(f"{W}p"):
+            words = self.words(p)
+            count += -(-len(words) // self.a_line(words[0], width - 10.8)) if words else 1
+        return count
+
+    def test_twins_and_letters(self):
+        for name in ("E-table-vmerge-pages", "E-footnote-rest-width"):
+            parts, twin = (dict(rules.parts(doc_named(n))) for n in (name, f"{name}-14"))
+            self.assertEqual({p for p in parts if parts[p] != twin[p]},
+                             {"word/settings.xml", "docProps/core.xml"})
+        for name in ("E-table-vmerge-pages", "E-footnote-rest-width", "E-table-nested-pages",
+                     "E-anchor-cells"):
+            seen = {}
+            for part, data in rules.parts(doc_named(name)):
+                if part.startswith("word/") and part.endswith(".xml"):
+                    for word in re.findall(r"\b[A-Za-z]\d{3}\b", data.decode("utf-8")):
+                        seen[word] = seen.get(word, 0) + 1
+            self.assertEqual({w for w, count in seen.items() if count > 1}, set(), name)
+
+    def test_tied_rows(self):
+        found = []
+        for label, blocks in self.cases("E-table-vmerge-pages"):
+            rows = self.rows(blocks[self.above(blocks) - 1])
+            heights, ties = [], {}
+            for r, (props, cells) in enumerate(rows, 1):
+                for column, (content, width, own) in enumerate(cells):
+                    if "vMerge" not in own:
+                        heights.append((r, self.lines(content, width)))
+                    elif own["vMerge"] == "restart":
+                        ties[column] = [r, r, self.lines(content, width), own.get("vAlign")]
+                    else:
+                        ties[column][1] = r
+            tall = {}
+            for r, count in heights:
+                tall[r] = max(count, tall.get(r, 0))
+            found.append((self.above(blocks), list(tall.values()), ties,
+                          {r: p for r, (p, _) in enumerate(rows, 1) if p}))
+            self.assertEqual("w:cantSplit" in label, any(p == ["cantSplit"] for p, _ in rows))
+        six = [3] * 6
+        self.assertEqual(found, [
+            (10, six, {0: [1, 6, 1, None]}, {}), (10, six, {0: [1, 6, 14, None]}, {}),
+            (10, [2, 12], {0: [1, 2, 1, None]}, {}),
+            (10, [2, 12], {0: [1, 2, 1, None]}, {2: ["cantSplit"]}),
+            (10, [1, 1], {0: [1, 2, 30, None]}, {}), (10, six, {0: [1, 6, 14, "center"]}, {}),
+            (10, six, {0: [1, 6, 14, "bottom"]}, {}),
+            (9, [1, *six], {0: [2, 7, 1, None]}, {1: ["tblHeader"]}),
+            (10, [3, 3, 6, 3, 3], {0: [1, 4, 1, None], 1: [2, 5, 1, None]}, {}),
+            (10, six, {}, {})])
+        # Three rows of 3 lines leave less than a line; row 2 of case 03 and row 3 of case 09
+        # have lines on both pages.
+        for above, heights, whole in ((10, six, 3), (9, [1, *six], 4), (10, [2, 12], 1),
+                                      (10, [3, 3, 6, 3, 3], 2)):
+            room = 280 - 14 * above - sum(14 * h + 0.5 for h in heights[:whole]) - 0.5
+            if heights[whole] == 3:
+                self.assertTrue(1 < room < 13, room)
+            else:
+                self.assertTrue(2 * 14 < room < 14 * (heights[whole] - 1), room)
+
+    def test_note_and_the_width_of_the_next_page(self):
+        doc = doc_named("E-footnote-rest-width")
+        notes = [n for n in doc_part(doc, "word/footnotes.xml") if n.get(f"{W}type") is None]
+        geometry = []
+        sections = list(b19_paragraphs(doc)[0].iter(f"{W}sectPr"))
+        for sect in sections:
+            size, margins = sect.find(f"{W}pgSz"), sect.find(f"{W}pgMar")
+            left, right = (int(margins.get(f"{W}{side}")) / 20 for side in ("left", "right"))
+            self.assertEqual(int(size.get(f"{W}h")), 8000)
+            geometry.append((left, int(size.get(f"{W}w")) / 20 - left - right,
+                             [int(c.get(f"{W}w")) / 20 for c in sect.iter(f"{W}col")]))
+        first = (50, 300, [])
+        self.assertEqual(geometry, [
+            first, (50, 500, []), first, (50, 200, []), first, (50, 500, []), first,
+            (50, 500, []), first, (50, 500, []), first, (50, 200, []), (50, 500, []), first,
+            (100, 300, []), (50, 460, [180, 260]), first, first])
+        widths = [(300, 500), (300, 200), (300, 500), (300, 500), (300, 500), (300, 200, 500),
+                  (300,), (180, 260), (300,)]
+        for note_, reach in zip(notes, widths, strict=True):
+            paragraphs = note_.findall(f"{W}p")
+            for p in paragraphs:
+                words = self.words(p)
+                counts = [self.a_line(words[0], width, 9) for width in reach]
+                if len(paragraphs) == 1:
+                    # More than the five or six lines that fit under the reference.
+                    self.assertGreater(len(words), 9 * counts[0])
+            # The first line, which the number and the case's name make shorter.
+            lead = carlito_width(" C01 ", 9, LIBERATION_SERIF) + 3
+            indent = 36 if paragraphs[0].find(f"{W}pPr/{W}ind") is not None else 0
+            self.a_line(self.words(paragraphs[0])[0], reach[0] - lead - indent, 9)
+        (_, of_three), = [(n, x.findall(f"{W}p")) for n, x in enumerate(notes)
+                          if len(x.findall(f"{W}p")) > 1]
+        self.assertEqual([len(self.words(p)) for p in of_three], [36, 90, 40])
+        # Label and 15 lines, the separator and five lines of the note.
+        room = 300 - 16 * 14 - 12.65
+        self.assertTrue(5 * 12 < room < 6 * 12 - 5)
+
+    def test_inner_tables(self):
+        cases = self.cases("E-table-nested-pages")
+        found = []
+        for label, blocks in cases:
+            outer = self.rows(blocks[self.above(blocks) - 1])
+            inner = [t for t in blocks[self.above(blocks) - 1].iter(f"{W}tbl")][1:]
+            rows = [self.rows(t) for t in inner]
+            heights = [[max(self.lines(c, w) for c, w, _ in cells) for _, cells in r] for r in rows]
+            marks = [{k: p for k, (p, _) in enumerate(r, 1) if p} for r in rows]
+            (borders,) = {" ".join(e.tag[len(W):] for e in t.find(f"{W}tblPr/{W}tblBorders"))
+                          for t in inner}
+            found.append((self.above(blocks), [p for p, _ in outer], heights, marks))
+            self.assertEqual(borders, {
+                "the inner table with lines between its rows only": "insideH",
+                "the inner table with lines on its four sides only": "top left bottom right",
+            }.get(label, "top left bottom right insideH insideV"))
+        head, whole = {1: ["tblHeader"]}, [[]]
+        self.assertEqual(found, [
+            (13, whole, [[2, 6, 2]], [{}]), (13, whole, [[2, 6, 2]], [{2: ["cantSplit"]}]),
+            (13, whole, [[1] + [2] * 7], [head]),
+            (12, [["tblHeader"], []], [[1] + [2] * 7], [head]),
+            (13, whole, [[1] * 12, [3] * 4], [{}, {}]),
+            (13, [["cantSplit"]], [[1] * 8], [{}]), (10, whole, [[1] * 12], [{}]),
+            (12, whole, [[2] * 7], [{}]), (12, whole, [[2] * 7], [{}])])
+        references = [b14_text(p) for p in b19_paragraphs(doc_named("E-table-nested-pages"))[0]
+                      .iter(f"{W}p") if p.find(f".//{W}footnoteReference") is not None]
+        self.assertEqual(references, ["C07 inner row 2", "C07 inner row 9"])
+
+    def test_objects_in_cells(self):
+        doc = doc_named("E-anchor-cells")
+        labels = [label for label, _ in self.cases("E-anchor-cells")]
+        self.assertEqual(len(labels), 20)
+        anchors = {}
+        for part in ("document", "footnotes", "header1"):
+            root = doc_part(doc, f"word/{part}.xml")
+            for table_ in root.iter(f"{W}tbl"):
+                for column, content in enumerate(table_.find(f"{W}tr").findall(f"{W}tc")):
+                    for anchor in content.iter(f"{WP}anchor"):
+                        n = re.search(r"C(\d\d) row 2", b14_text_all(table_))[1]
+                        self.assertNotIn(n, anchors)
+                        anchors[n] = (part, column, anchor)
+        self.assertEqual(sorted(anchors), [f"{n:02d}" for n in range(1, 21) if n != 19])
+        for n, (part, column, anchor) in sorted(anchors.items()):
+            label = labels[int(n) - 1]
+            self.assertEqual("in cell 2" in label, column == 1, label)
+            self.assertEqual("layoutInCell" in label, anchor.get("layoutInCell") == "0", label)
+            self.assertEqual("not wrapped" in label, anchor.find(f"{WP}wrapNone") is not None)
+            self.assertEqual("top and bottom" in label,
+                             anchor.find(f"{WP}wrapTopAndBottom") is not None)
+            self.assertEqual({"footnote": "footnotes", "header": "header1"}.get(
+                label.rsplit(" ", 1)[1], "document"), part, label)
+            places = {}
+            for axis, way in (("positionH", "across"), ("positionV", "down")):
+                at = anchor.find(f"{WP}{axis}")
+                value = at[0].text if at[0].tag == f"{WP}align" else int(at[0].text) / EMU_PT
+                places[way] = (at.get("relativeFrom"), value)
+            for value, way, origin in re.findall(r"(\d+) pt (across|down) from (\w+)", label):
+                self.assertEqual(places[way], (origin, int(value)), label)
+            for value, origin in re.findall(r"aligned (\w+) to (\w+)", label):
+                self.assertEqual(places["across"], (origin, value), label)
+            extent = anchor.find(f"{WP}extent")
+            size = tuple(int(extent.get(k)) / EMU_PT for k in ("cx", "cy"))
+            self.assertEqual(size, (60, 120) if "60 x 120" in label else (60, 40))
+        # Beside a picture, a text box or the floating table and across the whole cell.
+        for letter in "frtjCELMSmZ":
+            self.a_line(f"{letter}001", 200 - 10.8)
+            self.a_line(f"{letter}001", 200 - 10.8 - (80 if letter == "m" else 60) - 9)
 
 
 if __name__ == "__main__":

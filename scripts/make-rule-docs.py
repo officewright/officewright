@@ -15197,6 +15197,12 @@ def documents() -> list[Doc]:
         shading_patterns(),
         para_border_bar(),
         para_border_bar_mirror(),
+        table_vmerge_pages(),
+        table_vmerge_pages(14),
+        footnote_rest_width(),
+        footnote_rest_width(14),
+        table_nested_pages(),
+        anchor_cells(),
     ]
 
 
@@ -17215,6 +17221,391 @@ def para_border_bar_mirror() -> Doc:
         run_default_fonts=LIBERATION_FONTS,
         mirror_margins=True,
         last_section=section(sides=(2160, MARGIN)),
+    )
+
+
+# What the layout engine needs to know of tables tied by merged cells, notes and nested tables
+# that go on to another page, and of floating objects in cells: Liberation Serif 11 pt in lines
+# of exactly 14 pt without space or widow control. The text that a page may cut is of numbered
+# words, a letter and three digits, so that a page shows with which word it starts; each case has
+# a letter of its own and a section of its own on a new page. A page of 20 lines holds 280 pt.
+EXACT_14 = spacing(before=0, after=0, line=("exact", 14))
+TWENTY_LINES = {"size": (PAGE_W, 20 * 280 + 2 * MARGIN)}
+
+
+def exact_14_doc(name: str, purpose: str, body: str, mode: int = 15, **options) -> Doc:
+    """A document of these lines; the name has the mode after it, when it is not 15, and the
+    purpose names it when the document has a twin of another mode."""
+    return Doc(name if mode == 15 else f"{name}-{mode}", purpose, body, mode=mode,
+               run_default_fonts=SERIF_FONTS,
+               normal_props=ppr(widow_control=False, space=EXACT_14), **options)
+
+
+def numbered_words(letter: str, first: int, count: int) -> str:
+    """count words from <letter><first>, such as "a001 a002"."""
+    return " ".join(f"{letter}{k:03d}" for k in range(first, first + count))
+
+
+def cases_in_sections(cases: list[tuple[str, str]], properties: str) -> str:
+    """Each case, its label's text and its content, which ends in a paragraph, in a section of
+    these properties; the last case's are the document's last section's."""
+    return "".join(
+        content if n == len(cases) else ending_section(content, properties)
+        for n, content in enumerate((para(run(f"Case {n:02d}: {label}")) + content
+                                     for n, (label, content) in enumerate(cases, 1)), 1))
+
+
+def lines_above(n: int, count: int) -> str:
+    """The lines of case n between its label, line 1 of the page, and what starts below line
+    count."""
+    return "".join(para(run(f"C{n:02d} line {k:02d}")) for k in range(2, count + 1))
+
+
+# The columns of 100, 170 and 170 pt of E-table-vmerge-pages, and how many numbered words a line
+# holds in a cell of each.
+MERGED_GRID = [2000, 3400, 3400]
+WORDS_IN_LINE = {2000: 3, 3400: 6}
+VMERGE_LETTERS = "abcdeghknp"
+
+
+def table_vmerge_pages(mode: int = 15) -> Doc:
+    def words(n: int, column: int, first: int, count: int) -> str:
+        """count lines of a cell in this column (0 to 2), whose words count from 001, 201 or
+        401; first is the line of the column's text it starts with."""
+        a_line = WORDS_IN_LINE[MERGED_GRID[column]]
+        return para(run(numbered_words(VMERGE_LETTERS[n - 1],
+                                       200 * column + 1 + a_line * first, a_line * count)))
+
+    def table(n: int, above: int, heights: list[int], merges: dict[int, tuple[int, int, int]],
+              align: str = "", header: bool = False, row_props: dict[int, str] | None = None,
+              ) -> str:
+        """Rows of heights lines under above lines of the page. merges gives for a column its
+        first and last merged row, from 1, and the lines of the merged cell's text."""
+        rows = []
+        if header:
+            rows.append(Row(tuple(para(run(f"C{n:02d} head {c}")) for c in "abc"),
+                            "<w:tblHeader/>"))
+        for r, height in enumerate(heights, 1):
+            cells = []
+            for column in range(3):
+                first, last, count = merges.get(column, (0, 0, 0))
+                before = sum(heights[:r - 1])
+                if r == first:
+                    cells.append((words(n, column, before, count), RESTART + align))
+                elif first < r <= last:
+                    cells.append((para(), GO_ON + align))
+                elif column == 0:
+                    cells.append(para(run(f"C{n:02d} row {r}")))
+                else:
+                    cells.append(words(n, column, before, height))
+            rows.append(Row(tuple(cells), (row_props or {}).get(r, "")))
+        return (lines_above(n, above)
+                + propertied_table(table_props(measure("tblW", sum(MERGED_GRID)), SIX_LINES,
+                                               FIXED), rows, MERGED_GRID)
+                + para(run(f"C{n:02d} the line after the table")))
+
+    six, whole = [3] * 6, {0: (1, 6, 1)}
+    long_ = {0: (1, 6, 14)}
+    cases = [
+        ("6 rows of 3 lines tied in column 1, 1 line in the merged cell",
+         table(1, 10, six, whole)),
+        ("as case 01, 14 lines in the merged cell", table(2, 10, six, long_)),
+        ("2 rows tied, of 2 and 12 lines, 1 line in the merged cell",
+         table(3, 10, [2, 12], {0: (1, 2, 1)})),
+        ("as case 03, row 2 with w:cantSplit",
+         table(4, 10, [2, 12], {0: (1, 2, 1)}, row_props={2: "<w:cantSplit/>"})),
+        ("2 rows of 1 line tied, 30 lines in the merged cell",
+         table(5, 10, [1, 1], {0: (1, 2, 30)})),
+        ("as case 02, w:vAlign center in the merged cell",
+         table(6, 10, six, long_, align='<w:vAlign w:val="center"/>')),
+        ("as case 02, w:vAlign bottom in the merged cell",
+         table(7, 10, six, long_, align='<w:vAlign w:val="bottom"/>')),
+        ("as case 01, a header row above the tied rows",
+         table(8, 9, six, whole, header=True)),
+        ("rows 1 to 4 tied in column 1, rows 2 to 5 in column 2",
+         table(9, 10, [3, 3, 6, 3, 3], {0: (1, 4, 1), 1: (2, 5, 1)})),
+        ("as case 01, nothing merged (to compare)", table(10, 10, six, {})),
+    ]
+    own = section(**TWENTY_LINES)
+    return exact_14_doc(
+        "E-table-vmerge-pages",
+        "Where Word cuts a table when rows tied by a vertically merged cell (w:vMerge) stand at "
+        "the foot of the page, and what becomes of the merged cell's text: 6 rows of 3 lines, "
+        "with 1 and 14 lines in the merged cell, at its top, centre and bottom, and under a "
+        "header row; a second row of 12 lines, with and without w:cantSplit; a merged cell "
+        "longer than the page; two merged cells that overlap; and nothing merged; pages of 20 "
+        f"lines; in compatibility mode {mode}",
+        cases_in_sections(cases, own) + para(run("End of the document.")),
+        mode=mode, last_section=own,
+    )
+
+
+# The notes of E-footnote-rest-width: 9 pt in lines of exactly 12 pt, on pages 400 pt tall with a
+# body of 300 pt; 15 lines below the label leave a note about five lines under its separator.
+REST_LINES = 15
+NOTE_9 = {"space": spacing(before=0, after=0, line=("exact", 12)), "widow_control": False}
+
+
+def rest_page(body: int = 300, left: int = 50, cols: str | None = None) -> str:
+    """A section of a page 400 pt tall whose text is body points wide, left from the edge."""
+    return section(size=(20 * (left + body + 50), 8000), margins=(1000, 1000),
+                   sides=(20 * left, 1000), **({"cols": cols} if cols else {}))
+
+
+def footnote_rest_width(mode: int = 15) -> Doc:
+    # (label, the letter of the note's words, the words of each of its paragraphs, what else its
+    # paragraphs have, the sections after the one with the reference).
+    wide, narrow = rest_page(500), rest_page(200)
+    twelve = [170]
+    cases = [
+        ("the next page's text 500 pt wide", "a", twelve, {}, [wide]),
+        ("the next page's text 200 pt wide", "c", twelve, {}, [narrow]),
+        ("as case 01, the note justified", "e", twelve, {"jc": "both"}, [wide]),
+        ("as case 01, a first line indent of 36 pt", "z", twelve,
+         {"ind": {"firstLine": 720}}, [wide]),
+        ("as case 01, a note of three paragraphs", "t", [36, 90, 40], {}, [wide]),
+        ("the next pages' text 200 and 500 pt wide", "S", [390], {}, [narrow, wide]),
+        ("the next page's left margin 100 pt", "P", twelve, {}, [rest_page(300, 100)]),
+        ("columns of 180 and 260 pt", "F", [150], {}, []),
+        ("the next page the same (to compare)", "j", twelve, {}, [rest_page()]),
+    ]
+    two_columns = columns(2, widths=((3600, 400), (5200, None)), equal_width=False)
+    body, notes, own = "", [], ""
+    for n, (label, letter, counts, props, after) in enumerate(cases, 1):
+        first, texts = 1, []
+        for count in counts:
+            texts.append(numbered_words(letter, first, count))
+            first += count
+        notes.append(note(run(f" C{n:02d} {texts[0]}", size=9),
+                          *(run(value, size=9) for value in texts[1:]), **NOTE_9, **props))
+        content = para(run(f"Case {n:02d}: {label}")) + "".join(
+            para(run(f"C{n:02d} line {k:02d}") + (note_reference(n) if k == REST_LINES else ""))
+            for k in range(1, REST_LINES + 1))
+        if after:
+            body += ending_section(content, rest_page())
+        else:
+            content += para('<w:r><w:br w:type="column"/></w:r>' + run(f"C{n:02d} column 2")) + (
+                para(run(f"C{n:02d} column 2, line 2")))
+            body += ending_section(content, rest_page(460, cols=two_columns))
+        for k, own in enumerate(after, 1):
+            content = "".join(para(run(f"C{n:02d} section {k + 1}, line {line}"))
+                              for line in (1, 2, 3))
+            last = n == len(cases) and k == len(after)
+            body += content if last else ending_section(content, own)
+    return exact_14_doc(
+        "E-footnote-rest-width",
+        "How Word lays out the rest of a footnote that goes on, cut inside a paragraph, on a "
+        "page whose text has another width: from the word it stopped at in the new width, or "
+        "in the lines of the old one; from 300 pt to 500 and 200 pt and to both, justified, "
+        "with a first line indent, with three paragraphs, at another left margin, in a second "
+        "column of another width, and on a page the same; the note 9 pt in lines of exactly 12 "
+        f"pt; in compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode, footnotes=tuple(notes), last_section=own,
+    )
+
+
+# E-table-nested-pages: the outer table's columns, those of the tables in its first cell, and how
+# many numbered words a line of their first column holds.
+NESTED_OUTER = [6600, 2200]
+NESTED_GRID = [3200, 2800]
+NESTED_WORDS = 6
+
+
+def table_nested_pages() -> Doc:
+    letters = "abcdeghkn"
+
+    def inner(n: int, heights: list[int], *, props: dict[int, str] | None = None,
+              header: bool = False, borders: str = SIX_LINES,
+              notes: dict[int, int] | None = None) -> str:
+        """A table of rows of heights lines; notes gives the footnote of a row."""
+        rows, at = [], 1
+        if header:
+            rows.append(Row((para(run(f"C{n:02d} inner head a")), para(run("inner head b"))),
+                            "<w:tblHeader/>"))
+        for r, height in enumerate(heights, 1):
+            count = NESTED_WORDS * height
+            rows.append(Row((para(run(numbered_words(letters[n - 1], at, count))),
+                             para(run(f"C{n:02d} inner row {r}")
+                                  + (note_reference(notes[r]) if r in (notes or {}) else ""))),
+                            (props or {}).get(r, "")))
+            at += count
+        return propertied_table(table_props(measure("tblW", sum(NESTED_GRID)), borders, FIXED),
+                                rows, NESTED_GRID)
+
+    def outer(n: int, above: int, nested: str, *, props: str = "", header: bool = False) -> str:
+        """The outer table under above lines of the page."""
+        rows = [Row((para(run(f"C{n:02d} above the inner table")) + nested
+                     + para(run(f"C{n:02d} below the inner table")),
+                     para(run(f"C{n:02d} beside it"))), props)]
+        if header:
+            rows.insert(0, Row((para(run(f"C{n:02d} outer head a")), para(run("outer head b"))),
+                               "<w:tblHeader/>"))
+        return (lines_above(n, above)
+                + propertied_table(table_props(measure("tblW", sum(NESTED_OUTER)), SIX_LINES,
+                                               FIXED), rows, NESTED_OUTER)
+                + para(run(f"C{n:02d} the line after the table")))
+
+    def side_by_side(n: int) -> str:
+        """Two inner tables of one column, rows of 1 line beside rows of 3."""
+        def one(first: int, height: int, count: int) -> str:
+            rows = [Row((para(run(numbered_words(letters[n - 1], first + 7 * height * r,
+                                                 7 * height))),)) for r in range(count)]
+            return propertied_table(table_props(measure("tblW", 3800), SIX_LINES, FIXED), rows,
+                                    [3800])
+        cells = tuple(para(run(f"C{n:02d} above table {side}")) + table_
+                      + para(run(f"C{n:02d} below table {side}"))
+                      for side, table_ in (("a", one(1, 1, 12)), ("b", one(201, 3, 4))))
+        return (lines_above(n, 13)
+                + propertied_table(table_props(measure("tblW", 8800), SIX_LINES, FIXED),
+                                   [Row(cells)], [4400, 4400])
+                + para(run(f"C{n:02d} the line after the table")))
+
+    cant_split = "<w:cantSplit/>"
+    cases = [
+        ("the cut in the inner table's row 2 of 6 lines", outer(1, 13, inner(1, [2, 6, 2]))),
+        ("as case 01, w:cantSplit in that row",
+         outer(2, 13, inner(2, [2, 6, 2], props={2: cant_split}))),
+        ("a header row in the inner table, the cut between its rows",
+         outer(3, 13, inner(3, [2] * 7, header=True))),
+        ("as case 03, a header row in the outer table too",
+         outer(4, 12, inner(4, [2] * 7, header=True), header=True)),
+        ("two inner tables in one row, their rows of 1 and of 3 lines", side_by_side(5)),
+        ("w:cantSplit in the outer row, the inner table of 8 rows",
+         outer(6, 13, inner(6, [1] * 8), props=cant_split)),
+        ("footnotes of rows 2 and 9 of the inner table",
+         outer(7, 10, inner(7, [1] * 12, notes={2: 1, 9: 2}))),
+        ("the inner table with lines between its rows only",
+         outer(8, 12, inner(8, [2] * 7, borders=side_lines("tblBorders", "insideH")))),
+        ("the inner table with lines on its four sides only",
+         outer(9, 12, inner(9, [2] * 7, borders=side_lines("tblBorders", FOUR_SIDES)))),
+    ]
+    own = section(**TWENTY_LINES)
+    return exact_14_doc(
+        "E-table-nested-pages",
+        "How Word cuts a table in a table's cell at the foot of the page: inside a row of 6 "
+        "lines, with and without w:cantSplit; whether its header row is repeated, without and "
+        "with one in the outer table; two such tables side by side with rows of 1 and 3 lines; "
+        "in an outer row with w:cantSplit; where the footnotes of its rows stand; and which "
+        "lines it has at the cut when it has only those between its rows or only the outer "
+        "ones; pages of 20 lines",
+        cases_in_sections(cases, own) + para(run("End of the document.")),
+        footnotes=tuple(note(run(f" C07 the note of inner row {r}"), space=EXACT_12,
+                             widow_control=False) for r in (2, 9)),
+        last_section=own,
+    )
+
+
+# E-anchor-cells: a table of 2 by 2 cells of 200 pt and a grey picture of 60 x 40 pt.
+CELLS_GRID = [4000, 4000]
+CELL_PICTURE = ("image1.png", grey_png(120, 80))
+CELL_PICTURE_SIZE = (60, 40)
+
+
+def anchor_cells() -> Doc:
+    letters = "frtjbdghknpquCELMSmZ"
+    ids = itertools.count(1)
+
+    def picture(across: tuple[str, float | str] = ("column", 0),
+                down: tuple[str, float | str] = ("paragraph", 0),
+                size: tuple[float, float] = CELL_PICTURE_SIZE, wrap: str = wrap_square(),
+                **options) -> str:
+        return floating_picture(next(ids), size, across, down, wrap=wrap, **options)
+
+    def table(n: int, anchor: str, *, column: int = 0, count: int = 45, tail: str = "") -> str:
+        """The table with anchor, a run, first in the cell of row 1 and this column; count
+        words in that cell and as many in the one beside it, then tail."""
+        cells = [para(run(numbered_words(letters[n - 1], first, count))) for first in (1, 201)]
+        cells[column] = para(anchor + run(numbered_words(
+            letters[n - 1], 1 + 200 * column, count))) + tail
+        return propertied_table(
+            table_props(measure("tblW", sum(CELLS_GRID)), SIX_LINES, FIXED),
+            [Row(tuple(cells)), Row((para(run(f"C{n:02d} row 2, cell 1")),
+                                     para(run(f"C{n:02d} row 2, cell 2"))))], CELLS_GRID)
+
+    def case(n: int, table_xml: str, above: int = 3) -> str:
+        return (lines_above(n, above) + table_xml
+                + para(run(f"C{n:02d} the line after the table")))
+
+    def placed(n: int, across: tuple[str, float | str],
+               down: tuple[str, float | str] = ("paragraph", 14)) -> str:
+        """In the second cell, not wrapped."""
+        return case(n, table(n, picture(across, down, wrap="<wp:wrapNone/>"), column=1))
+
+    def cut(n: int, anchored: int) -> str:
+        """A row of three paragraphs of 40 words, the picture anchored in one of them."""
+        def paragraph(k: int) -> str:
+            words = run(numbered_words(letters[n - 1], 1 + 40 * k, 40))
+            return para((picture() if k == anchored else "") + words)
+        rows = [Row(("".join(map(paragraph, range(3))), para(run(f"C{n:02d} row 1, cell 2")))),
+                Row((para(run(f"C{n:02d} row 2, cell 1")), para(run(f"C{n:02d} row 2, cell 2"))))]
+        return case(n, propertied_table(
+            table_props(measure("tblW", sum(CELLS_GRID)), SIX_LINES, FIXED), rows, CELLS_GRID),
+            above=10)
+
+    box = shape_run(anchored_drawing(
+        next(ids), *CELL_PICTURE_SIZE, wps_shape(*CELL_PICTURE_SIZE, para(run("Box")),
+                                                 insets=(4, 4, 4, 4)),
+        across=("column", 0), down=("paragraph", 0), wrap=wrap_square()))
+    floated = anchored_table("C19", FROM_TEXT + ' w:vertAnchor="text" w:tblpX="1" w:tblpY="1"',
+                             wide=1600)
+    in_table = Row((floated + para(run(numbered_words(letters[18], 1, 45))),
+                    para(run(numbered_words(letters[18], 201, 45)))))
+    cases = [
+        ("wrapped square at the left of a cell, 45 words", case(1, table(1, picture()))),
+        ("as case 01, the picture 70 pt down", case(2, table(2, picture(down=("paragraph", 70))))),
+        ("as case 01, the picture 60 x 120 pt, 4 words",
+         case(3, table(3, picture(size=(60, 120)), count=4))),
+        ("wrapped top and bottom", case(4, table(4, picture(wrap=TOP_AND_BOTTOM)))),
+        ("not wrapped, 170 pt across and 20 pt down, past the cell's edges, 4 words",
+         case(5, table(5, picture(("column", 170), ("paragraph", 20), wrap="<wp:wrapNone/>"),
+                       count=4))),
+        ("in cell 2, not wrapped, 20 pt across from margin", placed(6, ("margin", 20))),
+        ("in cell 2, not wrapped, 20 pt across from page", placed(7, ("page", 20))),
+        ("in cell 2, not wrapped, 30 pt down from margin",
+         placed(8, ("column", 20), ("margin", 30))),
+        ("in cell 2, not wrapped, 30 pt down from page", placed(9, ("column", 20), ("page", 30))),
+        ("in cell 2, not wrapped, aligned right to column", placed(10, ("column", "right"))),
+        ("in cell 2, not wrapped, aligned center to column", placed(11, ("column", "center"))),
+        ("in cell 2, not wrapped, aligned right to margin", placed(12, ("margin", "right"))),
+        ("in cell 2, not wrapped, aligned center to margin", placed(13, ("margin", "center"))),
+        ('as case 01, layoutInCell="0"', case(14, table(14, picture(layout_in_cell=False)))),
+        ("as case 01, a text box of 60 x 40 pt", case(15, table(15, box))),
+        ("a row cut between pages, the anchor above the cut", cut(16, 0)),
+        ("a row cut between pages, the anchor below the cut", cut(17, 2)),
+        ("as case 01, the table in a footnote",
+         para(run("C18 the line with the reference") + note_reference(1))),
+        ("a floating table of 80 x 60 pt at the left of a cell",
+         case(19, propertied_table(
+             table_props(measure("tblW", sum(CELLS_GRID)), SIX_LINES, FIXED),
+             [in_table, Row((para(run("C19 row 2, cell 1")), para(run("C19 row 2, cell 2"))))],
+             CELLS_GRID))),
+        ("as case 01, the table in the header", para(run("C20 the text"))),
+    ]
+    # The case of the header last, since later sections would take its header over.
+    own = section(**TWENTY_LINES)
+    body = "".join(ending_section(para(run(f"Case {n:02d}: {label}")) + content, own)
+                   for n, (label, content) in enumerate(cases[:-1], 1))
+    header = header_part("header1.xml", para(run("C20 the header above the table"))
+                         + table(20, picture()) + para(run("C20 the header below the table")))
+    return exact_14_doc(
+        "E-anchor-cells",
+        "Floating objects in a cell of a table of 2 by 2 cells of 200 pt: a picture of 60 x 40 pt "
+        "wrapped square beside the cell's text and reaching below it, one of 60 x 120 pt, wrapped "
+        "top and bottom, and past the cell's edges; placed 20 pt across from and 30 pt down from "
+        "the margin and the page, and aligned right and centred to the column and the margin; "
+        "with layoutInCell 0; a text box; a picture in a row cut between pages, in a footnote "
+        "and in a header; and a floating table: where each stands, how high the row is and which "
+        "text goes around it",
+        body + para(run(f"Case {len(cases):02d}: {cases[-1][0]}")) + cases[-1][1]
+        + para(run("End of the document.")),
+        media=(CELL_PICTURE,),
+        headers=(header,),
+        footnotes=(note(run(" C18 the note above the table"), space=EXACT_12, widow_control=False)
+                   + table(18, picture())
+                   + para(run("C18 the note below the table"), p_style="FootnoteText",
+                          space=EXACT_12, widow_control=False),),
+        last_section=section(refs=HEADER_REFS[:1], **TWENTY_LINES),
     )
 
 
