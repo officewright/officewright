@@ -691,32 +691,34 @@ fn field_past_first_page(layout: &ParagraphLayout, first: Option<&Page>, index: 
     let on_first = first
         .and_then(|page| page.fragments.iter().rev().find(|f| f.paragraph == index))
         .map_or(0, |fragment| fragment.lines.end);
-    if on_first >= layout.lines.len() {
-        return false;
-    }
-    // Lines hold the drawn text in order: a field that starts where the first page's
-    // text ends, or later, is on a later page.
-    let first_end = layout
-        .lines
-        .iter()
-        .take(on_first)
-        .flat_map(|line| &line.pieces)
-        .filter_map(|piece| match &piece.kind {
-            PieceKind::Text { text, .. } => Some(text.end),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
-    if layout
+    last_page_field(layout).is_some_and(|line| line >= on_first)
+}
+
+/// The last line of `layout` in which a `PAGE` field shows text: one of its text, or one of
+/// a text box it shows, which is where the object that shows the box is.
+fn last_page_field(layout: &ParagraphLayout) -> Option<usize> {
+    let shows = |fields: &[Range<usize>]| fields.iter().any(|field| !field.is_empty());
+    // Lines hold the drawn text in order: a field starts in the first line whose text ends
+    // after its start.
+    let in_text = layout
         .itemized
         .page_fields
         .iter()
-        .any(|field| !field.is_empty() && field.start >= first_end)
-    {
-        return true;
-    }
-    let shows = |fields: &[Range<usize>]| fields.iter().any(|field| !field.is_empty());
-    let mut boxed = layout
+        .filter(|field| !field.is_empty())
+        .map(|field| field.start)
+        .max()
+        .map(|start| {
+            layout
+                .lines
+                .iter()
+                .position(|line| {
+                    line.pieces.iter().any(
+                        |piece| matches!(&piece.kind, PieceKind::Text { text, .. } if text.end > start),
+                    )
+                })
+                .unwrap_or(layout.lines.len().saturating_sub(1))
+        });
+    let boxes: HashSet<usize> = layout
         .boxes
         .iter()
         .filter(|laid| {
@@ -724,23 +726,17 @@ fn field_past_first_page(layout: &ParagraphLayout, first: Option<&Page>, index: 
                 .iter()
                 .any(|(_, inner, _)| shows(&inner.itemized.page_fields))
         })
-        .peekable();
-    if boxed.peek().is_none() {
-        return false;
-    }
-    // The objects of the later lines, once, so that the check takes time in proportion to
-    // the pieces and the boxes.
-    let later: HashSet<usize> = layout
-        .lines
-        .iter()
-        .skip(on_first)
-        .flat_map(|line| &line.pieces)
-        .filter_map(|piece| match piece.kind {
-            PieceKind::Object { item, .. } => Some(item),
-            _ => None,
-        })
+        .map(|laid| laid.item)
         .collect();
-    boxed.any(|laid| later.contains(&laid.item))
+    if boxes.is_empty() {
+        return in_text;
+    }
+    let in_box = layout.lines.iter().rposition(|line| {
+        line.pieces.iter().any(
+            |piece| matches!(piece.kind, PieceKind::Object { item, .. } if boxes.contains(&item)),
+        )
+    });
+    in_text.max(in_box)
 }
 
 /// Whether `paragraph` has a `PAGE` field, whose value depends on the page it lands on: in
@@ -1025,6 +1021,13 @@ struct Repeats {
     too_tall: bool,
 }
 
+/// Whether a cell of `rows` has a `PAGE` field, at any depth of tables.
+fn rows_have_page_field(rows: &[Row]) -> bool {
+    rows.iter()
+        .flat_map(|row| row.cells())
+        .any(|cell| field_kinds(cell.blocks(), 0).0)
+}
+
 /// Header rows laid out: each band, the height of all with the border below the last,
 /// and what drawing them costs by [`drawn`].
 struct LaidHeader {
@@ -1037,10 +1040,7 @@ impl Repeats {
     /// For the header rows `rows` of a table.
     fn new(rows: &[Row]) -> Self {
         Self {
-            page_field: rows
-                .iter()
-                .flat_map(|row| row.cells())
-                .any(|cell| field_kinds(cell.blocks(), 0).0),
+            page_field: rows_have_page_field(rows),
             laid: None,
             cut: false,
             too_tall: false,

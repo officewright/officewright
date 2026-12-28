@@ -1409,34 +1409,62 @@ fn footnotes_beneath_the_text_of_a_column_are_so_as_its_section_says() {
 
 #[test]
 fn a_page_number_in_a_footnote_that_goes_on_to_another_page_is_reported() {
-    // A note of `words` words and the number of its page, in lines of four words: six lines of
-    // it are below its line, seven in the second column, and what is left is on page 2.
-    let case = |count: usize, number: bool| {
+    // A note of a paragraph of `before` words, the number of its page, if it has one, and
+    // `after` words, in lines of four words; or with the number in a table between them. Six
+    // lines of it are below its line, seven in the second column, and what is left is on
+    // page 2 and those after it.
+    let case = |before: usize, number: Option<bool>, after: usize, columns: Columns| {
         let document = document(|style, document| {
-            let mut inlines = vec![words(count, style)];
-            if number {
-                inlines.push(Inline::Field(Field::new(FieldKind::Page, style)));
-            }
-            let note = document.add_note(Note::new(
-                NoteKind::Footnote,
-                [paragraph(style, inlines, exact())],
-            ));
+            let field = || Inline::Field(Field::new(FieldKind::Page, style));
+            let blocks = match number {
+                Some(true) => {
+                    let cell =
+                        Cell::default().with_blocks([paragraph(style, vec![field()], exact())]);
+                    let table = Table::default()
+                        .with_grid([Pt(100.0)])
+                        .with_rows([Row::default().with_cells([cell])]);
+                    vec![
+                        paragraph(style, vec![words(before, style)], exact()),
+                        table.into(),
+                        paragraph(style, vec![words(after, style)], exact()),
+                    ]
+                }
+                in_text => {
+                    let mut inlines = vec![words(before, style)];
+                    if in_text.is_some() {
+                        inlines.extend([Inline::text(" ", style), field()]);
+                    }
+                    inlines.extend([Inline::text(" ", style), words(after, style)]);
+                    vec![paragraph(style, inlines, exact())]
+                }
+            };
+            let note = document.add_note(Note::new(NoteKind::Footnote, blocks));
             vec![
                 Section::new(setup())
-                    .with_columns(two())
+                    .with_columns(columns)
                     .with_blocks(vec![referencing(style, note)]),
             ]
         });
-        let (laid, messages) = lay(&document);
+        let (laid, messages) = lay_unchecked(&document);
         let reported = messages
             .iter()
             .any(|m| m.contains("a page number in a footnote"));
         (laid.pages.len(), reported)
     };
-    assert_eq!(case(80, true), (2, true));
-    assert_eq!(case(80, false), (2, false));
+    // In the part on page 2, in its text or in a table.
+    assert_eq!(case(76, Some(false), 4, two()), (2, true));
+    assert_eq!(case(60, Some(true), 4, two()), (2, true));
+    assert_eq!(case(76, None, 4, two()), (2, false));
+    // In the part on its first page, in either column, it is that page's, however many the
+    // note goes on to.
+    assert_eq!(case(8, Some(false), 70, two()), (2, false));
+    assert_eq!(case(8, Some(true), 70, two()), (2, false));
+    assert!(!case(40, Some(false), 100, two()).1);
     // Over the columns of one page alone, the number is that page's.
-    assert_eq!(case(40, true), (1, false));
+    assert_eq!(case(40, Some(false), 0, two()), (1, false));
+    // The same in one column, of lines of eight words, six on its page.
+    assert_eq!(case(8, Some(false), 70, Columns::default()), (2, false));
+    assert_eq!(case(76, Some(false), 4, Columns::default()), (2, true));
 }
 
 #[test]

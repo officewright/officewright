@@ -75,8 +75,8 @@ use officewright_core::Pt;
 
 use super::columns::{MAX_COLUMN_LAID, NOTE_LAID_SHARE};
 use super::{
-    Area, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, layout_cost, page_box,
-    report_list_formats, space_laid_above, stack_space, trailing_space,
+    Area, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, last_page_field,
+    layout_cost, page_box, report_list_formats, space_laid_above, stack_space, trailing_space,
 };
 use crate::display::{DisplayItem, Float, PageBox, Painting, Point};
 use crate::error::Result;
@@ -121,13 +121,13 @@ pub(super) struct At {
 /// `width`: its paragraphs and tables, each with its top from the top of the first, and the
 /// height from the top of the first to the bottom of the last. Of a footnote also what
 /// laying it out costs, by `layout_cost`, and where it has a `PAGE` field, the number of the
-/// page it was laid out for.
+/// page it was laid out for and the place of the last such field.
 pub(super) struct NoteLayout<'d> {
     parts: Vec<(Flowed<'d>, FramePart, f64)>,
     height: f64,
     width: f64,
     cost: usize,
-    number: Option<u32>,
+    number: Option<(u32, At)>,
 }
 
 impl<'d> NoteLayout<'d> {
@@ -236,6 +236,30 @@ impl<'d> NoteLayout<'d> {
             },
             exact,
         )
+    }
+
+    /// The last line or table that shows a `PAGE` field.
+    fn last_number(&self) -> Option<At> {
+        let parts = self.parts.iter().enumerate().rev();
+        parts
+            .filter_map(|(part, (flowed, laid, _))| {
+                let line = match (laid, &flowed.content) {
+                    (FramePart::Paragraph(layout, _), _) => last_page_field(layout),
+                    (_, Content::Table(table, _)) => {
+                        super::rows_have_page_field(table.rows()).then_some(0)
+                    }
+                    _ => None,
+                };
+                line.map(|line| At { part, line })
+            })
+            .next()
+    }
+
+    /// Whether what goes on from `from` to the page numbered `page` shows the number of
+    /// another page.
+    fn shows_other_page(&self, from: At, page: u32) -> bool {
+        self.number
+            .is_some_and(|(laid_for, last)| laid_for != page && last >= from)
     }
 
     /// The place one line of a paragraph past `from`, or past the table it starts.
@@ -1292,7 +1316,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 rest.layout = laid;
                 rest.from = from;
             }
-            if rest.layout.number.is_some_and(|page| page != number) {
+            if rest.layout.shows_other_page(rest.from, number) {
                 self.fonts.report_once(
                     ReportKind::FeatureUnsupported,
                     &note_location(rest.note),
@@ -1371,7 +1395,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     && laid
                         .number
                         .zip(page)
-                        .is_none_or(|(laid_for, page)| laid_for == page)
+                        .is_none_or(|((laid_for, _), page)| laid_for == page)
             })
             .map(Rc::clone))
     }
@@ -1392,7 +1416,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         location.push(Step::Field("blocks"));
         let mut laid = self.lay_out_note(blocks, location, section, Some(note))?;
         laid.cost = layout_cost(self.document, blocks);
-        laid.number = super::field_kinds(blocks, 0).0.then_some(page);
+        laid.number = laid.last_number().map(|last| (page, last));
         let laid = Rc::new(laid);
         self.note_layouts
             .entry(note)
