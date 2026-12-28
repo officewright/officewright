@@ -14964,6 +14964,27 @@ class RuleCellWidth(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)))
         self.assertEqual(compat(doc), ([], 15))
 
+    def test_the_forms_pages_show_no_cases_of_the_header(self):
+        """A section without header references takes over those of the one before it, so the
+        sections of the forms name a header of their own, which is empty."""
+        doc = doc_named("E-rule-cell-width")
+        _, children = b19_paragraphs(doc)
+        (end,) = [i for i, c in enumerate(children)
+                  if b14_text(c) == "The page of the header's cases ends here."]
+        sections = [sect for c in children[end + 1:] for sect in (
+            [c] if c.tag == f"{W}sectPr" else c.findall(f"{W}pPr/{W}sectPr"))]
+        shown, taken = [], [("default", "rIdheader1")]
+        for sect in sections:
+            refs = [(ref.get(f"{W}type"), ref.get(f"{REL_ID}id"))
+                    for ref in sect.findall(f"{W}headerReference")]
+            taken = refs or taken
+            shown.append(taken)
+            self.assertIsNone(sect.find(f"{W}titlePg"))
+        self.assertEqual(shown, [[("default", "rIdheader2")]] * 2)
+        header = doc_part(doc, "word/header2.xml")
+        self.assertEqual("".join(header.itertext()).strip(), "")
+        self.assertEqual([e.tag for e in header], [f"{W}p"])
+
     def test_answers_differ(self):
         """The widths Word may take for each rule are clearly apart, in points."""
         doc, found, last = self.forms()
