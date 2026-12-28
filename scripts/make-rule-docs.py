@@ -506,6 +506,8 @@ class Doc:
     # The font of every slot of the theme part (major and minor, Latin and complex script),
     # when not those of THEME_FONTS.
     theme_font: str = ""
+    # The Latin fonts of the theme's major and minor collection, when not THEME_FONTS'.
+    theme_latin_fonts: tuple[str, str] | None = None
     # The fonts the document embeds (EmbeddedFont, ECMA-376 Part 1, §17.8), each in a font
     # part of its own that the font table names; with any, settings.xml turns on
     # w:embedTrueTypeFonts.
@@ -13997,6 +13999,55 @@ def missing_font_cases() -> list[tuple[str, str | None, str | None, str]]:
     return cases
 
 
+# What decides between Calibri and Times New Roman for a missing font (#906). In
+# E-missing-fonts Word draws a font with w:family auto and w:pitch default in Calibri; in
+# business/contract-hhs-teaming-agreement it draws Helvetica Neue, with the same entry, in
+# Times New Roman. That document differs in the font's name, the theme (Calibri and Cambria,
+# none in E-missing-fonts), the default font (Arial, not Calibri) and the mode (14, not 15).
+MISSING_THEMES = {
+    # The end of the document's name: the theme's major and minor font, the default font.
+    "bare": (None, "Calibri"),
+    "bare-georgia": (None, "Georgia"),
+    "theme": (("Calibri", "Cambria"), "Calibri"),
+    "theme-arial": (("Calibri", "Cambria"), "Arial"),
+    "theme-georgia": (("Georgia", "Verdana"), "Calibri"),
+}
+
+
+def missing_fonts_by_theme(which: str, mode: int) -> Doc:
+    theme, default = MISSING_THEMES[which]
+    plain = font_entry("auto", "default", sig=False)
+    cases = [
+        (f"{said_of('auto', 'default')}, no w:sig", "Absent Face A", plain),
+        ("the same entry", "Helvetica Neue", plain),
+        ("the same entry", "Noto Sans Symbols", plain),
+        ("the same entry with w:sig", "Absent Face B", font_entry("auto", "default")),
+        (said_of("swiss", "variable"), "Absent Face C", font_entry("swiss")),
+        (said_of("roman", "variable"), "Absent Face D", font_entry("roman")),
+        ("no entry in the font table", "Absent Face E", None),
+        ("no entry in the font table", "Noto Sans Display", None),
+        (f"w:altName \"Calibri\", {said_of('auto', 'default')}", "Absent Face F",
+         font_entry("auto", "default", alt="Calibri")),
+    ]
+    body = "".join(labelled_case(n, f'"{name}", {said}') + para(run(MISSING_SAMPLE, name))
+                   for n, (said, name, _) in enumerate(cases, 1))
+    said_theme = f"a theme of {theme[0]} and {theme[1]}" if theme else "no theme part"
+    return Doc(
+        f"E-missing-fonts-{which}{'' if mode == 15 else f'-{mode}'}",
+        f"The font Word takes for a missing one in a document with {said_theme} and {default} "
+        "as the default font: Helvetica Neue, Noto Sans Symbols and invented names with the "
+        "same font table entry, and names without an entry; in compatibility mode "
+        f"{mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        theme=theme is not None,
+        theme_latin_fonts=theme,
+        run_default_fonts=" ".join(f'w:{slot}="{default}"'
+                                   for slot in ("ascii", "hAnsi", "eastAsia", "cs")),
+        font_entries=tuple((name, entry) for _, name, entry in cases),
+    )
+
+
 def missing_fonts() -> Doc:
     body, entries = "", []
     for n, (said, name, entry, sample) in enumerate(missing_font_cases(), 1):
@@ -14755,6 +14806,7 @@ def documents() -> list[Doc]:
         picture_turned(15),
         picture_turned(14),
         missing_fonts(),
+        *(missing_fonts_by_theme(which, mode) for which in MISSING_THEMES for mode in (15, 14)),
         label_picture_line(15),
         label_picture_line(14),
         line_multiple_picture(12),
@@ -15360,12 +15412,15 @@ A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 
 
 def theme_xml(overrides: tuple[tuple[str, str], ...] = (),
-              scripts: tuple[tuple[str, str], ...] = (), font: str = "") -> str:
+              scripts: tuple[tuple[str, str], ...] = (), font: str = "",
+              latin_fonts: tuple[str, str] | None = None) -> str:
     """A theme of this repository: the colours and fonts of THEME_COLORS and THEME_FONTS,
     but for the RGB colours of overrides, the fonts of scripts (Doc.theme_scripts) after
     them in each collection, as CT_FontCollection orders them, and, when font is given,
-    that font in every Latin and complex script slot, and the smallest format scheme the
-    schema allows (three styles in each list)."""
+    that font in every Latin and complex script slot, or latin_fonts in the Latin slots of the
+    major and the minor collection, and the smallest format scheme the schema allows (three
+    styles in each list)."""
+    latin_of = dict(zip(("major", "minor"), latin_fonts or ())) or THEME_FONTS
     scheme = dict(THEME_COLORS)
     scheme.update((name, f'<a:srgbClr val="{rgb}"/>') for name, rgb in overrides)
     colors = "".join(f"<a:{name}>{color}</a:{name}>" for name, color in scheme.items())
@@ -15373,7 +15428,7 @@ def theme_xml(overrides: tuple[tuple[str, str], ...] = (),
                            for script, typeface in scripts)
 
     def collection(kind: str) -> str:
-        latin = attr(font or THEME_FONTS[kind])
+        latin = attr(font or latin_of[kind])
         return (
             f'<a:{kind}Font><a:latin typeface="{latin}"/><a:ea typeface="{THEME_FONTS["ea"]}"/>'
             f'<a:cs typeface="{attr(font or THEME_FONTS["cs"])}"/>{supplemental}</a:{kind}Font>'
@@ -15648,7 +15703,8 @@ def parts(doc: Doc) -> list[tuple[str, bytes]]:
     if numbering:
         result.append(("word/numbering.xml", xml_part(numbering)))
     if doc.theme:
-        theme = theme_xml(doc.theme_overrides, doc.theme_scripts, doc.theme_font)
+        theme = theme_xml(doc.theme_overrides, doc.theme_scripts, doc.theme_font,
+                          doc.theme_latin_fonts)
         result.append(("word/theme/theme1.xml", xml_part(theme)))
     for name, root in doc.headers:
         result.append((f"word/{name}", xml_part(root)))
