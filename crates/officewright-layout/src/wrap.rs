@@ -273,7 +273,8 @@ impl Exclusion {
         use crate::ir::{CompatMode, DocumentSettings};
 
         let settings = DocumentSettings::default().with_compat_mode(CompatMode::Word2013);
-        Self::within(&Document::new(settings), object, at, MAX_OUTLINE_POINTS)
+        let document = Document::new(settings);
+        Self::within(&document, object, (object.size(), at), MAX_OUTLINE_POINTS)
     }
 
     /// How far what this object keeps text out of reaches past its frame of `size`, the top left
@@ -310,7 +311,7 @@ impl Exclusion {
     pub(crate) fn within(
         document: &Document,
         object: &AnchoredObject,
-        (x, y): (f64, f64),
+        (size, (x, y)): (Size, (f64, f64)),
         points: usize,
     ) -> Option<Self> {
         let side = match object.wrap() {
@@ -318,11 +319,11 @@ impl Exclusion {
             Wrap::TopAndBottom => None,
             Wrap::Square | Wrap::Tight | Wrap::Through => Some(object.wrap_side()),
         };
-        let (size, distances) = (object.size(), object.distances());
+        let distances = object.distances();
         let effects = room_past_frame(document, (object.content(), size), object.effect_extent());
         let (width, height) = (size.width().0, size.height().0);
-        if let Some(outline) =
-            outline(document, object, (x, y)).filter(|outline| outline.points.len() <= points)
+        if let Some(outline) = outline(document, object, (size, (x, y)))
+            .filter(|outline| outline.points.len() <= points)
         {
             let (left, above, right, below) = outline.distances;
             let (mut top, mut bottom, mut start, mut end) = (
@@ -480,14 +481,14 @@ impl Exclusion {
     }
 }
 
-/// The outline of `object` of `document`, the top left corner of its frame at `at`, that text
-/// goes around: its wrap polygon over its frame, turned as a picture is drawn turned
+/// The outline of `object` of `document`, the top left corner of its frame of `size` at `at`,
+/// that text goes around: its wrap polygon over its frame, turned as a picture is drawn turned
 /// ([`rotation`]) about the middle of that, for an object wrapped tight or through whose polygon
 /// has three points at least and [`MAX_OUTLINE_POINTS`] at most.
 pub(crate) fn outline(
     document: &Document,
     object: &AnchoredObject,
-    (x, y): (f64, f64),
+    (size, (x, y)): (Size, (f64, f64)),
 ) -> Option<Outline> {
     let through = match object.wrap() {
         Wrap::Tight => false,
@@ -498,7 +499,7 @@ pub(crate) fn outline(
     if polygon.len() < 3 || polygon.len() > MAX_OUTLINE_POINTS {
         return None;
     }
-    let (width, height) = (object.size().width().0, object.size().height().0);
+    let (width, height) = (size.width().0, size.height().0);
     let distances = object.distances();
     let (sin, cos) = rotation(document, object.content()).to_radians().sin_cos();
     let (middle_x, middle_y) = (x + width / 2.0, y + height / 2.0);
@@ -989,7 +990,8 @@ mod tests {
                     .with_bottom(Pt(4.0)),
             );
             let at = (100.0, 200.0);
-            Exclusion::within(&document, &object, at, MAX_OUTLINE_POINTS).expect("wraps")
+            let frame = (object.size(), at);
+            Exclusion::within(&document, &object, frame, MAX_OUTLINE_POINTS).expect("wraps")
         };
         // The slanted sides of a triangle turned by 30 degrees: its left side leans right as it
         // goes up, and its point is lower.

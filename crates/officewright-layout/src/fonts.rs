@@ -40,7 +40,9 @@ pub(crate) struct Choice {
     /// own typographic ascent
     /// ([`Resolution::typographic_ascent`](officewright_font::Resolution::typographic_ascent)).
     pub(crate) typographic_ascent: bool,
-    /// The text is that of an East Asian font the layout lacks.
+    /// The text is that of an East Asian font the layout lacks: on lines as `line_height` says
+    /// where that font's are known, and on the common line of such fonts ([`Cell::line`])
+    /// where they are not.
     pub(crate) cell: Option<Cell>,
     /// How high its lines are and where their baseline is, where the face stands in for a
     /// font whose line height is known
@@ -62,6 +64,28 @@ impl Choice {
             cell: None,
             line_height: None,
         }
+    }
+
+    /// This choice for text of the font of `asked`, which this one draws in `cell`: on the
+    /// lines of that font where it is an East Asian one the layout lacks, and on the common
+    /// line of such fonts where it is another, whose East Asian text Word draws in a font of
+    /// its own choice. That a character the East Asian font lacks in Word is on that font's
+    /// lines too is a hypothesis.
+    pub(crate) fn in_cell(self, cell: Option<Cell>, asked: Self) -> Self {
+        let line_height = match cell {
+            None => self.line_height,
+            Some(_) => asked.line_height.filter(|_| asked.cell.is_some()),
+        };
+        Self {
+            cell,
+            line_height,
+            ..self
+        }
+    }
+
+    /// Whether the text is on the common line of East Asian fonts ([`Cell::line`]).
+    pub(crate) fn on_common_line(self) -> bool {
+        self.cell.is_some() && self.line_height.is_none()
     }
 }
 
@@ -200,8 +224,8 @@ fn installed(resolution: &Resolution) -> bool {
 }
 
 /// Whether `resolution` is for an East Asian font, as the font table `described` says, that is
-/// not there: its text has the common line of such fonts ([`Cell::line`]), which the report
-/// then names.
+/// not there and whose lines are not known: its text has the common line of such fonts
+/// ([`Cell::line`]), which the report then names.
 ///
 /// A font is there when the book has one of its name, a variable font with a named instance
 /// of that name, or its metric-compatible twin, and so is one whose other name in the font
@@ -407,13 +431,16 @@ impl<'a> Fonts<'a> {
     /// The choice for `family` that `resolution` makes.
     fn chosen(&mut self, family: &str, resolution: &Resolution) -> Choice {
         let line_height = resolution.line_height().and_then(|height| {
-            let face = self.face(resolution.face()?)?;
-            StandInLine::new(face.face(), height, resolution.line_baseline())
+            let face = resolution.face().and_then(|face| self.face(face));
+            let face = face.as_ref().map(|shaping| shaping.face());
+            StandInLine::new(face, height, resolution.line_baseline())
         });
         // The font of the document's other name for the family, or a substitute for that.
         let by_other_name = resolution.alternative().is_some();
         let choice = Choice {
-            cell: missing_east_asian(&self.described, resolution).then_some(Cell::Drawn),
+            cell: (missing_east_asian(&self.described, resolution)
+                || resolution.line_is_east_asian())
+            .then_some(Cell::Drawn),
             line_height,
             ..Choice::of(resolution)
         };
@@ -1128,6 +1155,20 @@ mod tests {
     }
 
     #[test]
+    fn text_keeps_its_measured_lines_where_the_file_of_the_stand_in_cannot_be_read() {
+        let book = families(&["Liberation Sans", "Liberation Serif"]);
+        let mut fonts = Fonts::new(&book);
+        for (id, _) in book.faces() {
+            fonts.faces.insert(id, None);
+        }
+        for family in ["Malgun Gothic", "Georgia"] {
+            let choice = fonts.choose(family, false, false);
+            assert!(choice.line_height.is_some(), "{family}: {choice:?}");
+            assert!(!choice.on_common_line(), "{family}: {choice:?}");
+        }
+    }
+
+    #[test]
     fn the_report_names_the_fonts_whose_line_a_missing_east_asian_font_has() {
         let book = families(&["Liberation Sans", "Liberation Serif", "Installed Song"]);
         let mut document = Document::default();
@@ -1171,8 +1212,9 @@ mod tests {
                  bold, on lines as high as those of \"SimSun\" and \"MS Gothic\", with the same \
                  baseline",
                 "\"Georgia\" → \"Liberation Serif\" (fallback; metric-compatible substitute \
-                 \"Gelasio\" is not installed), on lines as high as those of \"Georgia\", with the \
-                 same baseline",
+                 \"Gelasio\" is not installed), \
+                 the text it draws on lines as high as those of \"Georgia\", with the same \
+                 baseline",
                 "\"Times New Roman\" → \"Liberation Serif\" (metric-compatible substitute)",
                 "\"InstalledSong\" → \"Installed Song\" (no family of that name; matched by \
                  PostScript name)",

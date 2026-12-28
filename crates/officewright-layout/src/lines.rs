@@ -24,6 +24,7 @@ use crate::itemize::{
     InlinePath, Item, Itemized, TextRun, drawn_size, report_shaped, request, text_metrics,
 };
 use crate::metrics::LineMetrics;
+use crate::paragraph::{BoxLayout, frame_size};
 use crate::report::{Location, ReportKind};
 use crate::shape::{ShapedRun, Shaper, ShapingFace};
 use crate::tabs::{Stop, TabStops};
@@ -482,6 +483,9 @@ pub(crate) struct Input<'p> {
     pub(crate) cell: bool,
     /// The floating objects its lines go around, if any.
     pub(crate) around: Option<&'p Around<'p>>,
+    /// The text boxes its objects show, laid out, in the order of their items: a line is as
+    /// tall as the frame of a box fitted to its text.
+    pub(crate) boxes: &'p [BoxLayout],
     /// Whether the paragraph is in a text box.
     pub(crate) in_box: bool,
 }
@@ -514,6 +518,8 @@ pub(crate) struct Breaker<'p, 'f, 'b> {
     cell: bool,
     /// The floating objects its lines go around, if any.
     around: Option<&'p Around<'p>>,
+    /// The text boxes its objects show, laid out.
+    boxes: &'p [BoxLayout],
     /// The part of the column floating objects leave the line being fitted, which narrows
     /// its edges.
     room: Option<(Pt, Pt)>,
@@ -547,6 +553,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             location,
             cell,
             around,
+            boxes,
             in_box,
         } = input;
         let (text, starts) = break_text(itemized);
@@ -572,6 +579,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             label_shift: Pt(0.0),
             cell,
             around,
+            boxes,
             room: None,
             part_follows: false,
             objects: Vec::new(),
@@ -657,7 +665,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     width: Pt(0.0),
                 }),
                 Item::Object(path) => {
-                    let (width, height) = self.object_size(path);
+                    let (width, height) = self.object_size(index, path);
                     units.push(Unit {
                         range: start..start + PLACEHOLDER_OBJECT.len_utf8(),
                         kind: UnitKind::Object {
@@ -729,12 +737,12 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         units
     }
 
-    /// The width and height an inline object takes: its size and the room it takes past
-    /// its frame ([`room_past_frame`]).
-    fn object_size(&self, path: &InlinePath) -> (Pt, Pt) {
+    /// The width and height the inline object of item `item`, at `path`, takes: the size of
+    /// its frame and the room it takes past it ([`room_past_frame`]).
+    fn object_size(&self, item: usize, path: &InlinePath) -> (Pt, Pt) {
         match inline_at(self.paragraph.inlines(), path) {
             Some(Inline::Object(object)) => {
-                let size = object.size();
+                let size = frame_size(self.boxes, item, object.size());
                 let shown = (object.content(), size);
                 let extent = room_past_frame(self.document, shown, object.effect_extent());
                 (
@@ -3773,6 +3781,7 @@ mod tests {
             location: &location,
             cell: false,
             around: None,
+            boxes: &[],
             in_box: false,
         };
         let mut breaker = Breaker::new(input, &itemized, &shaped, &mut fonts, &mut shaper);
@@ -5039,6 +5048,7 @@ mod tests {
                 location: &location,
                 cell,
                 around: None,
+                boxes: &[],
                 in_box,
             };
             let laid = Breaker::new(input, &itemized, &shaped, &mut fonts, &mut shaper).lines();
@@ -5071,6 +5081,7 @@ mod tests {
             location: &location,
             cell: false,
             around: None,
+            boxes: &[],
             in_box: false,
         };
         let starts = |breaker: &Breaker<'_, '_, '_>| -> Vec<usize> {
