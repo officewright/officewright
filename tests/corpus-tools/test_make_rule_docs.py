@@ -18787,6 +18787,14 @@ class TextCutBetweenPages(unittest.TestCase):
             self.a_line(self.words(paragraphs[0])[0], reach[0] - lead - indent, 9)
         (_, of_three), = [(n, x.findall(f"{W}p")) for n, x in enumerate(notes)
                           if len(x.findall(f"{W}p")) > 1]
+        labels = [label for label, _ in self.cases("E-footnote-rest-width")]
+        for label, note_ in zip(labels, notes, strict=True):
+            of = [{e.tag[len(W):]: dict(e.attrib) for e in p.find(f"{W}pPr")}
+                  for p in note_.findall(f"{W}p")]
+            self.assertEqual([p.get("jc", {}).get(f"{W}val") for p in of],
+                             ["both" if "justified" in label else None] * len(of), label)
+            self.assertEqual([p.get("ind", {}).get(f"{W}firstLine") for p in of],
+                             ["720" if "36 pt" in label else None] * len(of), label)
         self.assertEqual([len(self.words(p)) for p in of_three], [36, 90, 40])
         # Label and 15 lines, the separator and five lines of the note.
         room = 300 - 16 * 14 - 12.65
