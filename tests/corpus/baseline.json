@@ -1748,7 +1748,7 @@
     "tests/corpus/word-rules/E-footnote-space-after.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9925,
+      "ssim_mean": 0.9981,
       "ssim_min": 0.9945,
       "text_score": 1.0
     },
@@ -1789,7 +1789,7 @@
     "tests/corpus/word-rules/E-header-cut-distance.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.981,
+      "ssim_mean": 0.9867,
       "ssim_min": 0.9856,
       "text_score": 1.0
     },
@@ -2454,21 +2454,21 @@
     "tests/corpus/word-rules/E-space-before-top-11.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9894,
+      "ssim_mean": 0.9984,
       "ssim_min": 0.9912,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-space-before-top-12.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9894,
+      "ssim_mean": 0.9984,
       "ssim_min": 0.9912,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-space-before-top-14.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9894,
+      "ssim_mean": 0.9984,
       "ssim_min": 0.9912,
       "text_score": 1.0
     },
