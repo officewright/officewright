@@ -17,6 +17,7 @@ use crate::ir::{
     RunStyle, RunStyleId, Section, Shading, Spacing, Table, TableAlignment, TableBorders,
     TableLayout, TablePosition, TableProps, VerticalAnchor, VerticalPlacement, VerticalReference,
 };
+use crate::ir::{ImageData, ImageFormat, Indent, InlineObject, ObjectContent, Picture, Size};
 use crate::report::{LayoutReport, ReportKind};
 use crate::shape::Shaper;
 use crate::testing::{book, minimal};
@@ -28,6 +29,9 @@ const NOT_APART: &str = "floating tables that may not overlap others are not mov
                          (w:tblOverlap): they run over each other where their places meet";
 const NOTE_OVER: &str = "the text of footnotes does not wrap around the floating objects and \
                          tables of the body yet: it runs over or under them";
+
+const PAST_THE_PAGE: &str = "a floating table, or what it holds, reaches past an edge of its \
+                             page, and does not show there";
 
 fn setup() -> PageSetup {
     PageSetup::new(PageSize::new(Pt(300.0), Pt(200.0))).with_margins(
@@ -1800,7 +1804,8 @@ fn a_floating_table_placed_past_an_edge_of_the_page_is_kept_on_it() {
 #[test]
 fn a_floating_table_wider_than_the_page_with_text_past_its_edge_is_reported() {
     // Its second column starts 320 pt from the page's left edge. The same table in a header
-    // is reported too, and one whose text is all on the page is not.
+    // is reported too, and one whose text is all on the page is not: its shading past the
+    // edge loses nothing.
     let wide = |x: f64, text_in_last: bool| {
         move |style| {
             let cell = |content: &str| Cell::default().with_blocks([line(style, content)]);
@@ -1810,8 +1815,7 @@ fn a_floating_table_wider_than_the_page_with_text_past_its_edge_is_reported() {
             Block::from(table)
         }
     };
-    let past = "a floating table wider or taller than its page reaches past an edge of it, \
-                and its text there does not show";
+    let past = PAST_THE_PAGE;
     let lay_body = |text_in_last| {
         let document = document(CompatMode::Word2013, |style| {
             vec![
@@ -1876,9 +1880,9 @@ fn header_rows_that_a_floating_table_leaves_no_room_start_the_next_page_together
 }
 
 #[test]
-fn text_of_a_floating_table_past_any_edge_of_the_page_is_reported() {
+fn a_floating_table_past_any_edge_of_the_page_is_reported() {
     // A table wider or taller than the page of 300 by 200 keeps the place it is given:
-    // text past the left edge, the top and the bottom is reported too.
+    // past the left edge, the top and the bottom it is reported too.
     let past = |rows: usize, width: f64, x: f64, y: f64| {
         let (page, report) = {
             let document = document(CompatMode::Word2013, |style| {
@@ -1889,11 +1893,10 @@ fn text_of_a_floating_table_past_any_edge_of_the_page_is_reported() {
             let (mut laid, report) = lay(&document);
             (laid.pages.remove(0), report)
         };
-        let reported = report.entries().iter().any(|entry| {
-            entry
-                .message()
-                .starts_with("a floating table wider or taller than its page")
-        });
+        let reported = report
+            .entries()
+            .iter()
+            .any(|entry| entry.message() == PAST_THE_PAGE);
         (tables(&page)[0], reported)
     };
     assert_eq!(
@@ -1909,4 +1912,113 @@ fn text_of_a_floating_table_past_any_edge_of_the_page_is_reported() {
         past(1, 100.0, 30.0, 50.0),
         ([30.0, 50.0, 130.0, 90.0], false)
     );
+}
+
+/// Whether the report of a header with a table of `rows` and these widths of its column,
+/// at this position, says that it reaches past the page.
+fn past_in_a_header(
+    (width, position): (f64, TablePosition),
+    rows: impl FnOnce(&mut Document, RunStyleId) -> Vec<Row>,
+) -> bool {
+    let mut document = Document::new(DocumentSettings::default());
+    let style = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(10.0)),
+    );
+    let rows = rows(&mut document, style);
+    let table = table_of(rows, width, Some(position)).into();
+    for section in headed(style, vec![table, line(style, "H")]) {
+        document.add_section(section);
+    }
+    let (_, report) = lay(&document);
+    report
+        .entries()
+        .iter()
+        .any(|entry| entry.message() == PAST_THE_PAGE)
+}
+
+/// A paragraph with a picture of this size.
+fn picture(document: &mut Document, style: RunStyleId, size: (f64, f64)) -> Block {
+    let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+    let object = InlineObject::new(
+        ObjectContent::Picture(Picture::new(image)),
+        Size::new(Pt(size.0), Pt(size.1)),
+    );
+    Paragraph::new(style)
+        .with_inlines([Inline::Object(object)])
+        .into()
+}
+
+fn cell_row(height: f64, blocks: Vec<Block>) -> Row {
+    Row::default()
+        .with_height(RowHeight::Exact(Pt(height)))
+        .with_cells([Cell::default().with_blocks(blocks)])
+}
+
+#[test]
+fn a_floating_table_taller_than_its_page_is_reported_whatever_is_past_the_edge() {
+    let at = |y: f64| (100.0, on_page(30.0, y));
+    // Its picture is all below the page of 200 pt.
+    assert!(past_in_a_header(at(10.0), |document, style| {
+        let mut rows: Vec<Row> = (0..6).map(|_| row(style, 40.0)).collect();
+        let picture = picture(document, style, (20.0, 20.0));
+        rows.push(cell_row(40.0, vec![picture]));
+        rows
+    }));
+    // Empty rows with their shading.
+    assert!(past_in_a_header(at(10.0), |_, style| {
+        let mut rows = vec![row(style, 40.0)];
+        rows.extend((0..5).map(|_| cell_row(40.0, vec![line(style, "")])));
+        rows
+    }));
+    // The upper part of its first line, whose baseline is on the page.
+    assert!(past_in_a_header(at(-9.0), |_, style| {
+        let mut rows = vec![row(style, 40.0)];
+        rows.extend((0..5).map(|_| cell_row(40.0, vec![line(style, "")])));
+        rows
+    }));
+    // The shading of its empty first row is past the top, all the rest on the page.
+    assert!(past_in_a_header(at(-60.0), |_, style| {
+        let empty = || cell_row(40.0, vec![line(style, "")]);
+        let mut rows = vec![empty(), empty(), row(style, 40.0)];
+        rows.extend((0..3).map(|_| empty()));
+        rows
+    }));
+    // As tall as the page, it is on it.
+    assert!(!past_in_a_header(at(10.0), |_, style| {
+        (0..5).map(|_| row(style, 40.0)).collect()
+    }));
+}
+
+#[test]
+fn what_sticks_out_of_a_floating_table_past_the_page_is_reported_unless_a_clip_hides_it() {
+    // A picture 60 wide in a column of 40 at the right edge of the page.
+    let right = (40.0, on_page(260.0, 50.0));
+    assert!(past_in_a_header(right, |document, style| {
+        vec![cell_row(40.0, vec![picture(document, style, (60.0, 20.0))])]
+    }));
+    // Text that its indent takes out of a table at the left edge of the page.
+    assert!(past_in_a_header((100.0, on_page(0.0, 50.0)), |_, style| {
+        let props = spaced(0.0, 0.0).with_indent(Indent::default().with_start(Pt(-20.0)));
+        vec![cell_row(40.0, vec![text(style, "A", props)])]
+    }));
+    // Lines below a row of exact height at the foot of the page are cut off by the row.
+    assert!(!past_in_a_header(
+        (100.0, on_page(30.0, 160.0)),
+        |_, style| { vec![cell_row(40.0, (0..4).map(|_| line(style, "T")).collect())] }
+    ));
+}
+
+#[test]
+fn a_floating_table_of_the_body_taller_than_its_page_is_cut_between_its_rows() {
+    let (pages, report) = body(|style| {
+        vec![
+            tall(style, 10, 100.0, on_page(30.0, 10.0)),
+            line(style, "A"),
+        ]
+    });
+    assert_eq!(report, [in_the_text(0)]);
+    let rows: usize = pages.iter().map(|page| tables(page).len()).sum();
+    assert_eq!(rows, 10);
 }

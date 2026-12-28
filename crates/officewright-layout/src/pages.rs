@@ -2401,7 +2401,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let mut drawn = table.drawn.items;
             tables::shift(&mut drawn, place.at.0, place.at.1);
             if let Some(edges) = &edges {
-                self.report_past_page_edge(&flowed.location, &drawn, edges);
+                self.report_past_page_edge(&flowed.location, (&place.frame, &drawn), edges);
             }
             items.append(&mut drawn);
         }
@@ -3915,9 +3915,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             table_position(&position, &page, (left, right, height), at.y.0);
                         let mut table = drawn.items.clone();
                         tables::shift(&mut table, x, y);
-                        self.report_past_page_edge(&part.location, &table, &page);
+                        let at = TableFrame::new(&position, (x, y), (left, right), height);
+                        self.report_past_page_edge(&part.location, (&at, &table), &page);
                         items.extend(table);
-                        frames.push(TableFrame::new(&position, (x, y), (left, right), height));
+                        frames.push(at);
                         tables.push(FrameTable {
                             location: part.location.clone(),
                             band: Exclusion::around_table(

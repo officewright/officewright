@@ -353,19 +353,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
     }
 
-    /// Reports, once, a floating table whose `items` are partly past the edge of `page`.
+    /// Reports, once, a floating table at `frame` that draws `items`, where it or what it
+    /// holds reaches past an edge of `page`.
     pub(super) fn report_past_page_edge(
         &mut self,
         location: &Location,
-        items: &[DisplayItem],
+        (frame, items): (&TableFrame, &[DisplayItem]),
         page: &PageBox,
     ) {
-        if past_page_edge(items, page) {
+        if past_page_edge(frame, items, page) {
             self.fonts.report_once(
                 ReportKind::Overflow,
                 location,
-                "a floating table wider or taller than its page reaches past an edge of it, \
-                 and its text there does not show"
+                "a floating table, or what it holds, reaches past an edge of its page, and \
+                 does not show there"
                     .to_owned(),
             );
         }
@@ -388,22 +389,50 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 }
 
-/// Whether text of `items`, those of a floating table on its page, is past an edge of
-/// `page`, where no reader sees it: a table wider or taller than the page reaches there.
-fn past_page_edge(items: &[DisplayItem], page: &PageBox) -> bool {
-    items.iter().any(|item| {
-        let DisplayItem::Glyphs(run) = item else {
-            return false;
-        };
-        let start = run.origin.x.0;
-        let end = run
-            .clusters
-            .iter()
-            .flat_map(|cluster| &cluster.glyphs)
-            .last()
-            .map_or(start, |glyph| start + glyph.x.0);
-        let (above, below) = (run.origin.y.0 < 0.0, run.origin.y.0 > page.height);
-        start < -super::EPSILON || end > page.width + super::EPSILON || above || below
+/// Whether a floating table at `frame` reaches past the top or the bottom of `page`, as
+/// one taller than the page does ([`display::table_position`] keeps any other on it),
+/// borders and shading included, or text or a picture of its `items` is past any edge,
+/// where no reader sees it. Past a side, borders and shading alone lose nothing: those of
+/// a band drawn from edge to edge of the page reach past both. What a clip on the page
+/// hides is not on the page anyway.
+fn past_page_edge(frame: &TableFrame, items: &[DisplayItem], page: &PageBox) -> bool {
+    let past = |sides: (f64, f64), ends: (f64, f64)| {
+        sides.0 < -super::EPSILON
+            || sides.1 > page.width + super::EPSILON
+            || ends.0 < -super::EPSILON
+            || ends.1 > page.height + super::EPSILON
+    };
+    if frame.ends.0 < -super::EPSILON || frame.ends.1 > page.height + super::EPSILON {
+        return true;
+    }
+    // For each clip open, whether it keeps what it holds on the page.
+    let mut clips = Vec::new();
+    items.iter().any(|item| match item {
+        DisplayItem::PushClip { at, width, height } => {
+            let sides = (at.x.0, at.x.0 + width.0);
+            clips.push(!past(sides, (at.y.0, at.y.0 + height.0)));
+            false
+        }
+        DisplayItem::PopClip => {
+            clips.pop();
+            false
+        }
+        _ if clips.contains(&true) => false,
+        DisplayItem::Glyphs(run) => {
+            let start = run.origin.x.0;
+            let end = run
+                .clusters
+                .iter()
+                .flat_map(|cluster| &cluster.glyphs)
+                .last()
+                .map_or(start, |glyph| start + glyph.x.0);
+            past((start, end), (run.origin.y.0, run.origin.y.0))
+        }
+        DisplayItem::Image(image) => {
+            let sides = (image.at.x.0, image.at.x.0 + image.width.0);
+            past(sides, (image.at.y.0, image.at.y.0 + image.height.0))
+        }
+        _ => false,
     })
 }
 
