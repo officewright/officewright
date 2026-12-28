@@ -30,7 +30,7 @@ fn table(properties: &str, grid: &[u32], rows: usize, name: &str) -> String {
 
 /// `w:tblBorders` of single lines of these sizes in eighths of a point: top, left,
 /// bottom, right, insideH, insideV; 0 for a side not written.
-fn borders(sizes: [u32; 6]) -> String {
+pub(super) fn borders(sizes: [u32; 6]) -> String {
     let sides = ["top", "left", "bottom", "right", "insideH", "insideV"];
     let sides: String = sides
         .iter()
@@ -42,7 +42,7 @@ fn borders(sizes: [u32; 6]) -> String {
 }
 
 /// A cell's side: its width for a line, else what it is.
-fn side(side: ir::BorderSide) -> String {
+pub(super) fn side(side: ir::BorderSide) -> String {
     match side {
         ir::BorderSide::Line(border) => format!("{}", border.width().0),
         ir::BorderSide::Inherit => "inherit".into(),
@@ -53,7 +53,7 @@ fn side(side: ir::BorderSide) -> String {
 }
 
 /// A cell's sides: top, start, bottom, end.
-fn sides(cell: &ir::Cell) -> [String; 4] {
+pub(super) fn sides(cell: &ir::Cell) -> [String; 4] {
     let borders = cell.borders();
     [
         side(borders.top()),
@@ -69,7 +69,7 @@ fn blocks(translation: &Translation) -> &[ir::Block] {
 }
 
 /// The only table of the first section's blocks, which are that table and a paragraph.
-fn joined(translation: &Translation) -> &ir::Table {
+pub(super) fn joined(translation: &Translation) -> &ir::Table {
     match blocks(translation) {
         [ir::Block::Table(table), ir::Block::Paragraph(_)] => table,
         other => panic!("not one table and a paragraph: {other:?}"),

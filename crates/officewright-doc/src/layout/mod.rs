@@ -119,11 +119,11 @@ impl Document {
     /// from semver until 1.0.
     ///
     /// Not translated yet, and listed: the table properties of a table style's conditional
-    /// formats and a row's table property exceptions, drawings that show neither a picture
-    /// nor a text box (shapes, charts, groups, in DrawingML or VML) and other objects, the
-    /// text boxes of a group of VML shapes, a reference to a note inside a text box,
-    /// equations, and spacing given in line units on a document grid, which keeps its
-    /// value in points.
+    /// formats but for their cell margins, a row's table property exceptions but for their
+    /// borders, cell margins and look, drawings that show neither a picture nor a text box
+    /// (shapes, charts, groups, in DrawingML or VML) and other objects, the text boxes of a
+    /// group of VML shapes, a reference to a note inside a text box, equations, and spacing
+    /// given in line units on a document grid, which keeps its value in points.
     ///
     /// Also listed is what the IR has no place for yet: a row's own alignment and cell
     /// spacing where they differ from the table's, a row's hidden end mark, a cell's

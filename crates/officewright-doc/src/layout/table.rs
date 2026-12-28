@@ -1,8 +1,9 @@
 //! Tables as IR tables: the grid, rows and cells with their properties in effect, table
 //! styles and their conditional formats applied, also to the paragraphs and runs of the
-//! cells (through the formatting in effect). The table properties of a style's
-//! conditional formats, a row's table property exceptions, and the properties the IR has
-//! no place for yet are not applied; each is listed.
+//! cells (through the formatting in effect), and the borders, cell margins and look of a
+//! row's table property exceptions (`w:tblPrEx`). The other table properties of those
+//! exceptions and, but for the cell margins, of a style's conditional formats, and the
+//! properties the IR has no place for yet are not applied; each is listed.
 
 use officewright_core::Pt;
 use officewright_layout::ReportKind;
@@ -50,9 +51,8 @@ impl<'a> Translator<'a> {
         let count = parts.len();
         for (index, (&table, part)) in tables.iter().zip(&parts).enumerate() {
             // The place of the last table's last row with cells, so that the joined table's
-            // last row ends with its table's bottom border; found only where a later
-            // table's rows are joined.
-            let last_row = if count > 1 && index + 1 == count {
+            // last row ends with the bottom border of its table or its own exceptions.
+            let last_row = if index + 1 == count {
                 last_row_with_cells(table)
             } else {
                 0
@@ -69,15 +69,19 @@ impl<'a> Translator<'a> {
                     _ => continue,
                 };
                 own_rows += 1;
-                let join = (count > 1).then(|| Join {
-                    edges: &part.edges,
-                    own: (index > 0).then_some(&part.props),
-                    joined: props,
-                    bottom: own_rows == last_row,
-                });
                 self.path
                     .extend([Step::Field("rows"), Step::Index(rows.len())]);
-                if let Some(row) = self.row(row, &part.props, &part.starts, join.as_ref()) {
+                let top = rows.is_empty();
+                let exceptional = self.row_table_props(row, &part.props, props, top);
+                let own = exceptional.as_deref().unwrap_or(&part.props);
+                let join = (count > 1 || exceptional.is_some()).then(|| Join {
+                    edges: &part.edges,
+                    own,
+                    joined: props,
+                    top,
+                    bottom: own_rows == last_row,
+                });
+                if let Some(row) = self.row(row, own, &part.starts, join.as_ref()) {
                     rows.push(row);
                 }
                 self.path.truncate(self.path.len().saturating_sub(2));
@@ -180,18 +184,15 @@ impl<'a> Translator<'a> {
     #[inline(never)]
     fn table_props(&mut self, table: Table<'a>) -> ir::TableProps {
         let properties = self.formats.table_properties(table);
-        if self.formats.table_style_gives_conditional_table(table) {
+        let left_out = self.formats.conditional_table_properties_left_out(table);
+        if !left_out.is_empty() {
             self.leave_out(ReportKind::FeatureUnsupported, || {
-                "the table properties of the table style's conditional formats are not applied"
-                    .into()
+                format!(
+                    "the table properties ({}) of the table style's conditional formats are not applied",
+                    left_out.join(", ")
+                )
             });
         }
-        let margins = cell_margins(
-            properties.cell_margins(),
-            &ir::CellMargins::default(),
-            false,
-        );
-        let borders = properties.borders();
         ir::TableProps::default()
             .with_width(preferred(properties.width()))
             .with_layout(match properties.layout() {
@@ -200,21 +201,9 @@ impl<'a> Translator<'a> {
             })
             .with_indent(length(properties.indentation()).unwrap_or_default())
             .with_alignment(alignment(properties.justification()))
-            .with_cell_margins(margins)
+            .with_cell_margins(table_margins(properties.cell_margins()))
             .with_cell_spacing(spacing(properties.cell_spacing()))
-            .with_borders(
-                ir::TableBorders::default()
-                    .with_top(self.side(borders.and_then(TableBorders::top), false))
-                    .with_start(self.side(borders.and_then(TableBorders::start), false))
-                    .with_bottom(self.side(borders.and_then(TableBorders::bottom), false))
-                    .with_end(self.side(borders.and_then(TableBorders::end), false))
-                    .with_inside_horizontal(
-                        self.side(borders.and_then(TableBorders::inside_horizontal), false),
-                    )
-                    .with_inside_vertical(
-                        self.side(borders.and_then(TableBorders::inside_vertical), false),
-                    ),
-            )
+            .with_borders(self.table_borders(properties.borders()))
             .with_shading(
                 properties
                     .shading()
@@ -229,15 +218,74 @@ impl<'a> Translator<'a> {
             .with_bidi_visual(properties.right_to_left().unwrap_or(false))
     }
 
+    /// The borders of a table, or those in effect for one of its rows.
+    fn table_borders(&mut self, borders: Option<&TableBorders>) -> ir::TableBorders {
+        ir::TableBorders::default()
+            .with_top(self.side(borders.and_then(TableBorders::top), false))
+            .with_start(self.side(borders.and_then(TableBorders::start), false))
+            .with_bottom(self.side(borders.and_then(TableBorders::bottom), false))
+            .with_end(self.side(borders.and_then(TableBorders::end), false))
+            .with_inside_horizontal(
+                self.side(borders.and_then(TableBorders::inside_horizontal), false),
+            )
+            .with_inside_vertical(self.side(borders.and_then(TableBorders::inside_vertical), false))
+    }
+
+    /// The properties of a row's table with the borders and the cell margins of the row's
+    /// own table property exceptions (`w:tblPrEx`) over them, side by side; none for a row
+    /// without either. `table` are the properties of the row's own table, `joined` those of
+    /// the table it is joined into, and `first` says whether the row is that one's first.
+    /// The exceptions that are not applied are listed; their look is, in the formatting in
+    /// effect.
+    ///
+    /// Word saves the tables it joins as one table whose rows carry what their own table
+    /// had otherwise so, and its references are drawn from those copies: borders
+    /// (`word-rules/E-table-header-repeat-off.docx`, case 03) and cell margins
+    /// (`E-table-cell-margins-nil.docx`, where the table has them too). That the exceptions of
+    /// any other row count the same way is a hypothesis.
+    ///
+    /// A function of its own, boxed, for the reason [`close`] is.
+    #[inline(never)]
+    fn row_table_props(
+        &mut self,
+        row: TableRow<'a>,
+        table: &ir::TableProps,
+        joined: &ir::TableProps,
+        first: bool,
+    ) -> Option<Box<ir::TableProps>> {
+        let exceptions = row.table_property_exceptions();
+        let left_out = exceptions_left_out(&exceptions, joined, first);
+        if !left_out.is_empty() {
+            self.leave_out(ReportKind::FeatureUnsupported, || {
+                format!(
+                    "the row's table property exceptions ({}) are not applied; the table's are used",
+                    left_out.join(", ")
+                )
+            });
+        }
+        if exceptions.borders().is_none() && exceptions.cell_margins().is_none() {
+            return None;
+        }
+        let (borders, margins) = self.formats.row_borders_and_margins(row, &exceptions);
+        let borders = self.table_borders(borders.as_ref());
+        Some(Box::new(
+            table
+                .clone()
+                .with_borders(borders)
+                .with_cell_margins(table_margins(margins.as_ref())),
+        ))
+    }
+
     /// Whether a table of these properties floats here: Word ignores a `w:tblpPr` in a
     /// note (MS-OI29500 §17.4.57(b)).
     fn floats_here(&self, properties: &TableProperties) -> bool {
         !self.in_note && properties.position().is_some_and(TablePosition::floats)
     }
 
-    /// A row, or none when it has no cells; that is listed. `starts` are where the columns
-    /// of the table's grid start, and where its last ends; `join` places the row in the
-    /// table its table is joined into, if it is.
+    /// A row, or none when it has no cells; that is listed. `table` are its table's
+    /// properties with its own exceptions; `starts` are where the columns of the table's grid
+    /// start, and where its last ends; `join` places the row in the table its table is
+    /// joined into, if it is, or that its exceptions differ from.
     fn row(
         &mut self,
         row: TableRow<'a>,
@@ -355,11 +403,6 @@ impl<'a> Translator<'a> {
         if properties.deleted == Some(true) {
             self.report_once(Once::DeletedRow, DELETED_ROW);
         }
-        if row.table_property_exceptions() != Default::default() {
-            self.leave_out(ReportKind::FeatureUnsupported, || {
-                "the row's table property exceptions are not applied".into()
-            });
-        }
         // The IR's row has no alignment or cell spacing of its own: Word writes the
         // table's into every row it saves, so only a row whose own differ is listed.
         if properties
@@ -417,7 +460,7 @@ impl<'a> Translator<'a> {
         (span, width): (u16, Pt),
         margins: &ir::CellMargins,
     ) -> ir::Cell {
-        let head = self.cell_head(properties, span, margins);
+        let head = self.cell_head(cell, properties, span, margins);
         let inside = head.margins().unwrap_or(*margins);
         let inside = width.0 - inside.start().0 - inside.end().0;
         let outer = std::mem::replace(&mut self.text_width, Pt(inside.max(0.0)));
@@ -427,10 +470,12 @@ impl<'a> Translator<'a> {
     }
 
     /// A cell's properties as an IR cell without its blocks; what the IR has no place
-    /// for is listed.
+    /// for is listed. `margins` are its row's table's, over which a conditional format of the
+    /// table's style may give the cell others.
     #[inline(never)]
     fn cell_head(
         &mut self,
+        cell: TableCell<'a>,
         properties: &TableCellProperties,
         span: u16,
         margins: &ir::CellMargins,
@@ -465,6 +510,11 @@ impl<'a> Translator<'a> {
         // insideH of tcBorders); a table style's reach the cell's sides through the groups
         // of cells its conditional formats apply to (`Formats::cell_properties`).
         let written = properties.borders().map(|borders| borders.sides());
+        let conditional = self
+            .formats
+            .conditional_cell_margins(cell)
+            .map(|given| table_margins(Some(&given)));
+        let margins = conditional.as_ref().unwrap_or(margins);
         let borders = ir::CellBorders::default()
             .with_top(self.side(written.and_then(TableBorders::top), true))
             .with_start(self.side(written.and_then(TableBorders::start), true))
@@ -482,7 +532,8 @@ impl<'a> Translator<'a> {
             .with_margins(
                 properties
                     .margins()
-                    .map(|written| cell_margins(Some(written), margins, true)),
+                    .map(|written| cell_margins(Some(written), margins, true))
+                    .or(conditional),
             )
             .with_borders(borders)
             .with_shading(
@@ -646,16 +697,21 @@ fn finish_row(head: ir::Row, cells: Vec<ir::Cell>, join: Option<&Join<'_>>, end:
     head.with_cells(cells)
 }
 
-/// Where a row of a table joined into another goes there (#701).
+/// Where a row goes whose table properties may be others than those of the IR's table: a
+/// row of a table joined into another (#701), or one with table property exceptions
+/// (`w:tblPrEx`), as Word writes the former when it saves the document.
 struct Join<'j> {
-    /// The joined grid's edge at each edge of the row's table's own grid.
+    /// The joined grid's edge at each edge of the row's table's own grid; empty for a table
+    /// that is not joined, whose grid is the IR table's.
     edges: &'j [usize],
-    /// The properties of the row's table, when it is not the first of those joined: its
-    /// cells take its borders, cell margins and shading where they have none of their
-    /// own, as Word's row exceptions give them.
-    own: Option<&'j ir::TableProps>,
+    /// The properties of the row's table with the row's exceptions: its cells take its
+    /// borders, cell margins and shading, where those are not the joined table's and the
+    /// cells have none of their own.
+    own: &'j ir::TableProps,
     /// The properties of the joined table, the first table's.
     joined: &'j ir::TableProps,
+    /// Whether the row is the joined table's first, whose top is the table's edge.
+    top: bool,
     /// Whether the row is the joined table's last, whose bottom is the table's edge.
     bottom: bool,
 }
@@ -699,20 +755,41 @@ impl Join<'_> {
     /// joined grid; `first` and `last` say whether it is the row's first and last.
     fn cell(&self, cell: ir::Cell, from: usize, first: bool, last: bool) -> ir::Cell {
         let span = self.columns(from, usize::from(cell.grid_span())).max(1);
-        let cell = cell.with_grid_span(span);
-        let Some(own) = self.own else {
-            return cell;
+        let sides = if self.own.borders() == self.joined.borders() {
+            cell.borders()
+        } else {
+            self.sides(cell.borders(), first, last)
         };
-        // The side the cell takes from its own table's borders where it has none: an inner
-        // edge's but at the row's ends and the joined table's bottom, as Word takes a
-        // row's exceptions. A table's border that is not written is none.
-        let borders = own.borders();
+        // What differs from the joined table's, for a cell without its own.
+        let margins = Some(self.own.cell_margins());
+        let margins = margins.filter(|own| *own != self.joined.cell_margins());
+        let margins = cell.margins().or(margins);
+        let shading = self.own.shading();
+        let shading = shading.filter(|_| shading != self.joined.shading());
+        let shading = cell.shading().or(shading);
+        cell.with_grid_span(span)
+            .with_borders(sides)
+            .with_margins(margins)
+            .with_shading(shading)
+    }
+
+    /// The sides of a cell with those it has none of from its row's own borders: an inner
+    /// edge's but at the row's ends and the joined table's top and bottom, as Word takes a
+    /// row's exceptions. A table's border that is not written is none. That the top of the
+    /// first row is the exceptions' top border is a hypothesis: no reference has exceptions
+    /// with borders there.
+    fn sides(&self, sides: ir::CellBorders, first: bool, last: bool) -> ir::CellBorders {
+        let borders = self.own.borders();
         let side = |written: ir::BorderSide, table: ir::BorderSide| match (written, table) {
             (ir::BorderSide::Inherit, ir::BorderSide::Inherit) => ir::BorderSide::None,
             (ir::BorderSide::Inherit, table) => table,
             (written, _) => written,
         };
-        let sides = cell.borders();
+        let top = if self.top {
+            borders.top()
+        } else {
+            borders.inside_horizontal()
+        };
         let bottom = if self.bottom {
             borders.bottom()
         } else {
@@ -728,19 +805,11 @@ impl Join<'_> {
         } else {
             borders.inside_vertical()
         };
-        let sides = sides
-            .with_top(side(sides.top(), borders.inside_horizontal()))
+        sides
+            .with_top(side(sides.top(), top))
             .with_bottom(side(sides.bottom(), bottom))
             .with_start(side(sides.start(), start))
-            .with_end(side(sides.end(), end));
-        let margins = match cell.margins() {
-            None if own.cell_margins() != self.joined.cell_margins() => Some(own.cell_margins()),
-            margins => margins,
-        };
-        let shading = cell.shading().or(own.shading());
-        cell.with_borders(sides)
-            .with_margins(margins)
-            .with_shading(shading)
+            .with_end(side(sides.end(), end))
     }
 }
 
@@ -809,6 +878,51 @@ fn takes_the_props_of(own: &ir::TableProps, joined: &ir::TableProps) -> bool {
         && own.cell_spacing() == joined.cell_spacing()
         && own.bidi_visual() == joined.bidi_visual()
         && (own.shading().is_some() || joined.shading().is_none())
+}
+
+/// The names of a row's table property exceptions that are not applied and would change
+/// something: those but the borders, the cell margins and the look that differ from the
+/// properties of the IR's table, `joined`. `first` says whether the row is its first: Word
+/// takes the width, the layout, when it is fixed, and the indent from the table's first row
+/// only, for the whole table, and ignores them in others (MS-OI29500 §17.4.64(a),
+/// §17.4.53(a), §17.4.51(a)).
+fn exceptions_left_out(
+    exceptions: &TableProperties,
+    joined: &ir::TableProps,
+    first: bool,
+) -> Vec<&'static str> {
+    let width = exceptions.width().map(|width| preferred(Some(width)));
+    let indent = length(exceptions.indentation());
+    let own_alignment = exceptions.justification().map(|own| alignment(Some(own)));
+    let own_spacing = exceptions.cell_spacing().map(|own| spacing(Some(own)));
+    [
+        (
+            "width",
+            first && width.is_some_and(|own| own != joined.width()),
+        ),
+        (
+            "layout",
+            first
+                && exceptions.layout() == Some(TableLayout::Fixed)
+                && joined.layout() != ir::TableLayout::Fixed,
+        ),
+        (
+            "indent",
+            first && indent.is_some_and(|own| own != joined.indent()),
+        ),
+        (
+            "alignment",
+            own_alignment.is_some_and(|own| own != joined.alignment()),
+        ),
+        ("shading", exceptions.shading().is_some()),
+        (
+            "cell spacing",
+            own_spacing.is_some_and(|own| own != joined.cell_spacing()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, left_out)| left_out.then_some(name))
+    .collect()
 }
 
 /// A table of these parts; built here, so that its temporaries take no room in the
@@ -953,6 +1067,11 @@ fn has_content(cell: TableCell<'_>) -> bool {
         (Some(Block::Paragraph(paragraph)), None) => paragraph.inlines().next().is_some(),
         _ => true,
     }
+}
+
+/// A table's cell margins, or those in effect for one of its rows or cells.
+fn table_margins(written: Option<&crate::model::CellMargins>) -> ir::CellMargins {
+    cell_margins(written, &ir::CellMargins::default(), false)
 }
 
 /// Cell margins: those written, the others from `below`: the table's for a cell

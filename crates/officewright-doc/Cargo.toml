@@ -17,6 +17,7 @@ exclude = [
   "tests/hidden_drawings.rs",
   "tests/layout_corpus.rs",
   "tests/paragraph_units.rs",
+  "tests/row_exceptions.rs",
   "tests/rule_width.rs",
   "tests/table_cell_margins_style.rs",
   "tests/table_style_override_off.rs",

@@ -1,0 +1,584 @@
+//! What a row sets for itself in place of its table (`w:tblPrEx`), as Word writes it for
+//! the rows of tables it joins, and the cell margins of a table style's conditional
+//! formats.
+
+use super::joined_formats::{OFF, ON, in_style, parts, styles};
+#[cfg(feature = "pdf")]
+use super::*;
+
+/// A row of `cells` cells with these exceptions, none when empty, and these `w:trPr`
+/// children.
+fn row(exceptions: &str, properties: &str, cells: usize) -> String {
+    let exceptions = if exceptions.is_empty() {
+        String::new()
+    } else {
+        format!("<w:tblPrEx>{exceptions}</w:tblPrEx>")
+    };
+    format!(
+        "<w:tr>{exceptions}<w:trPr>{properties}</w:trPr>{}</w:tr>",
+        "<w:tc><w:p/></w:tc>".repeat(cells)
+    )
+}
+
+/// A table with these `w:tblPr` children and rows, of three columns of 50 pt.
+fn table(properties: &str, rows: &[String]) -> String {
+    format!(
+        "<w:tbl><w:tblPr>{properties}</w:tblPr><w:tblGrid>{}</w:tblGrid>{}</w:tbl>",
+        r#"<w:gridCol w:w="1000"/>"#.repeat(3),
+        rows.concat()
+    )
+}
+
+/// What each row of a table in the style Joined is, its options and each row's own given.
+fn row_parts(options: &str, rows: &[&str]) -> String {
+    let rows: Vec<String> = rows.iter().map(|own| row(own, "", 3)).collect();
+    parts(&table(&in_style("Joined", options), &rows))
+}
+
+#[test]
+fn takes_the_options_a_row_sets_for_itself() {
+    // A table of Word's w:tblLook with every option on or off, and rows with the other.
+    assert_eq!(row_parts(ON, &["", "", "", ""]), "first A B last");
+    // The bands start at the first row when its own options do not format it apart.
+    assert_eq!(row_parts(ON, &[OFF, "", "", ""]), "- B A last");
+    assert_eq!(row_parts(ON, &["", OFF, "", ""]), "first - B last");
+    assert_eq!(row_parts(ON, &["", "", "", OFF]), "first A B -");
+    assert_eq!(row_parts(OFF, &[ON, "", "", ""]), "first - - -");
+    assert_eq!(row_parts(OFF, &["", ON, "", ""]), "- B - -");
+    assert_eq!(row_parts(OFF, &["", "", "", ON]), "- - - last");
+    // Cases 03 and 04 of the copy Word saved of word-rules/E-tables-joined-formats.docx,
+    // by the w:cnfStyle Word wrote into each row.
+    assert_eq!(
+        row_parts(ON, &["", "", "", "", OFF, OFF, OFF, OFF]),
+        "first A B A - - - -"
+    );
+    assert_eq!(
+        row_parts(OFF, &["", "", "", "", ON, ON, ON, ON]),
+        "- - - - A B A last"
+    );
+}
+
+#[test]
+fn reads_a_row_s_options_as_a_table_s() {
+    // The mask of w:val, and one option written, which turns the others on: no bands.
+    let mask = r#"<w:tblLook w:val="0600"/>"#;
+    assert_eq!(row_parts(ON, &["", mask, "", ""]), "first - B last");
+    let one = r#"<w:tblLook w:firstRow="0"/>"#;
+    assert_eq!(row_parts(ON, &["", one, "", one]), "first - B last");
+    // An empty w:tblLook turns them all off, that for no bands too, and so does one whose
+    // values are not options.
+    let empty = "<w:tblLook/>";
+    let wrong = r#"<w:tblLook w:val="none" w:firstRow="maybe"/>"#;
+    assert_eq!(row_parts(ON, &[empty, "", "", wrong]), "A B A B");
+    // Exceptions without options leave the table's.
+    let width = r#"<w:tblW w:w="100" w:type="dxa"/>"#;
+    assert_eq!(row_parts(ON, &[width, width, "", ""]), "first A B last");
+}
+
+#[test]
+fn takes_a_row_s_options_in_header_rows_and_joined_tables() {
+    let properties = in_style("Joined", ON);
+    // Two header rows, the second with no options on: still above the bands.
+    let header = "<w:tblHeader/>";
+    let rows = [
+        row("", header, 3),
+        row(OFF, header, 3),
+        row("", "", 3),
+        row("", "", 3),
+    ];
+    assert_eq!(parts(&table(&properties, &rows)), "first - A last");
+    // Of joined tables, the first row and the last are those of them all.
+    let plain = row("", "", 3);
+    let first = table(&properties, &[row(OFF, "", 3), plain.clone()]);
+    let last = table(&properties, &[plain, row(OFF, "", 3)]);
+    assert_eq!(parts(&format!("{first}{last}")), "- B | A -");
+}
+
+#[test]
+fn gives_a_row_the_row_properties_of_the_formats_its_own_options_turn_on() {
+    let styles = format!(
+        "{}{}",
+        styles(),
+        r#"<w:style w:type="table" w:styleId="Heads"><w:name w:val="Heads"/><w:tblStylePr w:type="firstRow"><w:trPr><w:tblHeader/></w:trPr></w:tblStylePr></w:style>"#
+    );
+    for (own, header) in [("", Some(true)), (OFF, None)] {
+        let rows = [row(own, "", 1), row("", "", 1)];
+        let body = format!("{}<w:p/>", table(&in_style("Heads", ON), &rows));
+        let document = super::table_styles::open_with(&styles, &body);
+        let mut formats = document.formats();
+        let tables = super::joined_formats::body_tables(&document);
+        let first = tables[0].rows().next().unwrap();
+        assert_eq!(formats.row_properties(first).header(), header);
+    }
+}
+
+#[cfg(feature = "pdf")]
+mod translated {
+    //! In the layout IR.
+
+    use officewright_core::Pt;
+    use officewright_layout::ir;
+
+    use super::super::joined_tables::{borders, joined, sides};
+    use super::super::layout::translate;
+    use super::super::table_styles::open_with;
+    use super::*;
+
+    const INHERIT: [&str; 4] = ["inherit"; 4];
+
+    /// `w:tblCellMar` of these sides, each a name and a width in twips.
+    fn margins(sides: &[(&str, i32)]) -> String {
+        let sides: String = sides
+            .iter()
+            .map(|(side, width)| format!(r#"<w:{side} w:w="{width}" w:type="dxa"/>"#))
+            .collect();
+        format!("<w:tblCellMar>{sides}</w:tblCellMar>")
+    }
+
+    /// The translation of a table and a paragraph, with these styles.
+    fn translated(styles: &str, body: &str) -> Translation {
+        translate(&open_with(styles, &format!("{body}<w:p/>")))
+    }
+
+    /// The sides of the first and the last cell of each row: top, start, bottom, end.
+    fn edges(translation: &Translation) -> Vec<[[String; 4]; 2]> {
+        let rows = joined(translation).rows().iter();
+        rows.map(|row| {
+            let cells = row.cells();
+            [&cells[0], &cells[cells.len() - 1]].map(sides)
+        })
+        .collect()
+    }
+
+    /// The margins of a cell, its table's where it has none: top, start, bottom, end.
+    fn inside(table: &ir::Table, cell: &ir::Cell) -> [f64; 4] {
+        let margins = cell.margins().unwrap_or(table.props().cell_margins());
+        [
+            margins.top(),
+            margins.start(),
+            margins.bottom(),
+            margins.end(),
+        ]
+        .map(|margin| margin.0)
+    }
+
+    /// The margins of each cell of a table, row by row.
+    fn all_inside(translation: &Translation) -> Vec<Vec<[f64; 4]>> {
+        let table = joined(translation);
+        let rows = table.rows().iter();
+        rows.map(|row| row.cells().iter().map(|cell| inside(table, cell)).collect())
+            .collect()
+    }
+
+    /// What the translation lists, with its place.
+    fn left_out(translation: &Translation) -> Vec<String> {
+        let entries = translation.left_out().iter();
+        entries
+            .map(|entry| {
+                let location = entry.location().to_string();
+                let place = location.strip_prefix("sections[0].blocks[0]");
+                format!("{}: {}", place.unwrap_or(&location), entry.message())
+            })
+            .collect()
+    }
+
+    /// A table with borders of 1 pt whose row `at` of `count` has borders of 0.25, 0.5,
+    /// 1.5, 2, 2.5 and 3 pt at the top, left, bottom, right, insideH and insideV.
+    fn bordered(at: usize, count: usize) -> String {
+        let own = borders([2, 4, 12, 16, 20, 24]);
+        let rows: Vec<String> = (0..count)
+            .map(|index| row(if index == at { &own } else { "" }, "", 3))
+            .collect();
+        table(&borders([8; 6]), &rows)
+    }
+
+    #[test]
+    fn gives_a_row_the_borders_it_sets_for_itself() {
+        // Above and below, an inside row has its own insideH; the first row its own top,
+        // the last its own bottom, and the only row both.
+        for (at, count, top, bottom) in [
+            (0, 3, "0.25", "2.5"),
+            (1, 3, "2.5", "2.5"),
+            (2, 3, "2.5", "1.5"),
+            (0, 1, "0.25", "1.5"),
+        ] {
+            let translation = translated("", &bordered(at, count));
+            let edges = edges(&translation);
+            assert_eq!(edges.len(), count);
+            for (index, [first, last]) in edges.iter().enumerate() {
+                if index == at {
+                    assert_eq!(*first, [top, "0.5", bottom, "3"], "{at} of {count}");
+                    assert_eq!(*last, [top, "3", bottom, "2"], "{at} of {count}");
+                } else {
+                    assert_eq!(
+                        (first, last),
+                        (&INHERIT.map(Into::into), &INHERIT.map(Into::into))
+                    );
+                }
+            }
+            assert_eq!(left_out(&translation), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn lays_a_row_s_borders_over_its_table_s_and_its_style_s() {
+        // The style gives the right border, the table the left and insideV, the row insideH.
+        let style = format!(
+            r#"<w:style w:type="table" w:styleId="Lines"><w:name w:val="Lines"/><w:tblPr>{}</w:tblPr></w:style>"#,
+            borders([8, 8, 8, 16, 8, 8])
+        );
+        let own = borders([0, 0, 0, 0, 24, 0]);
+        let properties = format!(
+            r#"<w:tblStyle w:val="Lines"/>{}"#,
+            borders([0, 4, 0, 0, 0, 12])
+        );
+        let body = table(
+            &properties,
+            &[row("", "", 2), row(&own, "", 2), row("", "", 2)],
+        );
+        let edges = edges(&translated(&style, &body));
+        assert_eq!(edges[1][0], ["3", "0.5", "3", "1.5"]);
+        assert_eq!(edges[1][1], ["3", "1.5", "3", "2"]);
+        assert_eq!(edges[2][0], INHERIT);
+    }
+
+    #[test]
+    fn keeps_a_cell_s_own_borders_over_those_of_its_row() {
+        // A cell's none is looked up in the table, so in the row; a border of the row that
+        // is nil, or none, is so for its cells, and one of a style that is not one is none,
+        // as a table's is over its style's.
+        let own = r#"<w:tblBorders><w:left w:val="nil"/><w:right w:val="none"/><w:insideH w:val="wrong"/><w:insideV w:val="single" w:sz="4"/></w:tblBorders>"#;
+        let cell = r#"<w:tcPr><w:tcBorders><w:top w:val="double" w:sz="24"/><w:end w:val="none"/></w:tcBorders></w:tcPr>"#;
+        let excepted = row(own, "", 2).replacen("<w:tc>", &format!("<w:tc>{cell}"), 1);
+        let body = table(
+            &borders([8; 6]),
+            &[row("", "", 2), excepted, row("", "", 2)],
+        );
+        let edges = edges(&translated("", &body));
+        assert_eq!(edges[1][0], ["3", "nil", "none", "0.5"]);
+        assert_eq!(edges[1][1], ["none", "0.5", "none", "none"]);
+    }
+
+    #[test]
+    fn gives_a_row_the_cell_margins_it_sets_for_itself() {
+        // The table's margins 1, 2, 3 and 4 pt; a row with another at the top alone, at the
+        // left as nil, which is 0 as for a table, and at the right with a width that is not
+        // one, which leaves the table's. A cell's own margin wins, its others the row's.
+        let of_table = margins(&[("top", 20), ("left", 40), ("bottom", 60), ("right", 80)]);
+        let top = margins(&[("top", 200)]);
+        let rest = r#"<w:tblCellMar><w:left w:w="5" w:type="nil"/><w:right w:w="wide" w:type="dxa"/></w:tblCellMar>"#;
+        let cell = r#"<w:tcPr><w:tcMar><w:bottom w:w="300" w:type="dxa"/></w:tcMar></w:tcPr>"#;
+        let excepted = row(&top, "", 2).replacen("<w:tc>", &format!("<w:tc>{cell}"), 1);
+        let rows = [row("", "", 1), excepted, row(rest, "", 1), row("", "", 1)];
+        let translation = translated("", &table(&of_table, &rows));
+        let plain = [1.0, 2.0, 3.0, 4.0];
+        assert_eq!(
+            all_inside(&translation),
+            [
+                vec![plain],
+                vec![[10.0, 2.0, 15.0, 4.0], [10.0, 2.0, 3.0, 4.0]],
+                vec![[1.0, 0.0, 3.0, 4.0]],
+                vec![plain],
+            ]
+        );
+        // The rows around it take the table's, and no row but for its margins is changed.
+        let table = joined(&translation);
+        assert_eq!(table.rows()[0].cells()[0].margins(), None);
+        for row in table.rows() {
+            assert_eq!(sides(&row.cells()[0]), INHERIT);
+        }
+        assert_eq!(left_out(&translation), [""; 0]);
+    }
+
+    #[test]
+    fn leaves_the_shading_of_a_row_with_exceptions_to_its_table() {
+        // The table's own is drawn under all its cells.
+        let shading = r#"<w:shd w:val="clear" w:fill="FF0000"/>"#;
+        let own = format!("{}{}", borders([4; 6]), margins(&[("left", 0)]));
+        let translation = translated("", &table(shading, &[row(&own, "", 1)]));
+        let table = joined(&translation);
+        assert!(table.props().shading().is_some());
+        assert_eq!(table.rows()[0].cells()[0].shading(), None);
+    }
+
+    #[test]
+    fn lays_a_row_s_cell_margins_over_its_style_s() {
+        // As Word's copy of word-rules/E-table-cell-margins-nil.docx has them, the table with
+        // the same: the style's 10 pt on the other sides. The first and the last row, and a
+        // header row, which stays one.
+        let style = format!(
+            r#"<w:style w:type="table" w:styleId="Ten"><w:name w:val="Ten"/><w:tblPr>{}</w:tblPr></w:style>"#,
+            margins(&[("top", 200), ("left", 200), ("bottom", 200), ("right", 200)])
+        );
+        let (left, bottom) = (margins(&[("left", 0)]), margins(&[("bottom", 40)]));
+        let rows = [
+            row(&left, "<w:tblHeader/>", 1),
+            row("", "", 1),
+            row(&bottom, "", 1),
+        ];
+        let translation = translated(&style, &table(r#"<w:tblStyle w:val="Ten"/>"#, &rows));
+        assert_eq!(
+            all_inside(&translation).concat(),
+            [[10.0, 0.0, 10.0, 10.0], [10.0; 4], [10.0, 10.0, 2.0, 10.0]]
+        );
+        assert!(joined(&translation).rows()[0].header());
+    }
+
+    #[test]
+    fn keeps_the_place_of_the_cells_of_a_row_with_exceptions() {
+        // A column before the row's cells, a cell over two columns, and a cell of the
+        // second row merged with the one above it, which takes its own row's borders.
+        let own = format!(
+            "{}{}",
+            borders([8, 16, 8, 8, 8, 8]),
+            margins(&[("left", 100)])
+        );
+        let merged = |value: &str| {
+            row("", "", 1).replace(
+                "<w:tc>",
+                &format!(
+                    r#"<w:tc><w:tcPr><w:gridSpan w:val="2"/><w:vMerge w:val="{value}"/></w:tcPr>"#
+                ),
+            )
+        };
+        let before = r#"<w:trPr><w:gridBefore w:val="1"/></w:trPr>"#;
+        let place = |row: String| row.replace("<w:trPr></w:trPr>", before);
+        let continues = place(merged("continue"))
+            .replace("<w:tr>", &format!("<w:tr><w:tblPrEx>{own}</w:tblPrEx>"));
+        let rows = [place(merged("restart")), continues, row("", "", 3)];
+        let translation = translated("", &table(&borders([4; 6]), &rows));
+        let rows = joined(&translation).rows();
+        for row in &rows[..2] {
+            assert_eq!((row.grid_before(), row.grid_after()), (1, 0));
+            assert_eq!(row.cells().len(), 1);
+            assert_eq!(row.cells()[0].grid_span(), 2);
+        }
+        let cell = &rows[1].cells()[0];
+        assert_eq!(cell.vertical_merge(), ir::VerticalMerge::Continue);
+        assert_eq!(sides(cell), ["1", "2", "1", "1"]);
+        assert_eq!(cell.margins().unwrap().start(), Pt(5.0));
+        assert_eq!(sides(&rows[0].cells()[0]), INHERIT);
+        assert_eq!(sides(&rows[2].cells()[0]), INHERIT);
+    }
+
+    #[test]
+    fn lays_the_exceptions_of_a_joined_table_s_row_over_its_own_table_s() {
+        // The first table's borders are 1 pt, the second's 2 pt; the last row of each sets
+        // insideH to 0.5 pt, and its left margin.
+        let own = format!(
+            "{}{}",
+            borders([0, 0, 0, 0, 4, 0]),
+            margins(&[("left", 100)])
+        );
+        let rows = [row("", "", 1), row(&own, "", 1)];
+        let first = table(&borders([8; 6]), &rows);
+        let second = table(
+            &format!("{}{}", borders([16; 6]), margins(&[("right", 200)])),
+            &rows,
+        );
+        let translation = translated("", &format!("{first}{second}"));
+        let edges: Vec<[String; 4]> = edges(&translation)
+            .into_iter()
+            .map(|[first, _]| first)
+            .collect();
+        assert_eq!(edges[0], INHERIT);
+        assert_eq!(edges[1], ["0.5", "1", "0.5", "1"]);
+        assert_eq!(edges[2], ["2"; 4]);
+        assert_eq!(edges[3], ["0.5", "2", "2", "2"]);
+        assert_eq!(
+            all_inside(&translation).concat(),
+            [
+                [0.0, 5.4, 0.0, 5.4],
+                [0.0, 5.0, 0.0, 5.4],
+                [0.0, 5.4, 0.0, 10.0],
+                [0.0, 5.0, 0.0, 10.0]
+            ]
+        );
+    }
+
+    #[test]
+    fn lists_only_the_exceptions_it_does_not_apply() {
+        let all = concat!(
+            r#"<w:tblW w:w="5000" w:type="dxa"/><w:jc w:val="center"/>"#,
+            r#"<w:tblCellSpacing w:w="40" w:type="dxa"/><w:tblInd w:w="300" w:type="dxa"/>"#,
+            r#"<w:shd w:val="clear" w:fill="FF0000"/><w:tblLayout w:type="fixed"/>"#
+        );
+        let entry = |at: usize, names: &str| {
+            format!(
+                ".rows[{at}]: the row's table property exceptions ({names}) are not applied; the table's are used"
+            )
+        };
+        let listed =
+            |properties: &str, rows: &[String]| left_out(&translated("", &table(properties, rows)));
+        // Word takes the width, the indent and the layout from the first row alone.
+        let applied = format!("{}{}{OFF}", borders([4; 6]), margins(&[("left", 0)]));
+        let rows = [
+            row(&format!("{applied}{all}"), "", 1),
+            row(&format!("{applied}{all}"), "", 1),
+            row(&applied, "", 1),
+        ];
+        assert_eq!(
+            listed("", &rows),
+            [
+                entry(0, "width, layout, indent, alignment, shading, cell spacing"),
+                entry(1, "alignment, shading, cell spacing"),
+            ]
+        );
+        // Those that are the table's anyway change nothing; nor does a layout of autofit,
+        // which Word ignores, or an element a w:tblPrEx may not hold.
+        let same = all.replace(r#"<w:shd w:val="clear" w:fill="FF0000"/>"#, "");
+        assert_eq!(listed(&same, &[row(&same, "", 1)]), [""; 0]);
+        let rest = r#"<w:tblLayout w:type="autofit"/><w:tblStyle w:val="None"/><w:bidiVisual/><w:tblpPr w:tblpX="100"/>"#;
+        let fixed = r#"<w:tblLayout w:type="fixed"/>"#;
+        for properties in ["", fixed] {
+            assert_eq!(listed(properties, &[row(rest, "", 1)]), [""; 0]);
+        }
+        // One alone, for the place of its name.
+        for (element, name) in [
+            (r#"<w:tblW w:w="50" w:type="pct"/>"#, "width"),
+            (r#"<w:jc w:val="right"/>"#, "alignment"),
+            (
+                r#"<w:tblCellSpacing w:w="40" w:type="dxa"/>"#,
+                "cell spacing",
+            ),
+            (r#"<w:tblInd w:w="-40" w:type="dxa"/>"#, "indent"),
+            (r#"<w:shd w:val="clear" w:fill="FF0000"/>"#, "shading"),
+            (fixed, "layout"),
+        ] {
+            assert_eq!(listed("", &[row(element, "", 1)]), [entry(0, name)]);
+        }
+    }
+
+    /// The style Parts, based on Under: Under gives margins of 10 pt and, in the first row,
+    /// a top margin of 1 pt and a left one of 2 pt; Parts gives the first row a left margin of
+    /// 3 pt, the first column a bottom one of 4 pt, the last column a top one of 5 pt, and the
+    /// bands of rows a right one of 6 pt.
+    fn parts_style() -> String {
+        let part = |kind: &str, sides: &[(&str, i32)]| {
+            format!(
+                r#"<w:tblStylePr w:type="{kind}"><w:tblPr>{}</w:tblPr></w:tblStylePr>"#,
+                margins(sides)
+            )
+        };
+        let whole = margins(&[("top", 200), ("left", 200), ("bottom", 200), ("right", 200)]);
+        format!(
+            r#"<w:style w:type="table" w:styleId="Under"><w:name w:val="Under"/><w:tblPr>{whole}</w:tblPr>{}</w:style><w:style w:type="table" w:styleId="Parts"><w:name w:val="Parts"/><w:basedOn w:val="Under"/><w:tblPr><w:tblStyleRowBandSize w:val="1"/></w:tblPr>{}{}{}{}</w:style>"#,
+            part("firstRow", &[("top", 20), ("left", 40)]),
+            part("firstRow", &[("left", 60)]),
+            part("firstCol", &[("bottom", 80), ("left", 500)]),
+            part("lastCol", &[("top", 100)]),
+            part("band1Horz", &[("right", 120), ("top", 500)]),
+        )
+    }
+
+    #[test]
+    fn gives_the_cells_of_a_format_s_part_its_cell_margins_in_words_order() {
+        let rows = [row("", "", 3), row("", "", 3), row("", "", 3)];
+        let look = ON.replace(r#"w:lastRow="1""#, r#"w:lastRow="0""#);
+        let translation = translated(&parts_style(), &table(&in_style("Parts", &look), &rows));
+        assert_eq!(
+            all_inside(&translation),
+            [
+                // The first row over the columns; the column's bottom stays.
+                vec![
+                    [1.0, 3.0, 4.0, 10.0],
+                    [1.0, 3.0, 10.0, 10.0],
+                    [1.0, 3.0, 10.0, 10.0]
+                ],
+                // The odd band, the columns over it.
+                vec![
+                    [25.0, 25.0, 4.0, 6.0],
+                    [25.0, 10.0, 10.0, 6.0],
+                    [5.0, 10.0, 10.0, 6.0]
+                ],
+                // The even band, which has no format.
+                vec![[10.0, 25.0, 4.0, 10.0], [10.0; 4], [5.0, 10.0, 10.0, 10.0]],
+            ]
+        );
+        assert_eq!(left_out(&translation), [""; 0]);
+        // A cell no format gives margins has none of its own; without the options, no cell.
+        let table_of = |look: &str| table(&in_style("Parts", look), &rows);
+        assert_eq!(joined(&translation).rows()[2].cells()[1].margins(), None);
+        let off = translated(&parts_style(), &table_of(OFF));
+        for cell in joined(&off).rows().iter().flat_map(|row| row.cells()) {
+            assert_eq!(cell.margins(), None);
+        }
+    }
+
+    #[test]
+    fn lays_written_cell_margins_over_those_of_a_conditional_format() {
+        // The first row's format gives the top 1 pt and the left 3 pt; the table writes the
+        // top, the row the left, and the second cell the bottom.
+        let cell = r#"<w:tcPr><w:tcMar><w:bottom w:w="300" w:type="dxa"/></w:tcMar></w:tcPr>"#;
+        let only_first_row = r#"<w:tblLook w:firstRow="1" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" w:noHBand="1" w:noVBand="1"/>"#;
+        let styled = |own: &str, exceptions: &str| {
+            let first = row(exceptions, "", 2).replacen(
+                "</w:tc><w:tc>",
+                &format!("</w:tc><w:tc>{cell}"),
+                1,
+            );
+            let properties = format!(r#"<w:tblStyle w:val="Parts"/>{own}{only_first_row}"#);
+            let body = table(&properties, &[first, row("", "", 1)]);
+            all_inside(&translated(&parts_style(), &body))
+        };
+        let (top, left) = (margins(&[("top", 400)]), margins(&[("left", 600)]));
+        assert_eq!(
+            styled("", ""),
+            [
+                vec![[1.0, 3.0, 10.0, 10.0], [1.0, 3.0, 15.0, 10.0]],
+                vec![[10.0; 4]]
+            ]
+        );
+        assert_eq!(
+            styled(&top, ""),
+            [
+                vec![[20.0, 3.0, 10.0, 10.0], [20.0, 3.0, 15.0, 10.0]],
+                vec![[20.0, 10.0, 10.0, 10.0]]
+            ]
+        );
+        assert_eq!(
+            styled(&top, &left),
+            [
+                vec![[20.0, 30.0, 10.0, 10.0], [20.0, 30.0, 15.0, 10.0]],
+                vec![[20.0, 10.0, 10.0, 10.0]]
+            ]
+        );
+        // The row's over the table's, on the same side.
+        assert_eq!(styled(&left, &margins(&[("left", 0)]))[0][0][1], 0.0);
+    }
+
+    #[test]
+    fn names_the_table_properties_of_conditional_formats_it_does_not_apply() {
+        let listed = |properties: &str| {
+            let style = format!(
+                r#"<w:style w:type="table" w:styleId="Some"><w:name w:val="Some"/><w:tblStylePr w:type="firstRow"><w:tblPr>{properties}</w:tblPr></w:tblStylePr></w:style>"#
+            );
+            let body = table(&in_style("Some", ON), &[row("", "", 1)]);
+            left_out(&translated(&style, &body))
+        };
+        let entry = |names: &str| {
+            format!(
+                ": the table properties ({names}) of the table style's conditional formats are not applied"
+            )
+        };
+        assert_eq!(listed(&margins(&[("left", 0)])), [""; 0]);
+        let elements = [
+            (r#"<w:jc w:val="center"/>"#.to_owned(), "alignment"),
+            (r#"<w:tblInd w:w="40" w:type="dxa"/>"#.to_owned(), "indent"),
+            (borders([4; 6]), "borders"),
+            (
+                r#"<w:shd w:val="clear" w:fill="FF0000"/>"#.to_owned(),
+                "shading",
+            ),
+            (
+                r#"<w:tblCellSpacing w:w="40" w:type="dxa"/>"#.to_owned(),
+                "cell spacing",
+            ),
+        ];
+        for (element, name) in &elements {
+            assert_eq!(listed(element), [entry(name)]);
+        }
+        let (all, names): (Vec<String>, Vec<&str>) = elements.into_iter().unzip();
+        assert_eq!(listed(&all.concat()), [entry(&names.join(", "))]);
+    }
+}
