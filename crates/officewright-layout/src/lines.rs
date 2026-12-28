@@ -658,20 +658,12 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     kind: UnitKind::Zero { item: index },
                     width: Pt(0.0),
                 }),
-                // The separator is [`SEPARATOR_LENGTH`] long, or as wide as a narrower
-                // column (a hypothesis until a Word render), and so is the continuation
-                // separator in Word 2013 and later (mode 15: Word's renders of
-                // `E-footnote-long.docx`, `E-footnote-long-notice.docx` and
-                // `E-footnote-no-room.docx`). Word 2010 (mode 14) draws the continuation
-                // separator as wide as the column (`business/form-ec-state-aid-notification-de`
-                // on its page 16, `-el` on its pages 15, 16 and 20), and so do the older
-                // modes here.
-                Item::Separator(continuation, _) => units.push(Unit {
+                // One not as wide as the column is [`SEPARATOR_LENGTH`] long, or as wide as a
+                // narrower column (a hypothesis until a Word render).
+                Item::Separator(wide, _) => units.push(Unit {
                     range: start..start + PLACEHOLDER_MARK.len_utf8(),
                     kind: UnitKind::Zero { item: index },
-                    width: if *continuation
-                        && self.document.settings().compat_mode() < CompatMode::Word2013
-                    {
+                    width: if *wide {
                         self.width
                     } else {
                         Pt(SEPARATOR_LENGTH.min(self.width.0))

@@ -350,11 +350,13 @@ pub(crate) struct PageBox {
 }
 
 /// A floating object drawn on a page: in front of the text or behind it, its place in the
-/// stack of floating objects, and what it draws.
+/// stack of floating objects, the top and bottom of its frame, and what it draws.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Float {
     pub(crate) behind: bool,
     pub(crate) z_order: u32,
+    pub(crate) top: Pt,
+    pub(crate) bottom: Pt,
     pub(crate) items: Vec<DisplayItem>,
 }
 
@@ -1801,6 +1803,8 @@ impl Painting<'_, '_, '_> {
         self.floats.push(Float {
             behind: object.behind_text(),
             z_order: object.z_order(),
+            top: at.y,
+            bottom: Pt(at.y.0 + object.size().height().0),
             items,
         });
     }
@@ -2884,6 +2888,8 @@ mod tests {
         let float = |behind, z_order, x| Float {
             behind,
             z_order,
+            top: Pt(0.0),
+            bottom: Pt(1.0),
             items: vec![rect(x)],
         };
         let floats = vec![
