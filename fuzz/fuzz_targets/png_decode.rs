@@ -1,14 +1,17 @@
 //! Reads PNG files as `Image::from_bytes_with_parts` does, and writes a PDF that draws them: the
 //! chunk reader, the decompression and its size checks, unfiltering, Adam7 interlacing
-//! and the split into colour and alpha; and cuts a part out of them, which the last bytes of
-//! the input choose.
+//! and the split into colour and alpha; and cuts two parts out of them, which the last bytes of
+//! the input choose. A document that cuts the same parts as it is written, row by row or in
+//! several readings where few bytes of them are held at a time, must hold the same.
 //!
 //! Each chunk's CRC is written anew before reading, so that a mutation of a chunk reaches
 //! the code behind the CRC check; the unit tests check the CRC check itself.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use officewright_pdf::{Document, Image, ImageAllowance, ImagePart, PageSize, Pt, Uncut};
+use officewright_pdf::{
+    Document, Image, ImageAllowance, ImageFile, ImagePart, PageSize, Pt, Uncut,
+};
 
 const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -51,6 +54,34 @@ fn with_crcs(data: &[u8]) -> Vec<u8> {
     data
 }
 
+/// The objects of a PDF that draws `images` and holds `held` bytes of their parts at a time,
+/// but for those that say nothing: a part to be cut has a number for an alpha it may not have.
+fn drawn(images: &[Image], held: usize) -> Vec<u8> {
+    let mut doc = Document::new();
+    let page = doc.add_page(PageSize::A4).expect("a page");
+    for image in images {
+        page.draw_image(image, Pt(0.0), Pt(0.0), Pt(100.0), Pt(100.0))
+            .expect("an image drawn");
+    }
+    doc.set_image_allowance(ImageAllowance::default().with_held(held));
+    let mut pdf = Vec::new();
+    let uncut = doc.write_naming_uncut(&mut pdf).expect("a PDF");
+    assert_eq!(uncut, []);
+    let end = pdf.windows(7).rposition(|bytes| bytes == b"xref\n0 ");
+    pdf.truncate(end.expect("a cross-reference table"));
+    let mut objects = Vec::new();
+    for object in pdf.split_inclusive(|&byte| byte == b'\n') {
+        objects.extend_from_slice(object);
+        if objects.ends_with(b" 0 obj\nnull\nendobj\n") {
+            objects.truncate(objects.len() - b" 0 obj\nnull\nendobj\n".len());
+            while objects.last().is_some_and(u8::is_ascii_digit) {
+                objects.pop();
+            }
+        }
+    }
+    objects
+}
+
 fuzz_target!(|data: &[u8]| {
     if !data.starts_with(SIGNATURE) {
         return;
@@ -59,14 +90,19 @@ fuzz_target!(|data: &[u8]| {
         let byte = data.get(data.len().wrapping_sub(at)).copied().unwrap_or(0);
         u32::from(byte) % below
     };
-    let mut part = (0, 0);
+    let file = with_crcs(data);
+    let mut chosen = Vec::new();
     let mut allowance = ImageAllowance::default();
-    let read = Image::from_bytes_with_parts(with_crcs(data), &mut allowance, |width, height| {
+    let read = Image::from_bytes_with_parts(file.as_slice(), &mut allowance, |width, height| {
         let of = ImagePart::new(0, 0, width, height);
         let (x, y) = (number(1, width), number(2, height));
         let (width, height) = (width - x, height - y);
-        part = (width - number(3, width), height - number(4, height));
-        vec![of, ImagePart::new(x, y, part.0, part.1)]
+        let (width, height) = (width - number(3, width), height - number(4, height));
+        chosen = vec![
+            ImagePart::new(x, y, width, height),
+            ImagePart::new(0, 0, width, height),
+        ];
+        [&[of], chosen.as_slice()].concat()
     });
     let Ok(mut parts) = read else {
         return;
@@ -76,19 +112,24 @@ fuzz_target!(|data: &[u8]| {
     if u64::from(image.width()) * u64::from(image.height()) > 1 << 20 {
         return;
     }
-    let cut = match parts.remove(0) {
-        Ok(cut) => cut,
-        // Its rows are too long to cut, or the file takes long to unpack.
-        Err(Uncut::Allowance) => return,
-        Err(why) => panic!("a part of a PNG image is not cut: {why:?}"),
-    };
-    assert_eq!((cut.width(), cut.height()), part);
-    let mut doc = Document::new();
-    let Ok(page) = doc.add_page(PageSize::A4) else {
-        return;
-    };
-    let mut draw = |image| page.draw_image(image, Pt(0.0), Pt(0.0), Pt(100.0), Pt(100.0));
-    if draw(&image).is_ok() && draw(&cut).is_ok() {
-        let _ = doc.to_bytes();
+    let mut cut = Vec::new();
+    for (part, chosen) in parts.into_iter().zip(&chosen) {
+        let part = match part {
+            Ok(part) => part,
+            // Its rows are too long to cut, or the file takes long to unpack.
+            Err(Uncut::Allowance) => return,
+            Err(why) => panic!("a part of a PNG image is not cut: {why:?}"),
+        };
+        let size = (part.width(), part.height());
+        assert_eq!(size, (chosen.width(), chosen.height()));
+        cut.push(part);
     }
+    let file = ImageFile::from_bytes(file).expect("the file reads again");
+    let to_cut: Vec<Image> = chosen
+        .iter()
+        .map(|&part| file.part(part).expect("a part inside the image"))
+        .collect();
+    let at_once = drawn(&cut, usize::MAX);
+    assert!(at_once == drawn(&to_cut, 1 << number(5, 20)), "{chosen:?}");
+    drawn(&[image], usize::MAX);
 });
