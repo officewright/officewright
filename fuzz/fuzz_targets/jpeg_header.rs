@@ -19,12 +19,20 @@ fn drawn(image: &Image) -> Vec<u8> {
 
 /// The JPEG file in `pdf`, which holds one image.
 fn jpeg_file(pdf: &[u8]) -> &[u8] {
-    let after = |text: &[u8], from: usize| {
-        let found = pdf[from..].windows(text.len()).position(|at| at == text);
-        from + found.expect("an image object") + text.len()
+    let find = |text: &[u8]| {
+        let found = pdf.windows(text.len()).position(|at| at == text);
+        found.expect("an image object")
     };
-    let start = after(b"\nstream\n", after(b"/Filter /DCTDecode ", 0));
-    &pdf[start..after(b"\nendstream\nendobj\n", start) - b"\nendstream\nendobj\n".len()]
+    let filter = find(b" /Filter /DCTDecode ");
+    let length = pdf[..filter]
+        .rsplit(|&byte| byte == b' ')
+        .next()
+        .expect("a length");
+    let length = std::str::from_utf8(length).expect("digits");
+    let length: usize = length.parse().expect("a length");
+    let end = pdf[filter..].windows(8).position(|at| at == b"\nstream\n");
+    let start = filter + end.expect("a stream") + 8;
+    &pdf[start..start + length]
 }
 
 /// Checks that `jpeg` has nothing between its segments, and no segments but tables, headers of
