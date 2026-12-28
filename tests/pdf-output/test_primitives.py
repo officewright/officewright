@@ -44,6 +44,7 @@ RED = (255, 0, 0)
 YELLOW = (255, 255, 0)
 BLUE = (0, 0, 255)
 GREY = (192, 192, 192)
+GREEN = (0, 128, 0)
 
 # Points of the page in PDF coordinates (x, y from the bottom left) and their colour.
 PIXELS = (
@@ -64,6 +65,16 @@ PIXELS = (
     ((375, 325), BLUE),
     ((325, 375), WHITE),
     ((425, 275), WHITE),
+    # The stars: a point and the middle, which the even-odd rule leaves out.
+    ((122, 250), GREEN),
+    ((122, 220), WHITE),
+    ((242, 250), GREEN),
+    ((242, 220), GREEN),
+    # The clip by the even-odd rule: between the two squares, in the inner one, and
+    # outside.
+    ((335, 220), GREEN),
+    ((370, 220), WHITE),
+    ((310, 160), WHITE),
 )
 
 

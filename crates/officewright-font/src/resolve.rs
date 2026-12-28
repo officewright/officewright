@@ -35,6 +35,8 @@ pub struct FontRequest {
     bold: bool,
     italic: bool,
     generic: Option<GenericFamily>,
+    alternative: Option<String>,
+    unknown_generic: GenericFamily,
 }
 
 impl FontRequest {
@@ -45,6 +47,8 @@ impl FontRequest {
             bold: false,
             italic: false,
             generic: None,
+            alternative: None,
+            unknown_generic: GenericFamily::default(),
         }
     }
 
@@ -61,10 +65,40 @@ impl FontRequest {
     }
 
     /// Says what kind of typeface the family is, for choosing a fallback. Without it,
-    /// the fallback is sans-serif, except for the families whose kind is known: those
-    /// with a substitute and the common fonts the fallbacks are chosen from.
+    /// the fallback is of the family's own kind when that is known (a font with a
+    /// substitute, or a common font of Windows and Office), else of that of its
+    /// [other name](Self::alternative), and otherwise of the kind
+    /// [`generic_if_unknown`](Self::generic_if_unknown) gives.
     pub fn generic(mut self, generic: GenericFamily) -> Self {
         self.generic = Some(generic);
+        self
+    }
+
+    /// Says what kind of typeface to fall back to when neither [`generic`](Self::generic)
+    /// nor the family's name or its other name tells its kind: sans-serif unless this says
+    /// otherwise. Word shows a font it knows nothing about in Times New Roman, a serif one.
+    pub fn generic_if_unknown(mut self, generic: GenericFamily) -> Self {
+        self.unknown_generic = generic;
+        self
+    }
+
+    /// Gives another name of the family, as a document's font table does (`w:altName` of
+    /// WordprocessingML): when neither the family nor a substitute for it is available,
+    /// the font of this name is used, or a substitute for that one, before a fallback.
+    ///
+    /// ```
+    /// use officewright_font::{FontBook, FontRequest};
+    ///
+    /// let mut book = FontBook::new();
+    /// book.add_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data"))?;
+    /// let request = FontRequest::new("Unknown Sans").alternative("Officewright Test");
+    /// let resolution = book.resolve(&request);
+    /// assert_eq!(resolution.family(), Some("Officewright Test"));
+    /// assert_eq!(resolution.alternative(), Some("Officewright Test"));
+    /// # Ok::<(), officewright_font::Error>(())
+    /// ```
+    pub fn alternative(mut self, family: impl Into<String>) -> Self {
+        self.alternative = Some(family.into());
         self
     }
 
@@ -88,10 +122,33 @@ impl FontRequest {
         self.generic
     }
 
-    /// The request as it is compared: family name without regard to case.
-    fn key(&self) -> (String, bool, bool, Option<GenericFamily>) {
-        (name_key(&self.family), self.bold, self.italic, self.generic)
+    /// The other name of the family, if one was given.
+    pub fn alternative_family(&self) -> Option<&str> {
+        self.alternative.as_deref()
     }
+
+    /// The request as it is compared: family names without regard to case.
+    fn key(&self) -> RequestKey {
+        RequestKey {
+            family: name_key(&self.family),
+            bold: self.bold,
+            italic: self.italic,
+            generic: self.generic,
+            alternative: self.alternative.as_deref().map(name_key),
+            unknown_generic: self.unknown_generic,
+        }
+    }
+}
+
+/// What two requests have in common that are answered alike.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct RequestKey {
+    family: String,
+    bold: bool,
+    italic: bool,
+    generic: Option<GenericFamily>,
+    alternative: Option<String>,
+    unknown_generic: GenericFamily,
 }
 
 /// How a [`FontRequest`] was resolved.
@@ -117,8 +174,9 @@ pub enum ResolutionKind {
     /// replaces it, so text lays out the same.
     MetricCompatible,
     /// Neither the requested family nor a metric-compatible substitute is available; a
-    /// font of similar design (Caladea for Cambria) or a common font of the same
-    /// generic family replaces it, and text lays out differently.
+    /// font of similar design (Caladea for Cambria), the font of the request's
+    /// [alternative name](FontRequest::alternative) or a common font of the same generic
+    /// family replaces it, and text lays out differently.
     Fallback,
     /// No font could be found at all.
     Missing,
@@ -131,6 +189,16 @@ enum Likeness {
     Metrics,
     /// A similar design with other metrics: [`SIMILAR_DESIGNS`].
     Design,
+}
+
+/// A free font that would have been used for a family had it been installed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Uninstalled {
+    name: &'static str,
+    likeness: Likeness,
+    /// It stands for the font of the request's [alternative name](FontRequest::alternative),
+    /// not for the family.
+    of_alternative: bool,
 }
 
 /// Which name of a face matched, for [`ResolutionKind::OtherName`].
@@ -150,8 +218,9 @@ pub struct Resolution {
     kind: ResolutionKind,
     other_name: Option<OtherName>,
     instance: Option<String>,
-    uninstalled_substitute: Option<(String, Likeness)>,
+    uninstalled_substitute: Option<Uninstalled>,
     similar_design: bool,
+    by_alternative: bool,
     synthetic_bold: bool,
     synthetic_italic: bool,
     unrequested_bold: bool,
@@ -159,6 +228,26 @@ pub struct Resolution {
 }
 
 impl Resolution {
+    /// `face` chosen for `request` as `kind` says, with the styles it lacks.
+    fn new(request: &FontRequest, face: Option<(FaceId, &FaceInfo)>, kind: ResolutionKind) -> Self {
+        Self {
+            request: request.clone(),
+            face: face.map(|(id, _)| id),
+            family: face.and_then(|(_, info)| info.names().family().map(str::to_owned)),
+            kind,
+            other_name: None,
+            instance: None,
+            uninstalled_substitute: None,
+            similar_design: false,
+            by_alternative: false,
+            synthetic_bold: face
+                .is_some_and(|(_, info)| request.bold && info.weight() < BOLD_WEIGHT),
+            synthetic_italic: face.is_some_and(|(_, info)| request.italic && !info.is_italic()),
+            unrequested_bold: face.is_some_and(|(_, info)| !request.bold && info.is_bold()),
+            typographic_ascent: false,
+        }
+    }
+
     /// The request.
     pub fn request(&self) -> &FontRequest {
         &self.request
@@ -179,21 +268,25 @@ impl Resolution {
         self.kind
     }
 
-    /// For [`ResolutionKind::VariableInstance`], the subfamily name of the requested
-    /// instance, such as "SemiBold".
+    /// The subfamily name of the instance of a variable font that the request names, such
+    /// as "SemiBold", whose default instance is used instead: for
+    /// [`ResolutionKind::VariableInstance`], and for [`ResolutionKind::Fallback`] when the
+    /// request's [alternative name](FontRequest::alternative) names it.
     pub fn variable_instance(&self) -> Option<&str> {
         self.instance.as_deref()
     }
 
     /// For [`ResolutionKind::Fallback`], the free metric-compatible substitute that would
     /// have been used had it been installed, such as Carlito for Calibri: a font the user
-    /// can install. `None` when the family has none, and when the request is for the free
+    /// can install. It is that of the request's
+    /// [alternative name](FontRequest::alternative) for a family without one. `None` when
+    /// neither has one, and when the request is for the free
     /// font itself, whose Microsoft counterpart is not one to advise. A family without
     /// one may have a font of similar design instead:
     /// [`uninstalled_similar_design`](Self::uninstalled_similar_design).
     pub fn uninstalled_substitute(&self) -> Option<&str> {
         match &self.uninstalled_substitute {
-            Some((substitute, Likeness::Metrics)) => Some(substitute),
+            Some(free) if free.likeness == Likeness::Metrics => Some(free.name),
             _ => None,
         }
     }
@@ -204,9 +297,20 @@ impl Resolution {
     /// has none, and when the request is for the free font itself.
     pub fn uninstalled_similar_design(&self) -> Option<&str> {
         match &self.uninstalled_substitute {
-            Some((substitute, Likeness::Design)) => Some(substitute),
+            Some(free) if free.likeness == Likeness::Design => Some(free.name),
             _ => None,
         }
+    }
+
+    /// For [`ResolutionKind::Fallback`], the request's
+    /// [alternative name](FontRequest::alternative) when the face was found by it: it is
+    /// the font of that name or a substitute for it. `None` when the face was found
+    /// otherwise.
+    pub fn alternative(&self) -> Option<&str> {
+        self.request
+            .alternative
+            .as_deref()
+            .filter(|_| self.by_alternative)
     }
 
     /// Whether bold was requested but the face is not bold, so it has to be emboldened
@@ -278,6 +382,7 @@ impl fmt::Display for Resolution {
             return f.write_str(" → no font available");
         };
         write!(f, " → \"{family}\"")?;
+        let alternative = self.request.alternative.as_deref().unwrap_or_default();
         match self.kind {
             ResolutionKind::Exact | ResolutionKind::Missing => {}
             ResolutionKind::Alias => f.write_str(" (Windows font alias)")?,
@@ -295,19 +400,50 @@ impl fmt::Display for Resolution {
                 self.instance.as_deref().unwrap_or_default()
             )?,
             ResolutionKind::MetricCompatible => f.write_str(" (metric-compatible substitute)")?,
+            ResolutionKind::Fallback if self.by_alternative => {
+                write!(
+                    f,
+                    " (fallback; the document gives \"{alternative}\" as the font's other name"
+                )?;
+                if let Some(instance) = &self.instance {
+                    write!(
+                        f,
+                        ", which is the named instance \"{instance}\" of a variable font; its \
+                         default instance is used"
+                    )?;
+                }
+                f.write_str(")")?;
+            }
             ResolutionKind::Fallback if self.similar_design => f.write_str(
                 " (fallback of similar design; it is not metric-compatible, so text may lay \
                  out differently than in Word)",
             )?,
             ResolutionKind::Fallback => match &self.uninstalled_substitute {
-                Some((substitute, Likeness::Metrics)) => write!(
-                    f,
-                    " (fallback; metric-compatible substitute \"{substitute}\" is not installed)"
-                )?,
-                Some((substitute, Likeness::Design)) => write!(
-                    f,
-                    " (fallback; \"{substitute}\", of similar design, is not installed)"
-                )?,
+                Some(free) => {
+                    f.write_str(" (fallback; ")?;
+                    if free.of_alternative {
+                        write!(
+                            f,
+                            "the document gives \"{alternative}\" as the font's other name, whose "
+                        )?;
+                    }
+                    let name = free.name;
+                    match free.likeness {
+                        Likeness::Metrics => write!(
+                            f,
+                            "metric-compatible substitute \"{name}\" is not installed)"
+                        )?,
+                        Likeness::Design if free.of_alternative => {
+                            write!(
+                                f,
+                                "substitute of similar design \"{name}\" is not installed)"
+                            )?;
+                        }
+                        Likeness::Design => {
+                            write!(f, "\"{name}\", of similar design, is not installed)")?;
+                        }
+                    }
+                }
                 None => f.write_str(" (fallback; not installed)")?,
             },
         }
@@ -355,6 +491,14 @@ const WINDOWS_ALIASES: [(&str, &str); 23] = [
     ("times new roman tur", "Times New Roman"),
     ("tms rmn", "MS Serif"),
 ];
+
+/// The family Windows maps the normalized name `key` to ([`WINDOWS_ALIASES`]).
+fn alias_of(key: &str) -> Option<&'static str> {
+    WINDOWS_ALIASES
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, target)| *target)
+}
 
 /// Families of Microsoft fonts and free fonts with the same advance widths and line
 /// height, so a document lays out the same with either.
@@ -440,9 +584,11 @@ impl Pair {
 /// font, its metric-compatible substitutes, then fonts common on macOS and Linux. A
 /// requested family that is in one of these lists has that generic family.
 ///
-/// Word itself falls back through the Windows font mapper, which uses the PANOSE,
-/// character set and pitch that the document's font table records; this list is an
-/// approximation until the document readers pass those on.
+/// Word itself falls back through the Windows font mapper, which weighs the PANOSE,
+/// character set and pitch that the document's font table records; these lists stand for
+/// it by the generic family alone. A family the table says nothing about falls back to
+/// Times New Roman in Word (`contract-hhs-teaming-agreement`, Helvetica Neue), which a
+/// request asks for with [`FontRequest::generic_if_unknown`].
 const FALLBACKS: [(GenericFamily, [&str; 6]); 3] = [
     (
         GenericFamily::SansSerif,
@@ -479,6 +625,267 @@ const FALLBACKS: [(GenericFamily, [&str; 6]); 3] = [
     ),
 ];
 
+/// The generic families of common fonts of Windows and Office that have no substitute, by
+/// normalized name: Word has them, so text that asks for one looks in Word as its kind
+/// does, also where the document's font table has no entry for it or a wrong one, as other
+/// programs write (LibreOffice gives Segoe UI and Tahoma as serif fonts). The symbol fonts
+/// are among those without serifs, as which text in them is drawn.
+///
+/// They are the families of Microsoft's lists of the fonts of Windows 10 and 11 and of the
+/// cloud fonts of Office, and some that earlier versions installed, such as Arial Unicode MS,
+/// whose Latin letters clearly have serifs, have none or are all of one width. A family that
+/// is a weight, a width or an optical size of another is not listed beside it
+/// ([`STYLE_WORDS`]). Scripts, handwriting and ornamental fonts have no fallback of their
+/// kind, and of the fonts for East Asian and other scripts only some are listed.
+const KNOWN_FAMILIES: [(GenericFamily, &[&str]); 3] = [
+    (
+        GenericFamily::SansSerif,
+        &[
+            "abadi",
+            "agency fb",
+            "aptos",
+            "arial nova",
+            "arial rounded mt bold",
+            "arial unicode ms",
+            "avenir next lt pro",
+            "bahnschrift",
+            "berlin sans fb",
+            "bierstadt",
+            "biome",
+            "britannic bold",
+            "calibri light",
+            "candara",
+            "century gothic",
+            "comic sans ms",
+            "congenial",
+            "corbel",
+            "daytona",
+            "dengxian",
+            "dubai",
+            "ebrima",
+            "eras bold itc",
+            "eras demi itc",
+            "eras light itc",
+            "eras medium itc",
+            "franklin gothic",
+            "gadugi",
+            "gill sans",
+            "gill sans mt",
+            "gill sans nova",
+            "grandview",
+            "grotesque",
+            "haettenschweiler",
+            "impact",
+            "leelawadee",
+            "leelawadee ui",
+            "lucida sans",
+            "lucida sans unicode",
+            "maiandra gd",
+            "malgun gothic",
+            "microsoft jhenghei",
+            "microsoft jhenghei ui",
+            "microsoft sans serif",
+            "microsoft yahei",
+            "microsoft yahei ui",
+            "ms reference sans serif",
+            "ms sans serif",
+            "neue haas grotesk text pro",
+            "news gothic mt",
+            "nirmala text",
+            "nirmala ui",
+            "posterama",
+            "quire sans",
+            "seaford",
+            "segoe ui",
+            "segoe ui emoji",
+            "segoe ui historic",
+            "segoe ui symbol",
+            "segoe ui variable",
+            "selawik",
+            "skeena",
+            "source sans pro",
+            "speak pro",
+            "tahoma",
+            "tenorite",
+            "trade gothic next",
+            "trade gothic next rounded",
+            "trebuchet ms",
+            "tw cen mt",
+            "univers",
+            "verdana",
+            "verdana pro",
+            "webdings",
+            "wingdings 2",
+            "wingdings 3",
+            "等线",
+        ],
+    ),
+    (
+        GenericFamily::Serif,
+        &[
+            "amasis mt pro",
+            "aptos serif",
+            "baskerville old face",
+            "bell mt",
+            "bernard mt condensed",
+            "bodoni mt",
+            "bodoni mt poster compressed",
+            "book antiqua",
+            "bookman old style",
+            "californian fb",
+            "calisto mt",
+            "cambria math",
+            "centaur",
+            "century",
+            "century schoolbook",
+            "constantia",
+            "cooper black",
+            "elephant",
+            "elephant pro",
+            "footlight mt light",
+            "garamond",
+            "georgia",
+            "georgia pro",
+            "gloucester mt extra condensed",
+            "goudy old style",
+            "high tower text",
+            "lucida bright",
+            "lucida fax",
+            "modern no. 20",
+            "ms serif",
+            "palatino linotype",
+            "perpetua",
+            "perpetua titling mt",
+            "rockwell",
+            "rockwell nova",
+            "sabon next lt",
+            "sagona",
+            "sitka",
+            "sylfaen",
+            "tisa offc serif pro",
+            "walbaum",
+        ],
+    ),
+    (
+        GenericFamily::Monospace,
+        &[
+            "aptos mono",
+            "cascadia code",
+            "cascadia mono",
+            "consolas",
+            "lucida console",
+            "lucida sans typewriter",
+            "ocr a extended",
+            "ocrb",
+        ],
+    ),
+];
+
+/// The words that name a weight, a width or an optical size at the end of the name of a
+/// family of its own, such as "Source Sans Pro SemiBold" and "Segoe UI Variable Small":
+/// the family is of the kind of the one named without them. Some are shortened as the
+/// fonts of Windows and Office shorten them ("Gill Sans Nova Cond XBd").
+const STYLE_WORDS: [&str; 35] = [
+    "banner",
+    "black",
+    "bold",
+    "book",
+    "cond",
+    "condensed",
+    "demi",
+    "demibold",
+    "display",
+    "ext",
+    "extra",
+    "extrabold",
+    "extralight",
+    "heading",
+    "heavy",
+    "hv",
+    "hvycd",
+    "light",
+    "lt",
+    "medium",
+    "narrow",
+    "regular",
+    "roman",
+    "semi",
+    "semibold",
+    "semicondensed",
+    "semilight",
+    "small",
+    "subheading",
+    "text",
+    "thin",
+    "ultra",
+    "ultralight",
+    "ultrathin",
+    "xbd",
+];
+
+/// The generic family that the family with the normalized name `family` is known to have:
+/// that of a list it is in, or that the family it is a weight, a width or an optical size of
+/// is in.
+fn known_generic(family: &str) -> Option<GenericFamily> {
+    let mut family = family;
+    loop {
+        let generic = listed_generic(family);
+        if generic.is_some() {
+            return generic;
+        }
+        let (rest, word) = family.rsplit_once(' ')?;
+        if !STYLE_WORDS.contains(&word) {
+            return None;
+        }
+        family = rest;
+    }
+}
+
+/// The generic family of the list that has the normalized name `family`.
+fn listed_generic(family: &str) -> Option<GenericFamily> {
+    let fallback = FALLBACKS
+        .iter()
+        .find(|(_, names)| names.iter().any(|name| name_key(name) == family));
+    fallback.map(|(generic, _)| *generic).or_else(|| {
+        KNOWN_FAMILIES
+            .iter()
+            .find(|(_, names)| names.contains(&family))
+            .map(|(generic, _)| *generic)
+    })
+}
+
+/// What the tables here know of a family, for its fallback.
+struct Known {
+    generic: Option<GenericFamily>,
+    /// Its free substitute, or else the free font of similar design.
+    free: Option<Uninstalled>,
+}
+
+impl Known {
+    /// Of the family that the normalized name `key` stands for: the font Windows takes for
+    /// it, or the name itself.
+    fn of(key: &str, of_alternative: bool) -> Self {
+        let family = alias_of(key).map_or_else(|| key.to_owned(), name_key);
+        let metrics = Pair::of(&METRIC_COMPATIBLE, &family);
+        let design = Pair::of(&SIMILAR_DESIGNS, &family);
+        let free = |pair: Option<Pair>, likeness| {
+            pair.filter(|pair| pair.other_is_free)
+                .map(|pair| Uninstalled {
+                    name: pair.other,
+                    likeness,
+                    of_alternative,
+                })
+        };
+        Self {
+            generic: metrics
+                .or(design)
+                .map(|pair| pair.generic)
+                .or_else(|| known_generic(&family)),
+            free: free(metrics, Likeness::Metrics).or(free(design, Likeness::Design)),
+        }
+    }
+}
+
 /// The weight from which a face counts as bold. Word knows only bold on or off; a
 /// lighter face is emboldened artificially. 600 is `FW_SEMIBOLD` among the weights of
 /// Windows' LOGFONT. The threshold is ours: Microsoft does not document when Word or
@@ -506,8 +913,11 @@ impl FontBook {
     ///    so a document written in Carlito uses Calibri where only Calibri is installed.
     /// 6. A font of similar design that lays out differently: Caladea for Cambria, and
     ///    Cambria for Caladea. It is reported as a fallback.
-    /// 7. A common font of the request's generic family, or of the family's own if it
-    ///    is a known one, else sans-serif.
+    /// 7. The font of the request's [alternative name](FontRequest::alternative), found by
+    ///    the steps above, a substitute for it included. It is reported as a fallback.
+    /// 8. A common font of the request's generic family, or of the family's own if it
+    ///    is a known one, else of that of the alternative name, else of the request's
+    ///    [`generic_if_unknown`](FontRequest::generic_if_unknown).
     ///
     /// Among the faces of the family, the one closest to the requested style wins:
     /// upright text takes an upright face if there is one, then the closest weight
@@ -515,102 +925,94 @@ impl FontBook {
     /// an upright face slanted (synthetic italic). Ties go to document fonts, then user
     /// fonts, then system fonts.
     pub fn resolve(&self, request: &FontRequest) -> Resolution {
-        let resolution = |face: Option<(FaceId, &FaceInfo)>, kind| {
-            let family = face.and_then(|(_, info)| info.names().family().map(str::to_owned));
-            Resolution {
-                request: request.clone(),
-                face: face.map(|(id, _)| id),
-                family,
-                kind,
-                other_name: None,
-                instance: None,
-                uninstalled_substitute: None,
-                similar_design: false,
-                synthetic_bold: face
-                    .is_some_and(|(_, info)| request.bold && info.weight() < BOLD_WEIGHT),
-                synthetic_italic: face.is_some_and(|(_, info)| request.italic && !info.is_italic()),
-                unrequested_bold: face.is_some_and(|(_, info)| !request.bold && info.is_bold()),
-                typographic_ascent: false,
-            }
-        };
         let key = name_key(&request.family);
         if key.is_empty() {
-            return resolution(None, ResolutionKind::Missing);
+            return Resolution::new(request, None, ResolutionKind::Missing);
         }
-        if let Some(face) = self.find_family(&key, request) {
-            return resolution(Some(face), ResolutionKind::Exact);
+        if let Some(resolution) = self.resolve_name(&key, request) {
+            return resolution;
         }
-        let alias = WINDOWS_ALIASES
-            .iter()
-            .find(|(name, _)| *name == key)
-            .map(|(_, target)| *target);
-        if let Some(face) = alias.and_then(|target| self.find_family(&name_key(target), request)) {
-            return resolution(Some(face), ResolutionKind::Alias);
-        }
-        if let Some((face, other_name)) = self.find_other_name(&key, request) {
-            let named = matches!(other_name, OtherName::Full | OtherName::PostScript);
-            let resolution = resolution(Some(face), ResolutionKind::OtherName);
+        let alternative = request.alternative.as_deref().map(name_key);
+        let alternative = alternative.filter(|name| !name.is_empty() && *name != key);
+        if let Some(found) = alternative
+            .as_deref()
+            .and_then(|name| self.resolve_name(name, request))
+        {
             return Resolution {
-                other_name: Some(other_name),
-                // A full or PostScript name names the face, its weight included.
-                unrequested_bold: resolution.unrequested_bold && !named,
-                ..resolution
+                by_alternative: true,
+                kind: ResolutionKind::Fallback,
+                ..found
             };
         }
-        if let Some((face, instance)) = self.find_instance(&key, request) {
-            return Resolution {
-                instance: Some(instance.to_owned()),
-                ..resolution(Some(face), ResolutionKind::VariableInstance)
-            };
-        }
-        // The family the name stands for: the alias target, or the name itself.
-        let family = alias.map_or(key, name_key);
-        let known = Pair::of(&METRIC_COMPATIBLE, &family);
-        if let Some(face) = known.and_then(|pair| self.find_other(pair, request)) {
-            return Resolution {
-                typographic_ascent: TYPOGRAPHIC_ASCENT.contains(&family.as_str()),
-                ..resolution(Some(face), ResolutionKind::MetricCompatible)
-            };
-        }
-        let similar_design = Pair::of(&SIMILAR_DESIGNS, &family);
-        if let Some(face) = similar_design.and_then(|pair| self.find_other(pair, request)) {
-            return Resolution {
-                similar_design: true,
-                ..resolution(Some(face), ResolutionKind::Fallback)
-            };
-        }
+        // Word has the common fonts, so the text looks there as the first of the two names
+        // that is one of them does.
+        let family = Known::of(&key, false);
+        let other = alternative.map(|name| Known::of(&name, true));
         let generic = request
             .generic
-            .or(known.or(similar_design).map(|pair| pair.generic))
-            .or_else(|| {
-                FALLBACKS
-                    .iter()
-                    .find(|(_, names)| names.iter().any(|name| name_key(name) == family))
-                    .map(|(generic, _)| *generic)
-            })
-            .unwrap_or_default();
+            .or(family.generic)
+            .or(other.as_ref().and_then(|other| other.generic))
+            .unwrap_or(request.unknown_generic);
+        // Neither substitute is installed; the report names the free one there is, the
+        // font a user can install.
+        let uninstalled = family.free.or_else(|| other.and_then(|other| other.free));
         let fallbacks = FALLBACKS
             .iter()
             .find(|(candidate, _)| *candidate == generic)
             .map(|(_, names)| names.as_slice())
             .unwrap_or_default();
-        // Neither substitute is installed; the report names the free one there is, the
-        // font a user can install.
-        let free = |pair: Option<Pair>, likeness| {
-            pair.filter(|pair| pair.other_is_free)
-                .map(|pair| (pair.other, likeness))
-        };
-        let uninstalled = free(known, Likeness::Metrics).or(free(similar_design, Likeness::Design));
         for name in fallbacks {
             if let Some(face) = self.find_any(name, request) {
                 return Resolution {
-                    uninstalled_substitute: uninstalled
-                        .map(|(name, likeness)| (name.to_owned(), likeness)),
-                    ..resolution(Some(face), ResolutionKind::Fallback)
+                    uninstalled_substitute: uninstalled,
+                    ..Resolution::new(request, Some(face), ResolutionKind::Fallback)
                 };
             }
         }
-        resolution(None, ResolutionKind::Missing)
+        Resolution::new(request, None, ResolutionKind::Missing)
+    }
+
+    /// The face for `request` that the family with the normalized name `key` leads to:
+    /// steps 1 to 6 of [`resolve`](Self::resolve), all but the fallbacks.
+    fn resolve_name(&self, key: &str, request: &FontRequest) -> Option<Resolution> {
+        if let Some(face) = self.find_family(key, request) {
+            return Some(Resolution::new(request, Some(face), ResolutionKind::Exact));
+        }
+        let alias = alias_of(key);
+        if let Some(face) = alias.and_then(|target| self.find_family(&name_key(target), request)) {
+            return Some(Resolution::new(request, Some(face), ResolutionKind::Alias));
+        }
+        if let Some((face, other_name)) = self.find_other_name(key, request) {
+            let named = matches!(other_name, OtherName::Full | OtherName::PostScript);
+            let resolution = Resolution::new(request, Some(face), ResolutionKind::OtherName);
+            return Some(Resolution {
+                other_name: Some(other_name),
+                // A full or PostScript name names the face, its weight included.
+                unrequested_bold: resolution.unrequested_bold && !named,
+                ..resolution
+            });
+        }
+        if let Some((face, instance)) = self.find_instance(key, request) {
+            return Some(Resolution {
+                instance: Some(instance.to_owned()),
+                ..Resolution::new(request, Some(face), ResolutionKind::VariableInstance)
+            });
+        }
+        // The family the name stands for: the alias target, or the name itself.
+        let family = alias.map_or_else(|| key.to_owned(), name_key);
+        let known = Pair::of(&METRIC_COMPATIBLE, &family);
+        if let Some(face) = known.and_then(|pair| self.find_other(pair, request)) {
+            return Some(Resolution {
+                typographic_ascent: TYPOGRAPHIC_ASCENT.contains(&family.as_str()),
+                ..Resolution::new(request, Some(face), ResolutionKind::MetricCompatible)
+            });
+        }
+        let similar_design = Pair::of(&SIMILAR_DESIGNS, &family);
+        let face = similar_design.and_then(|pair| self.find_other(pair, request))?;
+        Some(Resolution {
+            similar_design: true,
+            ..Resolution::new(request, Some(face), ResolutionKind::Fallback)
+        })
     }
 
     /// The face of the family with the normalized name `key` that best fits the style
@@ -752,7 +1154,7 @@ fn origin_rank(origin: FontOrigin) -> u8 {
 #[derive(Debug)]
 pub struct FontResolver<'a> {
     book: BookRef<'a>,
-    cache: HashMap<(String, bool, bool, Option<GenericFamily>), Resolution>,
+    cache: HashMap<RequestKey, Resolution>,
     substitutions: Vec<Resolution>,
 }
 
@@ -1012,6 +1414,17 @@ mod tests {
                 "{name}"
             );
         }
+        // By the other name of a family too, where the report still says it.
+        let resolution =
+            book.resolve(&FontRequest::new("Unknown").alternative("Test Var SemiBold"));
+        assert_eq!(resolution.kind(), ResolutionKind::Fallback);
+        assert_eq!(resolution.variable_instance(), Some("SemiBold"));
+        assert_eq!(
+            resolution.to_string(),
+            "\"Unknown\" → \"Test Var\" (fallback; the document gives \"Test Var SemiBold\" as \
+             the font's other name, which is the named instance \"SemiBold\" of a variable font; \
+             its default instance is used)"
+        );
         // Style words belong to the style, not to an instance name.
         assert_ne!(
             book.resolve(&FontRequest::new("Test Var Bold")).kind(),
@@ -1394,6 +1807,238 @@ mod tests {
         // Caladea stands in for Cambria only.
         let resolution = book.resolve(&FontRequest::new("Garamond").generic(GenericFamily::Serif));
         assert_eq!(resolution.family(), Some("Liberation Serif"));
+    }
+
+    #[test]
+    fn a_missing_family_takes_the_font_of_its_alternative_name() {
+        let fonts = book(&[
+            system(TestFont::new("Liberation Sans")),
+            system(TestFont::new("Liberation Serif")),
+            system(TestFont::new("Carlito")),
+            system(TestFont::new("Test Sans")),
+        ]);
+        let request = |family: &str| FontRequest::new(family).generic(GenericFamily::SansSerif);
+        let resolution = fonts.resolve(&request("Unknown").alternative(" TEST sans"));
+        assert_eq!(resolution.family(), Some("Test Sans"));
+        assert_eq!(resolution.kind(), ResolutionKind::Fallback);
+        assert_eq!(resolution.alternative(), Some(" TEST sans"));
+        assert!(!resolution.typographic_ascent());
+        // The substitute of the other name counts as that font, before a fallback, and is
+        // written in the PDF as it is where the document names Calibri itself.
+        let resolution = fonts.resolve(&request("Public Sans").bold(true).alternative("Calibri"));
+        assert_eq!(resolution.family(), Some("Carlito"));
+        assert_eq!(resolution.kind(), ResolutionKind::Fallback);
+        assert!(resolution.typographic_ascent());
+        assert!(resolution.synthetic_bold());
+        assert!(resolution.is_substitution());
+        assert_eq!(
+            resolution.to_string(),
+            "\"Public Sans\" bold → \"Carlito\" (fallback; the document gives \"Calibri\" as the \
+             font's other name) with synthetic bold"
+        );
+        // An installed family, and one with an installed substitute, do not need it.
+        for (family, kind) in [
+            ("Test Sans", ResolutionKind::Exact),
+            ("Times New Roman", ResolutionKind::MetricCompatible),
+        ] {
+            let resolution = fonts.resolve(&request(family).alternative("Carlito"));
+            assert_eq!(resolution.kind(), kind, "{family}");
+            assert_eq!(resolution.alternative(), None, "{family}");
+        }
+        // A name no font has, the family itself again and an empty name lead nowhere.
+        for other in ["Unknown Too", "unknown", " "] {
+            let resolution = fonts.resolve(&request("Unknown").alternative(other));
+            assert_eq!(resolution.family(), Some("Liberation Sans"), "{other}");
+            assert_eq!(resolution.alternative(), None, "{other}");
+            assert_eq!(
+                resolution.to_string(),
+                "\"Unknown\" → \"Liberation Sans\" (fallback; not installed)"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fallback_is_of_the_kind_the_request_or_the_name_gives() {
+        let fonts = book(&[
+            system(TestFont::new("Liberation Sans")),
+            system(TestFont::new("Liberation Serif")),
+            system(TestFont::new("Liberation Mono")),
+        ]);
+        let family = |request: FontRequest| fonts.resolve(&request).family().map(str::to_owned);
+        let serif =
+            |family: &str| FontRequest::new(family).generic_if_unknown(GenericFamily::Serif);
+        assert_eq!(
+            family(FontRequest::new("Unknown")).as_deref(),
+            Some("Liberation Sans")
+        );
+        assert_eq!(
+            family(serif("Unknown")).as_deref(),
+            Some("Liberation Serif")
+        );
+        // What is known of the name outranks it, and what the request says outranks both.
+        for (name, expected) in [
+            ("Verdana", "Liberation Sans"),
+            ("DejaVu Sans", "Liberation Sans"),
+            ("georgia", "Liberation Serif"),
+            ("Consolas", "Liberation Mono"),
+        ] {
+            assert_eq!(family(serif(name)).as_deref(), Some(expected), "{name}");
+            assert_eq!(
+                family(FontRequest::new(name)).as_deref(),
+                Some(expected),
+                "{name}"
+            );
+            let mono = serif(name).generic(GenericFamily::Monospace);
+            assert_eq!(family(mono).as_deref(), Some("Liberation Mono"), "{name}");
+            // It counts as the other name of an unknown family too, but not of a known one.
+            let other = serif("Unknown").alternative(name);
+            assert_eq!(family(other).as_deref(), Some(expected), "{name}");
+            let known = serif("Courier").alternative(name);
+            assert_eq!(family(known).as_deref(), Some("Liberation Mono"), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_fallback_names_the_free_font_to_install_for_the_alternative_name() {
+        let fonts = book(&[
+            system(TestFont::new("Liberation Sans")),
+            system(TestFont::new("Liberation Serif")),
+        ]);
+        let unknown = |other: &str| {
+            let request = FontRequest::new("Public Sans").alternative(other);
+            fonts.resolve(&request.generic_if_unknown(GenericFamily::Serif))
+        };
+        let resolution = unknown("Calibri");
+        assert_eq!(resolution.family(), Some("Liberation Sans"));
+        assert_eq!(resolution.uninstalled_substitute(), Some("Carlito"));
+        assert_eq!(resolution.alternative(), None);
+        assert_eq!(
+            resolution.to_string(),
+            "\"Public Sans\" → \"Liberation Sans\" (fallback; the document gives \"Calibri\" as \
+             the font's other name, whose metric-compatible substitute \"Carlito\" is not \
+             installed)"
+        );
+        let resolution = unknown("Cambria");
+        assert_eq!(resolution.family(), Some("Liberation Serif"));
+        assert_eq!(resolution.uninstalled_similar_design(), Some("Caladea"));
+        assert_eq!(
+            resolution.to_string(),
+            "\"Public Sans\" → \"Liberation Serif\" (fallback; the document gives \"Cambria\" as \
+             the font's other name, whose substitute of similar design \"Caladea\" is not \
+             installed)"
+        );
+        // The family's own comes first.
+        let resolution = fonts.resolve(&FontRequest::new("Cambria").alternative("Calibri"));
+        assert_eq!(resolution.uninstalled_substitute(), None);
+        assert_eq!(resolution.uninstalled_similar_design(), Some("Caladea"));
+        assert_eq!(
+            resolution.to_string(),
+            "\"Cambria\" → \"Liberation Serif\" (fallback; \"Caladea\", of similar design, is \
+             not installed)"
+        );
+    }
+
+    #[test]
+    fn a_resolver_keeps_requests_apart_that_differ_in_what_they_know_of_the_family() {
+        let fonts = book(&[
+            system(TestFont::new("Liberation Sans")),
+            system(TestFont::new("Liberation Serif")),
+            system(TestFont::new("Test Sans")),
+        ]);
+        let mut resolver = FontResolver::new(&fonts);
+        let unknown = FontRequest::new("Unknown");
+        for (request, expected) in [
+            (unknown.clone(), "Liberation Sans"),
+            (
+                unknown.clone().generic_if_unknown(GenericFamily::Serif),
+                "Liberation Serif",
+            ),
+            (unknown.alternative("Test Sans"), "Test Sans"),
+        ] {
+            assert_eq!(resolver.resolve(&request).family(), Some(expected));
+        }
+        assert_eq!(resolver.substitutions().len(), 3);
+    }
+
+    #[test]
+    fn a_known_family_falls_back_to_a_font_of_its_kind() {
+        let book = book(&[
+            system(TestFont::new("Liberation Sans")),
+            system(TestFont::new("Liberation Serif")),
+            system(TestFont::new("Liberation Mono")),
+        ]);
+        for (family, expected) in [
+            ("Arial Rounded MT Bold", Some("Liberation Sans")),
+            ("Arial Unicode MS", Some("Liberation Sans")),
+            ("Comic Sans MS", Some("Liberation Sans")),
+            ("Rockwell", Some("Liberation Serif")),
+            ("Goudy Old Style", Some("Liberation Serif")),
+            ("Lucida Sans Typewriter", Some("Liberation Mono")),
+            // Weights, widths and optical sizes of a family are of its kind.
+            ("Source Sans Pro SemiBold", Some("Liberation Sans")),
+            ("Segoe UI Variable Small", Some("Liberation Sans")),
+            ("Tw Cen MT Condensed Extra Bold", Some("Liberation Sans")),
+            ("Arial Black", Some("Liberation Sans")),
+            ("Georgia Pro Cond Black", Some("Liberation Serif")),
+            ("Sitka Text Semibold", Some("Liberation Serif")),
+            ("Cascadia Code Light", Some("Liberation Mono")),
+            // Handwriting is of no kind here, whatever its weight, and a word that names no
+            // style makes another family.
+            ("Segoe Script", None),
+            ("Segoe Script Light", None),
+            ("Rockwell Hand", None),
+            ("Light", None),
+        ] {
+            // The document's font table gives the design for a family nothing is known of
+            // only, so the family's own kind counts against either.
+            for (design, of_design) in [
+                (GenericFamily::Serif, "Liberation Serif"),
+                (GenericFamily::SansSerif, "Liberation Sans"),
+            ] {
+                let request = FontRequest::new(family).generic_if_unknown(design);
+                let expected = expected.unwrap_or(of_design);
+                assert_eq!(
+                    book.resolve(&request).family(),
+                    Some(expected),
+                    "{family}, {design:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_known_of_a_family_counts_for_the_names_windows_takes_for_it() {
+        // Neither Times New Roman nor its twin is there: a serif font all the same.
+        let book = book(&[
+            system(TestFont::new("Liberation Sans")),
+            system(TestFont::new("DejaVu Serif")),
+        ]);
+        let resolution = book.resolve(&FontRequest::new("Times New Roman CYR"));
+        assert_eq!(resolution.family(), Some("DejaVu Serif"));
+    }
+
+    #[test]
+    fn the_known_families_are_in_one_list_each_and_written_as_they_are_looked_up() {
+        let mut seen = std::collections::HashSet::new();
+        for (_, names) in KNOWN_FAMILIES {
+            assert!(names.is_sorted(), "{names:?}");
+        }
+        for name in KNOWN_FAMILIES.iter().flat_map(|(_, names)| names.iter()) {
+            assert_eq!(*name, name_key(name));
+            assert!(seen.insert(*name), "{name} is listed twice");
+            assert!(Pair::of(&METRIC_COMPATIBLE, name).is_none(), "{name}");
+            assert!(Pair::of(&SIMILAR_DESIGNS, name).is_none(), "{name}");
+            // One that follows from another by its style words needs no entry.
+            let mut rest = *name;
+            while let Some((family, word)) = rest.rsplit_once(' ') {
+                if !STYLE_WORDS.contains(&word) {
+                    break;
+                }
+                assert!(listed_generic(family).is_none(), "{name} beside {family}");
+                rest = family;
+            }
+        }
+        assert!(STYLE_WORDS.is_sorted(), "{STYLE_WORDS:?}");
     }
 
     #[test]

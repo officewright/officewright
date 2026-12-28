@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! corpus-runner run [--root DIR] [--report FILE]
-//!                   [--baseline FILE [--update-baseline | --allow-better] [--statuses-only]]
+//!                   [--baseline FILE [--update-baseline | --rewrite-baseline | --allow-better]
+//!                   [--statuses-only]]
 //!                   [--expected FILE] [--timeout SECONDS] [--memory-limit MIB]
 //!                   [--enforce-memory-limit] [--jobs N]
 //!                   [--render DIR [--font-dir DIR]...] [--references DIR [--ours DIR]]
@@ -42,9 +43,12 @@
 //! `reference/`) is also scored: our PDF of it, `DIR/<that path>.pdf`, against Word's
 //! pages and geometry. The scores (page counts, text, line endings, word positions, page
 //! breaks, SSIM per page) go into the report, and the baseline keeps the fractions among
-//! them: a drop of more than 0.01 fails, as a rise does until it is accepted. `score`
-//! prints the same metrics for one PDF and one reference folder. Both need pdftotext and
-//! pdftoppm (poppler).
+//! them: a drop of more than 0.01 fails, as a rise does until it is accepted.
+//! `--update-baseline` records the scores that moved by more than that and leaves the others
+//! as they were, so that small losses, one run after another, add up against the recorded
+//! score and fail; `--rewrite-baseline` records every score as measured, for a renewal on
+//! purpose. `score` prints the same metrics for one PDF and one reference folder. Both need
+//! pdftotext and pdftoppm (poppler).
 //!
 //! With `--render DIR`, each child also renders the document it opened into PDF, with the
 //! fonts of each `--font-dir` and none of the system's, so that a run gives the same pages
@@ -77,8 +81,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 const USAGE: &str = "usage: corpus-runner run [--root DIR] [--report FILE] \
-[--baseline FILE [--update-baseline | --allow-better] [--statuses-only]] [--expected FILE] \
-[--timeout SECONDS] \
+[--baseline FILE [--update-baseline | --rewrite-baseline | --allow-better] [--statuses-only]] \
+[--expected FILE] [--timeout SECONDS] \
 [--memory-limit MIB] [--enforce-memory-limit] [--jobs N] [--render DIR [--font-dir DIR]...] \
 [--references DIR [--ours DIR]] PATH...
        corpus-runner score --ours FILE.pdf --reference DIR
@@ -215,10 +219,14 @@ pub struct Options {
     pub root: PathBuf,
     /// Where to write the JSON report.
     pub report: Option<PathBuf>,
-    /// The baseline to compare with, or to write with `update_baseline`.
+    /// The baseline to compare with, or to write with `update_baseline` or
+    /// `rewrite_baseline`.
     pub baseline: Option<PathBuf>,
-    /// Write the baseline instead of comparing with it.
+    /// Write the baseline instead of comparing with it, but for the scores within the
+    /// tolerance of the recorded ones.
     pub update_baseline: bool,
+    /// Write the baseline with every score as measured.
+    pub rewrite_baseline: bool,
     /// Files better than the baseline do not fail the run.
     pub allow_better: bool,
     /// The expected-errors file.
@@ -250,6 +258,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         report: None,
         baseline: None,
         update_baseline: false,
+        rewrite_baseline: false,
         allow_better: false,
         expected: None,
         timeout: Duration::from_secs(30),
@@ -279,6 +288,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--render" => options.render = Some(PathBuf::from(value("--render")?)),
             "--font-dir" => options.font_dirs.push(PathBuf::from(value("--font-dir")?)),
             "--update-baseline" => options.update_baseline = true,
+            "--rewrite-baseline" => options.rewrite_baseline = true,
             "--statuses-only" => options.statuses_only = true,
             "--allow-better" => options.allow_better = true,
             "--enforce-memory-limit" => options.enforce_memory_limit = true,
@@ -309,11 +319,23 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if options.paths.is_empty() {
         return Err("no paths to run over".to_owned());
     }
-    if (options.update_baseline || options.allow_better || options.statuses_only)
+    if (options.update_baseline
+        || options.rewrite_baseline
+        || options.allow_better
+        || options.statuses_only)
         && options.baseline.is_none()
     {
         return Err(
-            "--update-baseline, --allow-better and --statuses-only need --baseline".to_owned(),
+            "--update-baseline, --rewrite-baseline, --allow-better and --statuses-only need \
+             --baseline"
+                .to_owned(),
+        );
+    }
+    if options.rewrite_baseline && (options.update_baseline || options.statuses_only) {
+        return Err(
+            "--rewrite-baseline records every score, so it goes with neither --update-baseline \
+             nor --statuses-only"
+                .to_owned(),
         );
     }
     if options.statuses_only && options.references.is_some() {
@@ -366,6 +388,21 @@ mod tests {
             &["--timeout", "soon", "a"][..],
             &["--jobs"][..],
             &["--update-baseline", "a"][..],
+            &["--rewrite-baseline", "a"][..],
+            &[
+                "--baseline",
+                "b",
+                "--rewrite-baseline",
+                "--update-baseline",
+                "a",
+            ][..],
+            &[
+                "--baseline",
+                "b",
+                "--rewrite-baseline",
+                "--statuses-only",
+                "a",
+            ][..],
             &["--nonsense", "a"][..],
             &["--ours", "pdfs", "a"][..],
             &[][..],
