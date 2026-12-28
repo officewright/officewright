@@ -323,10 +323,11 @@ struct Section {
 impl Section {
     /// How many columns its text is in, as the translation and the layout count them.
     fn columns(&self) -> usize {
-        if self.own_widths && self.widths > 0 {
-            self.widths
-        } else {
-            usize::from(self.count.max(1))
+        let count = usize::from(self.count);
+        match self.widths {
+            widths if !self.own_widths || widths == 0 => count.max(1),
+            widths if count == 0 => widths,
+            widths => widths.min(count),
         }
     }
 }
@@ -2156,10 +2157,12 @@ pub(crate) mod tests {
             ending_section(r#"<w:cols w:num="2"/>"#, r#"<w:br w:type="column"/>"#)
                 + &section(CONTINUOUS),
             // Continuous sections of one column: widths without w:equalWidth off, one width
-            // where w:num says two, and no number.
+            // where w:num says two, two where it says one, and no number.
             section(r#"<w:cols><w:col w:w="10"/><w:col w:w="10"/></w:cols>"#)
                 + &section(CONTINUOUS),
             section(r#"<w:cols w:num="2" w:equalWidth="0"><w:col w:w="10"/></w:cols>"#)
+                + &section(CONTINUOUS),
+            section(r#"<w:cols w:num="1" w:equalWidth="0"><w:col w:w="10"/><w:col w:w="10"/></w:cols>"#)
                 + &section(CONTINUOUS),
             section(r#"<w:cols w:num="0"/>"#) + &section(CONTINUOUS),
             // Line numbers without w:countBy, which the translation does not report either,
