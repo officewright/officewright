@@ -151,12 +151,13 @@ impl CutAllowance {
     /// The work of a document beside that of its files: nine seconds.
     const WORK: u64 = 90_000_000_000;
 
-    /// The work for each byte of a file, a hundred nanoseconds, so that a document with 100 MB
-    /// of cropped pictures takes less than twenty seconds. Photos of 12 million pixels take 45
-    /// to 80 for each byte of a JPEG file of 3.3 to 0.9 MB, and 25 of a PNG file; screenshots
-    /// of 8 million pixels take 50, and 120 with an alpha. Pictures that compress better take
-    /// more, but are small: the work beside that of the files is enough for 150 of them.
-    const WORK_BY_BYTE: u64 = 1000;
+    /// The work for each byte of a file, 125 nanoseconds, so that a document with 100 MB of
+    /// cropped pictures takes at most 21.5 seconds. Photos of 12 million pixels take 45 to 80
+    /// for each byte of a JPEG file of 3.3 to 0.9 MB, and 25 of a PNG file; screenshots of 8
+    /// million pixels take 50, 120 with an alpha that is opaque everywhere, and are counted as
+    /// 190 with another. Pictures that compress better take more, but are small: the work beside
+    /// that of the files is enough for 150 of them.
+    const WORK_BY_BYTE: u64 = 1250;
 
     /// The room of a document beside that of its files, 96 MiB.
     const ROOM: usize = 96 << 20;
@@ -689,11 +690,18 @@ mod tests {
             allowance.work -= work + 1_200_000 * CutAllowance::WRITTEN;
             allowance.room -= 1_200_000;
         }
-        // A unit is a tenth of a nanosecond: 100 MB of files take less than twenty seconds.
+        // An alpha that is not opaque is cut too, and compresses to little.
+        let mut allowance = CutAllowance::default();
+        let work = work + rows(1).cost(part, true).unwrap();
+        for _ in 0..150 {
+            allowance.add_file(reading.file);
+            allowance.work -= work + 1_200_000 * CutAllowance::WRITTEN;
+        }
+        // A unit is a tenth of a nanosecond: 100 MB of files take at most 21.5 seconds.
         let mut allowance = CutAllowance::default();
         assert!(allowance.work <= 10 * 10_000_000_000 && allowance.room <= 100 << 20);
         allowance.add_file(100_000_000);
-        assert!(allowance.work <= 20 * 10_000_000_000);
+        assert!(allowance.work <= 215_000_000_000);
         assert!(allowance.room <= 300_000_000 + (1 << 20));
     }
 
