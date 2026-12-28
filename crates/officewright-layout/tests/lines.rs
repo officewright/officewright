@@ -1414,13 +1414,9 @@ fn hidden_text_superscripts_and_objects() -> TestResult {
         return Err("words".into());
     };
     assert!((b.start() - a.end() - 40.0).abs() < 1e-9);
-    // The object sits on the baseline, below the external leading of the text.
-    let leading = 10.0 * 67.0 / 2048.0;
-    assert!(
-        (line.baseline() - (leading + 30.0)).abs() < 1e-9,
-        "{}",
-        line.baseline()
-    );
+    // The object sits on the baseline and alone gives the height above it: the external leading
+    // of the text stands on the text (E-line-gap-object, #820).
+    assert!((line.baseline() - 30.0).abs() < 1e-9, "{}", line.baseline());
     Ok(())
 }
 
