@@ -298,8 +298,8 @@ struct Translator<'a> {
     /// as it fits the table.
     text_width: Pt,
     /// The width of the text of the section being translated: [`text_width`](Self::text_width)
-    /// in its body, that of its notes, wherever their references are, and that of its
-    /// horizontal rules, in whatever they stand.
+    /// in its body, that of its notes, wherever their references are, and, from compatibility
+    /// mode 15 on, that of its horizontal rules, in whatever they stand.
     section_width: Pt,
     /// What the indents of the paragraph being translated take off its lines, those at the
     /// start and at the end together.

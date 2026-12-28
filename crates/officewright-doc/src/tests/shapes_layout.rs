@@ -209,6 +209,22 @@ fn lists_what_a_line_has_that_the_ir_does_not_hold_once_each() {
     );
 }
 
+/// A document of Word 2013 and later (compatibility mode 15), as Word's references of the
+/// horizontal rules are, with these parts besides its settings.
+fn with_parts_2013(body: &str, parts: &[(&str, &str, String)]) -> Document {
+    let settings = format!(
+        r#"<w:settings xmlns:w="{W}"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>"#
+    );
+    let mut parts = parts.to_vec();
+    parts.push(("settings", "settings.xml", settings));
+    with_parts(body, &parts)
+}
+
+/// [`with_parts_2013`] with no other part.
+fn open_2013(body: &str) -> Document {
+    with_parts_2013(body, &[])
+}
+
 #[test]
 fn spans_a_rule_across_its_paragraph_as_it_is_aligned() {
     let body = format!(
@@ -231,7 +247,7 @@ fn spans_a_rule_across_its_paragraph_as_it_is_aligned() {
         rule("width:0;height:9pt", r#"o:hrnoshade="t" filled="f""#),
         rule("width:0;height:1pt;visibility:hidden", ""),
     );
-    let translation = translate(&open(&body));
+    let translation = translate(&open_2013(&body));
     let rules: Vec<(ir::Shape, ir::Size, ir::Insets)> = paragraphs(&translation)
         .iter()
         .flat_map(|paragraph| paragraph.inlines())
@@ -320,7 +336,7 @@ fn gives_a_rule_the_room_of_its_cell_or_text_box_and_the_width_of_the_section_s_
         "{cell}{text_box}<w:p>{}</w:p>{SECTION}",
         rule("width:0;height:1pt", "")
     );
-    let translation = translate(&open(&body));
+    let translation = translate(&open_2013(&body));
     let blocks = translation.document().sections()[0].blocks();
     let width = |inline: &ir::Inline| shape(inline).1.width().0;
     let ir::Block::Table(table) = &blocks[0] else {
@@ -376,7 +392,7 @@ fn spans_a_rule_in_a_note_across_the_section_wherever_its_reference_is() {
         r#"<w:footnotes xmlns:w="{W}"><w:footnote w:id="1"><w:p>{}</w:p></w:footnote></w:footnotes>"#,
         rule("width:0;height:1pt", "")
     );
-    let document = with_parts(&body, &[("footnotes", "footnotes.xml", footnotes)]);
+    let document = with_parts_2013(&body, &[("footnotes", "footnotes.xml", footnotes)]);
     let translation = translate(&document);
     let ir::Block::Table(table) = &translation.document().sections()[0].blocks()[0] else {
         panic!("a table first");
@@ -404,7 +420,7 @@ fn spans_a_rule_in_a_note_across_the_section_wherever_its_reference_is() {
 fn spans_a_rule_across_its_section_s_first_column_within_its_margins_and_gutter() {
     let width = |section: &str| -> f64 {
         let body = format!("<w:p>{}</w:p>{section}", rule("width:0;height:1pt", ""));
-        let translation = translate(&open(&body));
+        let translation = translate(&open_2013(&body));
         shape(&paragraphs(&translation)[0].inlines()[0]).1.width().0
     };
     let page = r#"<w:pgSz w:w="11906" w:h="16838"/>"#;
@@ -447,7 +463,7 @@ fn spans_a_rule_after_a_text_box_or_a_cell_by_its_own_place() {
         "<w:p>{text_box}{}</w:p>{cells}{SECTION}",
         rule("width:0;height:1pt", "")
     );
-    let translation = translate(&open(&body));
+    let translation = translate(&open_2013(&body));
     let blocks = translation.document().sections()[0].blocks();
     let ir::Block::Paragraph(holder) = &blocks[0] else {
         panic!("a paragraph first");
@@ -491,7 +507,7 @@ fn finds_cell_widths_in_steps_in_proportion_to_the_grid_and_the_cells() {
         "<w:tbl><w:tblGrid>{grid}</w:tblGrid>{}</w:tbl><w:p/>{SECTION}",
         row.repeat(300)
     );
-    let document = open(&body);
+    let document = open_2013(&body);
     let (translation, steps) =
         super::layout::work_of(|work| work.cell_widths, || translate(&document));
     assert!(steps <= 200 + 300, "{steps} steps");
@@ -519,7 +535,7 @@ fn starts_the_cells_after_a_horizontal_merge_past_the_columns_it_covers() {
         cell(r#"<w:hMerge/>"#, ""),
         cell("", &full),
     );
-    let translation = translate(&open(&body));
+    let translation = translate(&open_2013(&body));
     let ir::Block::Table(table) = &translation.document().sections()[0].blocks()[0] else {
         panic!("a table");
     };
@@ -548,7 +564,7 @@ fn starts_the_cells_after_a_horizontal_merge_past_the_columns_it_covers() {
         let body = format!(
             r#"<w:tbl><w:tblGrid>{columns}</w:tblGrid><w:tr>{cells}</w:tr></w:tbl><w:p/>{SECTION}"#
         );
-        let translation = translate(&open(&body));
+        let translation = translate(&open_2013(&body));
         let ir::Block::Table(table) = &translation.document().sections()[0].blocks()[0] else {
             panic!("a table");
         };
@@ -587,7 +603,7 @@ fn rules_in_row(grid: &[u32], cells: &[String]) -> Vec<Option<f64>> {
         r#"<w:tbl><w:tblGrid>{columns}</w:tblGrid><w:tr>{}</w:tr></w:tbl><w:p/>{SECTION}"#,
         cells.concat()
     );
-    let translation = translate(&open(&body));
+    let translation = translate(&open_2013(&body));
     let ir::Block::Table(table) = &translation.document().sections()[0].blocks()[0] else {
         panic!("a table");
     };
@@ -595,7 +611,12 @@ fn rules_in_row(grid: &[u32], cells: &[String]) -> Vec<Option<f64>> {
         .cells()
         .iter()
         .map(|cell| match cell.blocks().first() {
-            Some(ir::Block::Paragraph(paragraph)) => paragraph.inlines().first().map(room),
+            // A bookmark between the cells stands in the line before the rule.
+            Some(ir::Block::Paragraph(paragraph)) => paragraph
+                .inlines()
+                .iter()
+                .find(|inline| matches!(inline, ir::Inline::Object(_)))
+                .map(room),
             _ => None,
         })
         .collect()
@@ -659,6 +680,25 @@ fn gives_a_cell_merged_by_h_merge_the_text_width_of_all_its_columns() {
         rules_in_row(&grid, &[wide_restart, continues(1), plain(&full)]),
         &[text(350.0), text(400.0)],
     );
+    // What is not a cell, before the merge and inside it, changes nothing.
+    let bookmark = |id: u32| {
+        format!(r#"<w:bookmarkStart w:id="{id}" w:name="b{id}"/><w:bookmarkEnd w:id="{id}"/>"#)
+    };
+    let cells = [
+        bookmark(1),
+        restart(&full),
+        bookmark(2),
+        continues(1),
+        bookmark(3),
+        continues(1),
+        plain(&full),
+    ];
+    close(rules_in_row(&grid, &cells), &[text(350.0), text(400.0)]);
+    // Spans that pass the largest one together: all the columns of the grid.
+    close(
+        rules_in_row(&grid, &[restart(&full), continues(65535), continues(65535)]),
+        &[text(750.0)],
+    );
     // Two merges in a row: each covers its own columns.
     close(
         rules_in_row(
@@ -702,7 +742,7 @@ fn gives_a_merged_cell_all_its_columns_in_joined_and_floating_tables_too() {
         table("", [2000, 4000]),
         table(floating, [2000, 4000]),
     );
-    let translation = translate(&open(&body));
+    let translation = translate(&open_2013(&body));
     let blocks = translation.document().sections()[0].blocks();
     let [
         ir::Block::Table(joined),
@@ -757,7 +797,7 @@ fn finds_the_width_of_a_cell_merged_by_h_merge_in_one_step() {
         "<w:tbl><w:tblGrid>{grid}</w:tblGrid>{}</w:tbl><w:p/>{SECTION}",
         row.repeat(100)
     );
-    let document = open(&body);
+    let document = open_2013(&body);
     let (translation, steps) =
         super::layout::work_of(|work| work.cell_widths, || translate(&document));
     assert!(steps <= 100 + 100, "{steps} steps");
@@ -861,13 +901,16 @@ fn makes_a_rule_in_a_table_cell_as_wide_as_the_section_s_text_and_aligns_it_on_t
     ];
     for (style, attributes, properties, expected) in cases {
         let cell = format!("<w:p>{properties}{}</w:p>", rule(style, attributes));
-        let translation = translate(&open(&format!("{}<w:p/>{SECTION}", table_of(2880, &cell))));
+        let translation = translate(&open_2013(&format!(
+            "{}<w:p/>{SECTION}",
+            table_of(2880, &cell)
+        )));
         let blocks = translation.document().sections()[0].blocks();
         assert_rule(rule_in(&first_cell(&blocks[0])[0]), *expected);
     }
     // A cell wider than the text: 600 pt, with room for 589.2.
     let centred = format!("<w:p>{}</w:p>", rule(FULL, CENTRE));
-    let translation = translate(&open(&format!(
+    let translation = translate(&open_2013(&format!(
         "{}<w:p/>{SECTION}",
         table_of(12000, &centred)
     )));
@@ -876,12 +919,64 @@ fn makes_a_rule_in_a_table_cell_as_wide_as_the_section_s_text_and_aligns_it_on_t
 }
 
 #[test]
+fn makes_a_rule_in_a_table_cell_as_wide_as_the_cell_before_word_2013() {
+    // LibreOffice's tdf97648_relativeWidth.docx, written by Word without a compatibility mode,
+    // has 76.9 pt for a rule of 75 % in a cell of 2267 twips: 75 % of 113.35 pt less the
+    // default margins of 5.4 pt on each side.
+    let rules = [
+        (FULL, r#"o:hrpct="750" o:hralign="center""#, 0.75),
+        (FULL, CENTRE, 1.0),
+        ("width:60pt;height:1pt", CENTRE, 1.0),
+    ];
+    let mode = |mode: u32| {
+        format!(
+            r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>"#
+        )
+    };
+    let older = [String::new(), mode(11), mode(12), mode(14)];
+    for (settings, room) in older
+        .iter()
+        .map(|settings| (settings, 102.55))
+        .chain([(&mode(15), 451.3)])
+    {
+        let settings = format!(r#"<w:settings xmlns:w="{W}">{settings}</w:settings>"#);
+        for (style, attributes, share) in rules {
+            let paragraph = format!("<w:p>{}</w:p>", rule(style, attributes));
+            let document = with_parts(
+                &format!("{}{paragraph}{SECTION}", table_of(2267, &paragraph)),
+                &[("settings", "settings.xml", settings.clone())],
+            );
+            let translation = translate(&document);
+            let blocks = translation.document().sections()[0].blocks();
+            let width = room * share;
+            let side = (102.55 - width) / 2.0;
+            assert_rule(rule_in(&first_cell(&blocks[0])[0]), [width, side, side]);
+            // In the body as in later modes.
+            let width = 451.3 * share;
+            let side = (451.3 - width) / 2.0;
+            assert_rule(rule_in(&blocks[1]), [width, side, side]);
+            // Between the paragraph's indents, 54 pt less on both.
+            let indented = format!("<w:p>{INDENTED}{}</w:p>", rule(style, attributes));
+            let document = with_parts(
+                &format!("{}<w:p/>{SECTION}", table_of(2267, &indented)),
+                &[("settings", "settings.xml", settings.clone())],
+            );
+            let translation = translate(&document);
+            let blocks = translation.document().sections()[0].blocks();
+            let width = (room - 54.0) * share;
+            let side = (48.55 - width) / 2.0;
+            assert_rule(rule_in(&first_cell(&blocks[0])[0]), [width, side, side]);
+        }
+    }
+}
+
+#[test]
 fn takes_the_width_in_a_rule_s_style_only_beside_a_share_of_0() {
     // Word's reference of word-rules/E-rule-cell-width.docx makes rules of 60, 100 and
-    // 300 pt without a share as wide as the text (cases 04, 05, 73 and 74), and one of
-    // 225.65 pt and a share of half of it as wide as without the width (cases 71 and 72).
-    // That the width counts beside an o:hrpct of 0, which Word writes for a rule given a
-    // width of its own, is a hypothesis.
+    // 300 pt without a share as wide as the text (cases 04, 05, 73 and 74). Hypotheses until
+    // Word draws word-rules/E-rule-attributes.docx: beside a share the width changes nothing
+    // either, and it counts beside an o:hrpct of 0, which Word writes for a rule given a
+    // width of its own.
     let own = |align: &str| format!(r#"o:hrpct="0" {align}"#);
     let half = format!(r#"o:hrpct="500" {CENTRE}"#);
     let wrong = format!(r#"o:hrpct="-1" {CENTRE}"#);
@@ -945,7 +1040,7 @@ fn takes_the_width_in_a_rule_s_style_only_beside_a_share_of_0() {
     for (style, attributes, in_body, in_cell) in cases {
         let paragraph = format!("<w:p>{}</w:p>", rule(style, attributes));
         let body = format!("{}{paragraph}{SECTION}", table_of(2880, &paragraph));
-        let translation = translate(&open(&body));
+        let translation = translate(&open_2013(&body));
         let blocks = translation.document().sections()[0].blocks();
         assert_rule(rule_in(&first_cell(&blocks[0])[0]), *in_cell);
         assert_rule(rule_in(&blocks[1]), *in_body);
@@ -971,7 +1066,7 @@ fn makes_a_rule_as_wide_as_the_section_s_column_in_nested_tables_notes_headers_a
     let footnotes = format!(
         r#"<w:footnotes xmlns:w="{W}"><w:footnote w:id="1">{small}<w:p/></w:footnote></w:footnotes>"#
     );
-    let document = with_parts(&body, &[("footnotes", "footnotes.xml", footnotes)]);
+    let document = with_parts_2013(&body, &[("footnotes", "footnotes.xml", footnotes)]);
     let translation = translate(&document);
     let blocks = translation.document().sections()[0].blocks();
     let cell = first_cell(&blocks[0]);
@@ -1000,7 +1095,7 @@ fn makes_a_rule_as_wide_as_the_section_s_column_in_nested_tables_notes_headers_a
         r#"<w:sectPr><w:headerReference w:type="default" r:id="rId0"/>"#,
     );
     let header = format!(r#"<w:hdr xmlns:w="{W}">{small}{centred}</w:hdr>"#);
-    let document = with_parts(
+    let document = with_parts_2013(
         &format!("<w:p/>{section}"),
         &[("header", "header.xml", header)],
     );
@@ -1020,7 +1115,10 @@ fn makes_a_rule_as_wide_as_the_section_s_column_in_nested_tables_notes_headers_a
         r#"<v:shape style="width:200pt;height:50pt" stroked="f"><v:textbox inset="10pt,0,5pt,0"><w:txbxContent>{centred}{small}{right}{left}</w:txbxContent></v:textbox></v:shape>"#
     ));
     let cell = format!("<w:p>{boxed}</w:p>{centred}");
-    let translation = translate(&open(&format!("{}<w:p/>{SECTION}", table_of(5760, &cell))));
+    let translation = translate(&open_2013(&format!(
+        "{}<w:p/>{SECTION}",
+        table_of(5760, &cell)
+    )));
     let blocks = translation.document().sections()[0].blocks();
     let cell = first_cell(&blocks[0]);
     let ir::Block::Paragraph(holder) = &cell[0] else {
@@ -1055,7 +1153,7 @@ fn keeps_the_width_of_a_cell_after_a_note_referred_to_in_it() {
     let footnotes = format!(
         r#"<w:footnotes xmlns:w="{W}"><w:footnote w:id="1">{centred}</w:footnote></w:footnotes>"#
     );
-    let document = with_parts(
+    let document = with_parts_2013(
         &format!("{}<w:p/>{SECTION}", table_of(2880, &cell)),
         &[("footnotes", "footnotes.xml", footnotes)],
     );

@@ -309,10 +309,10 @@ impl<'a> HorizontalRule<'a> {
     ///
     /// Word draws a rule as wide as its share of the text's width ([`share`](Self::share)),
     /// all of it where no share is written, whatever this width is: that is what its
-    /// reference of `word-rules/E-rule-cell-width.docx` shows. The width counts only beside
-    /// an `o:hrpct` of 0, which Word writes for a rule given a width of its own; that Word
-    /// draws the rule so wide then is a hypothesis. For a share, Word writes the width that
-    /// share was when it saved the document.
+    /// reference of `word-rules/E-rule-cell-width.docx` shows of standard rules (`o:hrstd`)
+    /// without a share. Hypotheses: other rules and those with a share are drawn alike, and
+    /// the width counts only beside an `o:hrpct` of 0, which Word writes for a rule given a
+    /// width of its own. The width written for another rule can be out of date.
     pub fn width(self) -> Option<Pt> {
         vml::shape_style(self.shape)
             .read("width", vml::size, &mut |_, _, _| {})
@@ -333,7 +333,9 @@ impl<'a> HorizontalRule<'a> {
     }
 
     /// The share of the text's width it spans (`o:hrpct`, in tenths of a percent, 1000
-    /// for all of it, which a larger value is taken as); none for 0 or none written.
+    /// for all of it, which a larger value is taken as); none for 0, where
+    /// [`width`](Self::width) counts, and none where it is not written, where it does not:
+    /// the two are not told apart here.
     pub fn share(self) -> Option<f64> {
         share(self.shape, &self.document.names, &mut |_, _, _| {})
     }
