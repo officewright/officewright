@@ -202,12 +202,12 @@ impl Painter<'_, '_, '_> {
         let seen = shows(text) && lie.comes_within(low, high, sized.size, visible);
         let too = |size: &str| {
             let (least, most) = (pdf::Font::MIN_SIZE.0, pdf::Font::MAX_SIZE.0);
-            format!("some of it is {size}er than fonts of {least} to {most} pt, those of a PDF")
+            format!("some of it is {size} than fonts of {least} to {most} pt, those of a PDF")
         };
         let trouble = if sized.size < pdf::Font::MIN_SIZE.0 {
-            Some(too("small"))
+            Some(too("smaller"))
         } else if sized.size > pdf::Font::MAX_SIZE.0 {
-            Some(too("larg"))
+            Some(too("larger"))
         } else {
             trouble
         };

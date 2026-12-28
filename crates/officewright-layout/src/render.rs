@@ -2740,6 +2740,36 @@ mod tests {
     }
 
     #[test]
+    fn the_fonts_of_metafiles_are_reported_however_often_the_document_is_laid_out() {
+        // A letter in GDI's own font, which a picture has before it asks for one and which is
+        // not there; the font that is may be embedded for viewing and printing alone.
+        let text = [0, 0, 0, 0, 1, 0, 0, 0, 50, 1, 76, 0, 0, 0, 0, 0, 0, 65];
+        let picture = crate::testing::emf(100, 100, &[(84, &text)]);
+        let printing =
+            crate::testing::patched(crate::testing::minimal(), b"OS/2", 8, &4_u16.to_be_bytes());
+        let book = crate::testing::book(vec![printing]);
+        let reported = |field| {
+            let document = metafiles_on_three_pages(&[picture.clone(), picture.clone()], field);
+            let rendered = render_pdf(&document, &book, &RenderOptions::new());
+            let mut messages = messages(rendered.expect("a PDF").report());
+            // The font has no digits for the number of pages.
+            messages.retain(|message| !message.contains("U+0033"));
+            messages
+        };
+        let once = reported(false);
+        assert_eq!(reported(true), once);
+        for part in [
+            "\"System\" bold →",
+            "such as U+0041",
+            "viewing and printing",
+        ] {
+            let said = once.iter().filter(|message| message.contains(part));
+            assert_eq!(said.count(), 1, "{part}: {once:?}");
+        }
+        assert_eq!(once.len(), 3, "{once:?}");
+    }
+
+    #[test]
     fn metafiles_that_fit_into_one_layout_pass_are_drawn_in_every_one() {
         // Two pictures of a box without an outline, five segments and a path each.
         let picture =
