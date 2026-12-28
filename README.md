@@ -113,8 +113,8 @@ The main things not laid out yet:
   (they start a new one);
 - mirrored margins (even pages take the margins of odd pages) and a gutter at the top (laid
   out on the left), text centred or set at the bottom of its pages (laid out from the top),
-  page borders, paragraph borders in notes, beside a paragraph (`w:bar`) and in the styles
-  named above for tables (drawn as one line), and line numbers;
+  page borders, paragraph borders beside a paragraph (`w:bar`) and in the styles named above
+  for tables (drawn as one line), and line numbers;
 - the document grid, which sets the line height of many Chinese and Japanese documents;
 - frames and drop caps, and character borders and effects such as emboss, outline,
   shadow, glow, reflection and emphasis marks;

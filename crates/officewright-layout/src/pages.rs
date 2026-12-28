@@ -49,6 +49,8 @@ mod float_table_tests;
 mod float_tables;
 mod footnotes;
 #[cfg(test)]
+mod note_border_tests;
+#[cfg(test)]
 mod shading_tests;
 #[cfg(test)]
 mod wrap_tests;
@@ -1200,8 +1202,8 @@ fn stack_space(document: &Document, above: Option<&Flowed<'_>>, below: &Flowed<'
     }
 }
 
-/// The borders of `part` of a stack of a header or footer, between `above` and `below` in
-/// it ([`paragraph::box_borders`]).
+/// The borders of `part` of a stack of a header, a footer or a note, between `above` and
+/// `below` in it ([`paragraph::box_borders`]).
 fn stack_borders(
     above: Option<&Flowed<'_>>,
     part: &Flowed<'_>,

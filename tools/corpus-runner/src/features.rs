@@ -48,7 +48,7 @@ pub const MESSAGES: [(&str, Option<&str>); 161] = [
         "paragraph borders are not drawn yet in styles other than",
         None,
     ),
-    // Required: borders in notes and beside the paragraph (w:bar).
+    // Required: borders beside the paragraph (w:bar).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
     // Footnotes and endnotes (phase 2, required).
@@ -375,10 +375,6 @@ mod tests {
     #[test]
     fn the_messages_of_today_are_classed() {
         let cases = [
-            (
-                "paragraph borders are not drawn yet in notes",
-                Class::Required("paragraph borders"),
-            ),
             (
                 "paragraph borders are not drawn yet beside the paragraph (w:bar)",
                 Class::Required("paragraph borders"),

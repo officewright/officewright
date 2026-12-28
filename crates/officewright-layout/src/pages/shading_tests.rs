@@ -443,16 +443,18 @@ impl Case {
     /// Itself with its paragraphs numbered, and each that is shaded in a light colour of its
     /// own, or all in the same where `alike`.
     fn numbered(mut self, alike: bool) -> Self {
+        /// Numbers `paragraphs`, which go on below the one `above`, and leaves the last of
+        /// them there; `notes` is the last of the notes so far.
         fn story<'a>(
             paragraphs: impl IntoIterator<Item = &'a mut Shaded>,
             next: &mut usize,
             alike: bool,
+            (above, notes): (&mut Option<usize>, &mut Option<usize>),
         ) {
-            let mut above = None;
             for paragraph in paragraphs {
                 let number = *next;
-                (paragraph.number, paragraph.above) = (number, above);
-                above = Some(number);
+                (paragraph.number, paragraph.above) = (number, *above);
+                *above = Some(number);
                 *next += 1;
                 let part = |of: usize| 200 + u8::try_from(of % 50).unwrap();
                 let own = Color::rgb(part(number), 255, part(number / 50));
@@ -462,17 +464,19 @@ impl Case {
                     own
                 };
                 paragraph.fill = paragraph.fill.map(|_| color);
-                story(&mut paragraph.note, next, alike);
+                // The footnotes of a page share one box, as the paragraphs of the text do.
+                story(&mut paragraph.note, next, alike, (notes, &mut None));
             }
         }
-        let mut next = 0;
-        story(&mut self.header, &mut next, alike);
+        let (mut next, mut notes) = (0, None);
+        let mut own = |paragraphs: &mut dyn Iterator<Item = &mut Shaded>| {
+            story(paragraphs, &mut next, alike, (&mut None, &mut notes));
+        };
+        own(&mut self.header.iter_mut());
         let mut parts = self.body.iter_mut().peekable();
         while let Some(part) = parts.next() {
             match part {
-                Part::Row(cells) => cells
-                    .iter_mut()
-                    .for_each(|cell| story(cell, &mut next, alike)),
+                Part::Row(cells) => cells.iter_mut().for_each(|cell| own(&mut cell.iter_mut())),
                 Part::Paragraph(first) => {
                     let mut flow = vec![first];
                     while let Some(Part::Paragraph(it)) =
@@ -480,7 +484,7 @@ impl Case {
                     {
                         flow.push(it);
                     }
-                    story(flow, &mut next, alike);
+                    own(&mut flow.into_iter());
                 }
             }
         }
@@ -735,5 +739,34 @@ fn a_header_cut_at_what_headers_draw_keeps_the_text_above_the_fill_it_leaves_out
         let (mut numbers, fills) = drawn(page);
         numbers.sort_unstable();
         assert_eq!((numbers, fills), wanted, "{budget}");
+    }
+}
+
+#[test]
+fn the_fill_between_two_footnotes_lies_behind_the_upper_one() {
+    // The footnotes of a page share one box, so the space between two is filled as that
+    // between two paragraphs of one is, behind what the upper one draws there: notes of one
+    // paragraph and of two, of a line and of two, with the text above them shaded or not.
+    for borders in [None, Some(BorderStyle::Single), Some(BorderStyle::Triple)] {
+        for (paragraphs, lines) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+            for fill in [None, Some(Color::BLACK)] {
+                let noted = || {
+                    let mut it = shaded(1, (0.0, 0.0), None);
+                    it.fill = fill;
+                    it.note = vec![shaded(lines, (6.0, 3.0), borders); paragraphs];
+                    Part::Paragraph(it)
+                };
+                let mut case = Case::new(vec![noted(), noted()]);
+                case.height = 400.0;
+                let case = case.numbered(false);
+                let faults = faults(&case);
+                assert!(faults.is_empty(), "{faults:#?}\n{case:?}");
+                // One behind each paragraph of the notes, and one between any two of them.
+                let pages = pages(&case.document(true));
+                let fills: usize = pages.iter().map(|page| drawn(page).1).sum();
+                let of_text = if fill.is_some() { 2 } else { 0 };
+                assert_eq!(fills, of_text + 2 * (2 * paragraphs) - 1, "{case:?}");
+            }
+        }
     }
 }

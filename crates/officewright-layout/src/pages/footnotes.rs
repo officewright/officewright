@@ -89,6 +89,20 @@
 //! the text of every column ends above the block. That is not laid out yet (#510), and is
 //! reported for each such section.
 //!
+//! The paragraphs of notes draw their borders as those of the text do (`Painting::paint_borders`,
+//! #1029). All of it is a hypothesis until a Word render, as no reference has borders in a
+//! footnote (`E-para-border-strokes`, which asks for some, is not rendered yet):
+//!
+//! - the notes of a page are one stack: paragraphs with the same borders and indents share one
+//!   box, those of two notes too, and those of the separator and the first note, as the
+//!   paragraphs of endnotes do in the text;
+//! - a part of a note that starts a page or column draws its top border there, where it starts
+//!   with the first line of a paragraph, also of one that shares its box with the paragraph
+//!   before it; a paragraph cut between its lines has no border at the cut, and a note cut
+//!   between two paragraphs of a box closes it there as the text does (`BoxBorders::ends_page`);
+//! - the border below a paragraph takes its room with the last line: where only the line fits,
+//!   it goes on, as in a table cell and as with the space after the note.
+//!
 //! Hypotheses for columns until a Word render, as `E-columns-notes.docx` asks none of them: the
 //! text after a note cut in a column goes on in the next column; before Word 2013 only a note
 //! that the column itself holds keeps a line there whose own note cannot start; the space above
@@ -103,21 +117,21 @@ use officewright_core::Pt;
 use super::columns::{MAX_COLUMN_LAID, NOTE_LAID_SHARE, reaches_into};
 use super::{
     Area, Body, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, drawn, ends_page,
-    last_page_field, layout_cost, page_box, report_list_formats, space_laid_above, stack_space,
-    trailing_space,
+    last_page_field, layout_cost, page_box, report_list_formats, space_laid_above, stack_borders,
+    stack_space, trailing_space,
 };
-use crate::display::{DisplayItem, Float, PageBox, Painting, Point};
+use crate::display::{DisplayItem, Float, Gap, PageBox, Painting, Point};
 use crate::edges::past_lines;
 use crate::error::Result;
 use crate::fonts::Fonts;
 use crate::ir::{
-    Block, CompatMode, Document, Inline, NoteId, NoteKind, NotePosition, PageSetup, Paragraph,
-    ParagraphProps, Table,
+    Block, Border, CompatMode, Document, Inline, NoteId, NoteKind, NotePosition, PageSetup,
+    Paragraph, ParagraphProps, Table,
 };
 use crate::itemize::{FieldValues, Item};
 use crate::lines::{PieceKind, inline_at};
 use crate::lists::Counters;
-use crate::paragraph::{self, ParagraphLayout};
+use crate::paragraph::{self, BoxBorders, ParagraphLayout, border_room};
 use crate::report::{Location, ReportKind, Step};
 use crate::tables::{self, Prepared, Trial, TrialLine};
 
@@ -159,10 +173,11 @@ pub(super) struct At {
 
 /// A footnote's content laid out, or a separator's or the continuation notice's, at
 /// `width`: its paragraphs and tables, each with its top from the top of the first, and the
-/// height from the top of the first to the bottom of the last. Of a footnote also what
-/// laying it out costs, by `layout_cost`, and where it has a `PAGE` field, the number of the
-/// page it was laid out for and the place of the last such field; of a special note, which
-/// it is.
+/// height from the top of the first to the bottom of the last, the room of their borders
+/// included: the top of a paragraph's part is that of its first line, under its top border.
+/// Of a footnote also what laying it out costs, by `layout_cost`, and where it has a `PAGE`
+/// field, the number of the page it was laid out for and the place of the last such field; of
+/// a special note, which it is.
 pub(super) struct NoteLayout<'d> {
     pub(super) parts: Vec<(Flowed<'d>, FramePart, f64)>,
     /// How far down each of `parts` its lines start, and its height after the last: a table
@@ -193,7 +208,40 @@ impl<'d> NoteLayout<'d> {
         }
     }
 
-    /// The top of `at` from the top of the content.
+    /// The borders part `part` draws among the others ([`stack_borders`]).
+    fn borders(&self, part: usize) -> BoxBorders {
+        let at = |part: usize| self.parts.get(part).map(|(part, ..)| part);
+        at(part).map_or(BoxBorders::default(), |own| {
+            stack_borders(part.checked_sub(1).and_then(at), own, at(part + 1))
+        })
+    }
+
+    /// The top border of what starts at `from` where it starts a box: none where it goes on
+    /// within a paragraph.
+    fn first_border(&self, from: At) -> Option<Border> {
+        let first = self.starting(from).and_then(Flowed::paragraph)?;
+        first.props().borders().top()
+    }
+
+    /// The border below what ends at `to`: none where it ends within a paragraph; the one
+    /// between two paragraphs of a box where that `goes_on` below the note.
+    fn last_border(&self, to: At, goes_on: bool) -> Option<Border> {
+        let last = self.ending(to).and_then(Flowed::paragraph)?;
+        if goes_on {
+            last.props().borders().between()
+        } else {
+            self.borders(to.part.checked_sub(1)?).bottom
+        }
+    }
+
+    /// The top of what starts at `from` from the top of the content: that of its first line,
+    /// or of its top border, unless its box goes on (`joined`) from above.
+    fn start(&self, from: At, joined: bool) -> f64 {
+        let border = self.first_border(from).filter(|_| !joined);
+        self.top(from) - border.map_or(0.0, border_room)
+    }
+
+    /// The top of `at` from the top of the content, without the border above it.
     fn top(&self, at: At) -> f64 {
         match self.parts.get(at.part) {
             Some((_, FramePart::Paragraph(..), top)) => {
@@ -206,7 +254,8 @@ impl<'d> NoteLayout<'d> {
         }
     }
 
-    /// The bottom of what ends at `at`: of the part before it where it starts a part.
+    /// The bottom of what ends at `at`: of the part before it, its border included, where it
+    /// starts a part.
     fn bottom(&self, at: At) -> f64 {
         match at
             .part
@@ -214,18 +263,29 @@ impl<'d> NoteLayout<'d> {
             .filter(|_| at.line == 0)
             .and_then(|before| self.parts.get(before).zip(self.lines_down.get(before)))
         {
-            Some(((_, _, top), down)) => top + down.last().copied().unwrap_or(0.0),
+            Some(((_, _, top), down)) => {
+                let border = self.last_border(at, false).map_or(0.0, border_room);
+                top + down.last().copied().unwrap_or(0.0) + border
+            }
             None => self.top(at),
         }
     }
 
-    /// The height of what is between `from` and `to`.
-    fn between(&self, from: At, to: At) -> f64 {
+    /// The height of what is between `from` and `to`, whose box goes on from above where
+    /// `joined`.
+    fn between(&self, from: At, to: At, joined: bool) -> f64 {
         if to <= from {
             0.0
         } else {
-            (self.bottom(to) - self.top(from)).max(0.0)
+            (self.bottom(to) - self.start(from, joined)).max(0.0)
         }
+    }
+
+    /// How much further down than its own bottom what ends at `to` reaches where its box goes
+    /// on below it: the room of the border between two paragraphs less that of its bottom one.
+    fn further(&self, to: At) -> f64 {
+        let room = |goes_on| self.last_border(to, goes_on).map_or(0.0, border_room);
+        room(true) - room(false)
     }
 
     /// The part that what starts at `from` starts with, none where it goes on within one.
@@ -320,14 +380,15 @@ impl<'d> NoteLayout<'d> {
         }
     }
 
-    /// How far the content goes from `from` in `room`: to its end where the rest fits with
-    /// `after`, the space after its last part where that is a paragraph, else to before the
-    /// first table or line that does not, the last with that space, or, where `widow` keeps
-    /// the widow control of the paragraph cut, never leaving fewer than two of its lines on
-    /// either side, or than one on this side where the paragraph goes on from before `from`,
-    /// as the lines of the text are kept. `from` where nothing fits.
-    fn cut(&self, from: At, room: f64, widow: bool, after: f64) -> At {
-        let start = self.top(from);
+    /// How far the content goes from `from` in `room`, its box going on from above where
+    /// `joined`: to its end where the rest fits with `after`, the space after its last part
+    /// where that is a paragraph, else to before the first table or line that does not, the
+    /// last of a paragraph with the border below it and the last of all with that space too,
+    /// or, where `widow` keeps the widow control of the paragraph cut, never leaving fewer
+    /// than two of its lines on either side, or than one on this side where the paragraph goes
+    /// on from before `from`, as the lines of the text are kept. `from` where nothing fits.
+    fn cut(&self, (from, joined): (At, bool), room: f64, widow: bool, after: f64) -> At {
+        let start = self.start(from, joined);
         let count = self.parts.len();
         for (index, (part, laid, top)) in self.parts.iter().enumerate().skip(from.part) {
             let first = if index == from.part { from.line } else { 0 };
@@ -348,9 +409,11 @@ impl<'d> NoteLayout<'d> {
                     }) - start;
                     let rest = layout.lines.len().saturating_sub(first);
                     let mut fit = 0;
+                    let border = self.borders(index).rooms().1;
+                    let end = if last { border + after } else { border };
                     for (at, line) in layout.lines.iter().enumerate().skip(first) {
-                        let below = if last && at + 1 == layout.lines.len() {
-                            after
+                        let below = if at + 1 == layout.lines.len() {
+                            end
                         } else {
                             0.0
                         };
@@ -383,15 +446,65 @@ impl<'d> NoteLayout<'d> {
     }
 }
 
+/// Whether the box of borders of `above`, the last part of what is above, none where that
+/// ends within a paragraph, goes on in `below`, the first part of what is below, none where
+/// that goes on within one ([`paragraph::same_border_box`]).
+fn joins(above: Option<&Flowed<'_>>, below: Option<&Flowed<'_>>) -> bool {
+    let above = above.and_then(Flowed::paragraph);
+    above
+        .zip(below.and_then(Flowed::paragraph))
+        .is_some_and(|(above, below)| paragraph::same_border_box(above.props(), below.props()))
+}
+
+/// What of a note is drawn, from `from` to `to`, and how it meets what is above and below it.
+#[derive(Clone, Copy)]
+pub(super) struct Span<'p> {
+    from: At,
+    to: At,
+    /// How much of the space before its first paragraph is laid out above it, where it starts
+    /// one.
+    lead: f64,
+    /// The paragraph above whose box of borders its first paragraph goes on, if any, and the
+    /// space between the two.
+    above: Option<(&'p ParagraphProps, f64)>,
+    /// Whether the box of its last paragraph goes on below.
+    goes_on: bool,
+}
+
+impl Span<'_> {
+    /// All of a note that ends at `end`, `lead` of the space before it laid out above it.
+    pub(super) fn whole(end: At, lead: f64) -> Self {
+        Self {
+            from: At::default(),
+            to: end,
+            lead,
+            above: None,
+            goes_on: false,
+        }
+    }
+}
+
+/// What a note draws ([`Pager::painted`]).
+#[derive(Default)]
+pub(super) struct Painted {
+    pub(super) items: Vec<DisplayItem>,
+    pub(super) floats: Vec<Float>,
+    /// The fill of the space between its first paragraph and the one above whose box that goes
+    /// on, for the caller to put behind what it has of that one.
+    gap: Option<Gap>,
+}
+
 /// What of a footnote is on a page: which note, its layout, the part from `from` to `to`,
-/// which is none where the note goes wholly on the next page, whether its reference is on
-/// a page before, its top and its bottom from the top of the notes' room, and the space
-/// after it, which the room ends with when it is the last.
+/// which is none where the note goes wholly on the next page, whether its first paragraph is
+/// in the box of the last of what is above it ([`joins`]), whether its reference is on a page
+/// before, its top and its bottom from the top of the notes' room, and the space after it,
+/// which the room ends with when it is the last.
 struct PageNote<'d> {
     note: NoteId,
     layout: Rc<NoteLayout<'d>>,
     from: At,
     to: At,
+    joined: bool,
     continued: bool,
     top: f64,
     bottom: f64,
@@ -1050,6 +1163,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     layout,
                     from,
                     to: from,
+                    joined: false,
                     continued,
                     top: base,
                     bottom: base,
@@ -1057,11 +1171,17 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 });
                 continue;
             }
-            let (top, separator) = match &tail {
-                Some(tail) => (
-                    tail.bottom + self.gap(tail.layout.ending(tail.to), layout.starting(from)),
-                    None,
-                ),
+            let (top, joined, separator) = match &tail {
+                Some(tail) => {
+                    let (above, below) = (tail.layout.ending(tail.to), layout.starting(from));
+                    let joined = joins(above, below);
+                    let further = if joined {
+                        tail.layout.further(tail.to)
+                    } else {
+                        0.0
+                    };
+                    (tail.bottom + further + self.gap(above, below), joined, None)
+                }
                 None => {
                     let special = if continued {
                         Special::ContinuationSeparator
@@ -1077,7 +1197,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     } else {
                         self.gap(separator.last(), layout.starting(from))
                     };
-                    (separator.height + gap, Some(separator))
+                    let joined = joins(separator.last(), layout.starting(from));
+                    let further = if joined {
+                        separator.further(separator.end())
+                    } else {
+                        0.0
+                    };
+                    (separator.height + further + gap, joined, Some(separator))
                 }
             };
             let end = layout.end();
@@ -1087,7 +1213,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let trailing = layout
                 .last()
                 .map_or(0.0, |last| trailing_space(self.document, last));
-            if top + layout.between(from, end) + trailing > room + EPSILON {
+            if top + layout.between(from, end, joined) + trailing > room + EPSILON {
                 let notice = self
                     .special_layout((NoteKind::Footnote, Special::ContinuationNotice), section)?;
                 let before = notice
@@ -1100,20 +1226,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .first()
                     .map_or(0.0, |_| before + notice.height + after);
                 let left = room - top - notice_room;
-                to = layout.cut(from, left, true, trailing);
+                to = layout.cut((from, joined), left, true, trailing);
                 if to == from && rules.force && tail.is_none() {
-                    to = layout.cut(from, left, false, trailing);
+                    to = layout.cut((from, joined), left, false, trailing);
                     if to == from {
                         to = layout.step(from);
                     }
-                    if top + layout.between(from, to) > room + EPSILON {
+                    if top + layout.between(from, to, joined) > room + EPSILON {
                         self.report_note_past_bottom(note);
                     }
                 }
                 if to == from && !rules.defer {
                     return Ok(None);
                 }
-                let bottom = top + layout.between(from, to);
+                let bottom = top + layout.between(from, to, joined);
                 if from < to && to < end && notice.first().is_some() {
                     if bottom + notice_room > room + EPSILON {
                         self.report_notice_left_out(note);
@@ -1129,6 +1255,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     layout,
                     from,
                     to: from,
+                    joined: false,
                     continued,
                     top: base,
                     bottom: base,
@@ -1136,7 +1263,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 });
                 continue;
             }
-            let bottom = top + layout.between(from, to);
+            let bottom = top + layout.between(from, to, joined);
             let after = if to == end { trailing } else { 0.0 };
             plan.separator = plan.separator.or(separator);
             tail = Some(Tail {
@@ -1150,6 +1277,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 layout,
                 from,
                 to,
+                joined,
                 continued,
                 top,
                 bottom,
@@ -1794,15 +1922,19 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut parts: Vec<(Flowed<'d>, FramePart, f64)> = Vec::new();
         let mut lines_down = Vec::new();
         let mut height = 0.0;
-        for mut part in flowed {
+        let mut flowed = flowed.into_iter().peekable();
+        while let Some(mut part) = flowed.next() {
             // Word reads no position of a table in a note (MS-OI29500 §17.4.57(b)).
             part.floats = false;
-            if let Some((above, ..)) = parts.last() {
-                height += stack_space(self.document, Some(above), &part);
+            let above = parts.last().map(|(above, ..)| above);
+            if above.is_some() {
+                height += stack_space(self.document, above, &part);
             }
+            let (room_above, room_below) = stack_borders(above, &part, flowed.peek()).rooms();
+            height += room_above;
             let laid = self.frame_part(&part, &values, width);
             let top = height;
-            height += laid.height();
+            height += laid.height() + room_below;
             lines_down.push(match &laid {
                 FramePart::Paragraph(layout, _) => {
                     let mut down = 0.0;
@@ -1901,11 +2033,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut items = Vec::new();
         let mut floats = Vec::new();
         // What is drawn, in order: each with its part, its top and bottom from the top of the
-        // notes' room, and whether it is placed under what is above it with its own space
-        // before only, as the continuation notice is.
+        // notes' room, whether its first paragraph is in the box of the last above it, and
+        // whether it is placed under what is above it with its own space before only, as the
+        // continuation notice is.
         let separator = notes.separator.iter().map(|separator| {
             let span = (At::default(), separator.end());
-            (separator, span, (0.0, separator.height), false)
+            (separator, span, (0.0, separator.height), (false, false))
         });
         let placed = notes
             .notes
@@ -1913,51 +2046,62 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .filter(|placed| !placed.is_empty())
             .map(|placed| {
                 let span = (placed.from, placed.to);
-                (&placed.layout, span, (placed.top, placed.bottom), false)
+                let ends = (placed.top, placed.bottom);
+                (&placed.layout, span, ends, (placed.joined, false))
             });
         let notice = notes.notice.iter().map(|(notice, y, _)| {
             let span = (At::default(), notice.end());
-            (notice, span, (*y, y + notice.height), true)
+            (notice, span, (*y, y + notice.height), (false, true))
         });
         // What ends above the part painted next and where, for the space laid out above its
         // first paragraph.
         let mut above: (Option<&Flowed<'d>>, f64) = (None, 0.0);
-        for (layout, (from, to), (y, bottom), alone) in separator.chain(placed).chain(notice) {
-            let space = match layout.starting(from).and_then(Flowed::paragraph) {
-                Some(first) => {
-                    let props = above
-                        .0
-                        .filter(|_| !alone)
-                        .and_then(Flowed::paragraph)
-                        .map(Paragraph::props);
-                    space_laid_above(self.document, props, first.props(), y - above.1)
-                }
-                None => 0.0,
+        // The items of that part.
+        let mut drawn_above = 0..0;
+        let mut shown = separator.chain(placed).chain(notice).peekable();
+        while let Some((layout, (from, to), (y, bottom), (joined, alone))) = shown.next() {
+            let goes_on = shown.peek().is_some_and(|(.., (joined, _))| *joined);
+            let gap = y - above.1;
+            let props = above.0.filter(|_| !alone).and_then(Flowed::paragraph);
+            let props = props.map(Paragraph::props);
+            let first = layout.starting(from).and_then(Flowed::paragraph);
+            let span = Span {
+                from,
+                to,
+                lead: first.map_or(0.0, |first| {
+                    space_laid_above(self.document, props, first.props(), gap)
+                }),
+                above: props.filter(|_| joined).map(|props| (props, gap)),
+                goes_on,
             };
             let origin = Point { x, y: Pt(top + y) };
-            above = (layout.ending(to), bottom);
+            let further = if goes_on { layout.further(to) } else { 0.0 };
+            above = (layout.ending(to), bottom + further);
             // Drawing the pages before may have used up what this page's separator or notice
             // was laid out for: it is left out, and its room stays.
-            let span = ((from, to), space);
-            let Some((its_items, its_floats)) = self.painted(layout, span, origin, page_box) else {
-                continue;
-            };
-            items.extend(its_items);
-            floats.extend(its_floats);
+            let painted = self.painted(layout, span, origin, page_box);
+            let painted = painted.unwrap_or_default();
+            if let Some(gap) = painted.gap {
+                gap.lay(&mut items, drawn_above);
+            }
+            let start = items.len();
+            items.extend(painted.items);
+            drawn_above = start..items.len();
+            floats.extend(painted.floats);
         }
         page.items.extend(items);
         page.floats.extend(floats);
     }
 
-    /// What `note` draws, and its floating objects, as [`Self::paint_note`] adds them; `None`
-    /// for a separator or continuation notice that is left out for what it costs.
+    /// What `note` draws of `span`, the top left corner of that at `origin`;
+    /// `None` for a separator or continuation notice that is left out for what it costs.
     pub(super) fn painted(
         &mut self,
         note: &NoteLayout<'d>,
-        span: ((At, At), f64),
+        span: Span<'_>,
         origin: Point,
         page: PageBox,
-    ) -> Option<(Vec<DisplayItem>, Vec<Float>)> {
+    ) -> Option<Painted> {
         let laid_out = match note.special {
             Some((kind, special)) => {
                 let cost = self.specials.cost((kind, special));
@@ -1970,7 +2114,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             None => None,
         };
         let (mut items, mut floats) = (Vec::new(), Vec::new());
-        self.paint_note(note, span, origin, page, (&mut items, &mut floats));
+        let gap = self.paint_note(note, span, origin, page, (&mut items, &mut floats));
         if let Some((special, cost)) = laid_out {
             let shown = items
                 .iter()
@@ -1989,41 +2133,28 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             };
             self.specials.budget = rest;
         }
-        Some((items, floats))
+        Some(Painted { items, floats, gap })
     }
 
-    /// Adds to `items` what `note` draws from `from` to `to`, the top left corner of that
-    /// at `origin`, and to `floats` its floating objects; `lead` of the space before its
-    /// first paragraph is laid out above it, where it starts one.
+    /// Adds to `items` what `note` draws of `span`, the top left corner of that at `origin`,
+    /// and to `floats` its floating objects, and returns the fill above its first paragraph
+    /// ([`Painted::gap`]).
     fn paint_note(
         &mut self,
         note: &NoteLayout<'d>,
-        ((from, to), lead): ((At, At), f64),
+        span: Span<'_>,
         origin: Point,
         page: PageBox,
         (items, floats): (&mut Vec<DisplayItem>, &mut Vec<Float>),
-    ) {
-        let start = note.top(from);
-        for (index, (part, laid, part_top)) in note.parts.iter().enumerate().skip(from.part) {
+    ) -> Option<Gap> {
+        let Span { from, to, .. } = span;
+        let mut gap_above = None;
+        let start = note.start(from, span.above.is_some());
+        for (index, (part, laid, _)) in note.parts.iter().enumerate().skip(from.part) {
             if index > to.part || (index == to.part && to.line == 0) {
                 break;
             }
             let first = if index == from.part { from.line } else { 0 };
-            // The space before it laid out above its first line drawn: none within it.
-            let space = match index.checked_sub(1).and_then(|at| note.parts.get(at)) {
-                _ if first > 0 => 0.0,
-                _ if index == from.part => lead,
-                Some((above, laid_above, above_top)) => match &part.content {
-                    Content::Paragraph(paragraph, _) => space_laid_above(
-                        self.document,
-                        above.paragraph().map(Paragraph::props),
-                        paragraph.props(),
-                        part_top - above_top - laid_above.height(),
-                    ),
-                    Content::Table(..) => 0.0,
-                },
-                None => 0.0,
-            };
             let at = Point {
                 x: origin.x,
                 y: Pt(origin.y.0
@@ -2040,7 +2171,53 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     } else {
                         layout.lines.len()
                     };
-                    tables::report_borders(paragraph, &part.location, self.fonts);
+                    tables::report_bar(paragraph, &part.location, self.fonts);
+                    let props = paragraph.props();
+                    let own = note.borders(index);
+                    let between = (first == 0 && index > from.part)
+                        .then(|| index.checked_sub(1).and_then(|at| note.parts.get(at)))
+                        .flatten();
+                    // The space before it laid out above its first line drawn, none within
+                    // it, its top border, and the paragraph above whose box it goes on, with
+                    // the space between the two.
+                    let (space, top_border, above) = match between {
+                        _ if first > 0 => (0.0, None, None),
+                        Some((above, ..)) => {
+                            let gap = stack_space(self.document, Some(above), part);
+                            let above = above.paragraph().map(Paragraph::props);
+                            let space = space_laid_above(self.document, above, props, gap);
+                            let shared = above.filter(|_| own.shares_above);
+                            (space, own.top, shared.map(|above| (above, gap)))
+                        }
+                        None => {
+                            let border = note.first_border(from);
+                            (
+                                span.lead,
+                                border.filter(|_| span.above.is_none()),
+                                span.above,
+                            )
+                        }
+                    };
+                    let below = At {
+                        part: index + 1,
+                        line: 0,
+                    };
+                    let goes_on = span.goes_on && to == below;
+                    let bottom_border = if last < layout.lines.len() {
+                        None
+                    } else if goes_on {
+                        note.last_border(to, true)
+                    } else {
+                        own.bottom
+                    };
+                    let borders = BoxBorders {
+                        top: top_border,
+                        bottom: bottom_border,
+                        shares_above: above.is_some(),
+                        shares_below: own.shares_below || goes_on,
+                        // Where the note is cut between two paragraphs of its box.
+                        ends_page: own.shares_below && to == below,
+                    };
                     let mut painting = Painting {
                         document: self.document,
                         paragraph,
@@ -2057,19 +2234,19 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         bar_reach: (0.0, 0.0),
                     };
                     let lines = first..last;
-                    let above = index
-                        .checked_sub(1)
-                        .filter(|_| first == 0 && index > from.part)
-                        .and_then(|at| note.parts.get(at))
-                        .and_then(|(above, laid_above, above_top)| {
-                            let gap = part_top - above_top - laid_above.height();
-                            Some((above.paragraph()?.props(), gap))
-                        });
+                    let around = (top_border, bottom_border);
                     let before = items.len();
-                    let gap = painting.paint_shading(lines.clone(), at, (None, None), above, items);
-                    if let Some(gap) = gap {
+                    let gap = painting.paint_shading(lines.clone(), at, around, above, items);
+                    if index == from.part {
+                        gap_above = gap;
+                    } else if let Some(gap) = gap {
                         gap.lay(items, 0..before);
                     }
+                    let joined = above.map_or(0.0, |(_, gap)| gap);
+                    painting.paint_borders(lines.clone(), at, (&borders, joined), items);
+                    // Floating objects are placed from the top of the border above the first
+                    // line, as in the body.
+                    let space = space + top_border.map_or(0.0, border_room);
                     painting.paint_with_space_before(lines.clone(), at, space, items);
                     floats.extend(painting.floats);
                     let (of, drawn) = ((self.document, *paragraph), (&**layout, lines));
@@ -2085,6 +2262,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 (FramePart::Paragraph(..), Content::Table(..)) => {}
             }
         }
+        gap_above
     }
 
     /// Reports, once, that the footnotes in the area `area` of `page`, the first of them

@@ -3752,29 +3752,6 @@ pub(crate) fn report_bar(paragraph: &Paragraph, location: &Location, fonts: &mut
     }
 }
 
-/// Reports, once, that `paragraph`'s borders are not drawn where it stands: in a note (#597
-/// draws them in the body, table cells, headers, footers and text boxes).
-pub(crate) fn report_borders(paragraph: &Paragraph, location: &Location, fonts: &mut Fonts<'_>) {
-    let borders = paragraph.props().borders();
-    let bordered = [
-        borders.top(),
-        borders.bottom(),
-        borders.start(),
-        borders.end(),
-        borders.between(),
-        borders.bar(),
-    ]
-    .iter()
-    .any(Option::is_some);
-    if bordered {
-        fonts.report_once(
-            ReportKind::FeatureUnsupported,
-            location,
-            "paragraph borders are not drawn yet in notes".to_owned(),
-        );
-    }
-}
-
 /// A cell's side, its table's border where it inherits: `outer` at an edge of the
 /// table, else `inside` (MS-OI29500 2.1.169 a: the producer merged the table style and
 /// the exceptions into the cell's sides).

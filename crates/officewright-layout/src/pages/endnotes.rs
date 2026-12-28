@@ -60,16 +60,18 @@ use std::collections::HashSet;
 
 use officewright_core::Pt;
 
-use super::footnotes::{At, MAX_SEPARATORS, NoteLayout, Special, report_separators_left_out};
+use super::footnotes::{
+    MAX_SEPARATORS, NoteLayout, Painted, Span, Special, report_separators_left_out,
+};
 use super::{
     Content, EPSILON, Flowed, LINE_KEPT, PARAGRAPH_KEPT, Page, PageSink, Pager, Walk, layout_cost,
-    page_box, report_list_formats, space_laid_above, stack_space, trailing_space,
+    page_box, report_list_formats, space_laid_above, stack_borders, stack_space, trailing_space,
 };
 use crate::display::Point;
 use crate::error::Result;
 use crate::fonts::Fonts;
 use crate::ir::{
-    Block, CompatMode, Document, Inline, MAX_TABLE_DEPTH, NoteId, NoteKind, NotePosition,
+    Block, CompatMode, Document, Inline, MAX_TABLE_DEPTH, NoteId, NoteKind, NotePosition, Paragraph,
 };
 use crate::itemize::{FieldValues, computed, hidden};
 use crate::lines::Line;
@@ -359,7 +361,17 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         {
             return Ok(());
         }
-        let room = self.text_bottom()? - self.cursor - gap;
+        // The border above its first line, as `Pager::place` keeps room for it.
+        let border = match (flowed.paragraph(), paragraph) {
+            (Some(own), Some((_, 0))) => {
+                let above = self.above.filter(|_| !self.area_is_empty());
+                let above = above.and_then(|above| flow.get(above));
+                let above = above.and_then(Flowed::paragraph).map(Paragraph::props);
+                paragraph::border_room_above(own.props(), above)
+            }
+            _ => 0.0,
+        };
+        let room = self.text_bottom()? - self.cursor - gap - border;
         if self.rest_fits(flow, (index, from), paragraph, room)? {
             return Ok(());
         }
@@ -436,8 +448,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     self.frame_part(part, &values, width).height()
                 }
             };
-            if above.is_some() {
-                left -= stack_space(self.document, above, part);
+            // The border below the last part takes no room, as in the text (`Pager::put`).
+            if let Some(above) = above {
+                left -= stack_space(self.document, Some(above), part);
+                left -= stack_borders(None, above, Some(part)).rooms().1;
+                left -= stack_borders(Some(above), part, None).rooms().0;
             }
             left -= height;
             above = Some(part);
@@ -516,8 +531,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .map_or(0.0, |first| {
                 space_laid_above(self.document, None, first.props(), space)
             });
-        let span = ((At::default(), laid.end()), lead);
-        let Some((items, floats)) = self.painted(laid, span, origin, page_box) else {
+        let span = Span::whole(laid.end(), lead);
+        let Some(Painted { items, floats, .. }) = self.painted(laid, span, origin, page_box) else {
             return false;
         };
         let meets = |band: &Exclusion| band.meets(y, y + laid.height);
