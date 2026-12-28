@@ -104,7 +104,7 @@ The main things not laid out yet:
   shadow, glow, reflection and emphasis marks;
 - right-to-left text (Arabic, Hebrew) in its reading order, and vertical text;
 - links, which keep their look but cannot be clicked, and automatic hyphenation;
-- cropped JPEG pictures that are damaged or of a rare kind, and cropped pictures that would
+- cropped pictures that are damaged, JPEG ones of a rare kind, and cropped pictures that would
   take too much time or memory to cut, such as one with a thousand different crops, which are
   drawn as grey boxes: the PDF never holds what a crop cuts off;
 - rotated or mirrored pictures, which are drawn upright and not mirrored, pictures in

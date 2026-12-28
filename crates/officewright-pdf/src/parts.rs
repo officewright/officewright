@@ -56,6 +56,14 @@ impl ImagePart {
     pub fn height(self) -> u32 {
         self.height
     }
+
+    /// Whether the part has pixels, and only those of an image `width` by `height`.
+    pub(crate) fn is_inside(self, width: u32, height: u32) -> bool {
+        let inside = |from: u32, length: u32, size: u32| {
+            length > 0 && from.checked_add(length).is_some_and(|end| end <= size)
+        };
+        inside(self.x, self.width, width) && inside(self.y, self.height, height)
+    }
 }
 
 /// Why a part of an image is not cut out of it.
@@ -70,6 +78,8 @@ pub enum Uncut {
     /// The image is a JPEG file that is damaged where the part needs it, or of a rare kind
     /// whose parts are not cut.
     Jpeg,
+    /// The image is a PNG file whose data is damaged, which shows once it is decompressed.
+    Png,
     /// Cutting it takes more than is left of the [`ImageAllowance`](crate::ImageAllowance), or
     /// than is spent on any part.
     Allowance,
@@ -80,12 +90,27 @@ impl fmt::Display for Uncut {
         f.write_str(match self {
             Self::Outside => "the part of the image is empty or reaches past it",
             Self::Jpeg => "a part of this JPEG image cannot be cut out",
+            Self::Png => "the PNG image a part is cut out of is damaged",
             Self::Allowance => "cutting parts out of images takes more than is allowed",
         })
     }
 }
 
 impl std::error::Error for Uncut {}
+
+/// A part of an [`ImageFile`](crate::ImageFile) that could not be cut out of it when a document
+/// was written, and is a grey pixel in the PDF.
+///
+/// One of the drawing primitives the layout engine paints with: public, but exempt from
+/// semantic versioning until officewright 1.0 (feature `unstable-drawing`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UncutPart {
+    /// The part.
+    pub part: ImagePart,
+    /// Why it was not cut.
+    pub why: Uncut,
+}
 
 /// What cutting parts out of the images of a document may still take.
 ///
@@ -98,12 +123,11 @@ impl std::error::Error for Uncut {}
 /// Work is counted, so that the same document always gives the same PDF. A unit is a tenth of a
 /// nanosecond on the slower cores of a desktop computer of 2024, by which the constants here
 /// and in `jpeg.rs` were measured.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct CutAllowance {
     /// The work, as [`PixelRows::cost`], [`Reading`] and the constants of `jpeg.rs` count it.
     pub(crate) work: u64,
-    /// The bytes of the compressed parts and of the files of JPEG parts, which are kept until
-    /// the PDF is written.
+    /// The bytes of the compressed parts and of the files of JPEG parts.
     pub(crate) room: usize,
     /// The work and the room that each byte of a file adds.
     pub(crate) by_byte: (u64, usize),
@@ -250,16 +274,11 @@ pub(crate) struct CutPlane {
 impl Cuts {
     /// `parts` of an image `width` by `height`, nothing of them cut yet.
     pub(crate) fn new(parts: Vec<ImagePart>, width: u32, height: u32) -> Self {
-        let inside = |from: u32, length: u32, size: u32| {
-            length > 0 && from.checked_add(length).is_some_and(|end| end <= size)
-        };
         Self(
             parts
                 .into_iter()
                 .map(|part| {
-                    let cut = if !inside(part.x, part.width, width)
-                        || !inside(part.y, part.height, height)
-                    {
+                    let cut = if !part.is_inside(width, height) {
                         Cut::Uncut(Uncut::Outside)
                     } else if (part.width, part.height) == (width, height) {
                         Cut::Whole

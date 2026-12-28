@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 151] = [
+pub const MESSAGES: [(&str, Option<&str>); 152] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -55,6 +55,7 @@ pub const MESSAGES: [(&str, Option<&str>); 151] = [
     ("pictures whose crop lies beside", Some("pictures")),
     ("pictures enlarged by their crop", Some("pictures")),
     ("cropped jpeg pictures that are damaged", Some("pictures")),
+    ("cropped png pictures that are damaged", Some("pictures")),
     (
         "cropped pictures that would take too much",
         Some("pictures"),
@@ -331,6 +332,10 @@ mod tests {
             ),
             (
                 "cropped JPEG pictures that are damaged or of a rare kind are drawn as grey boxes",
+                Class::Required("pictures"),
+            ),
+            (
+                "cropped PNG pictures that are damaged are drawn as grey boxes",
                 Class::Required("pictures"),
             ),
             (

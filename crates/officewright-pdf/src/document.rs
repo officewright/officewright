@@ -21,7 +21,8 @@ use crate::numbered::Numbered;
 use crate::path::check_range;
 use crate::stream::stream_object;
 use crate::{
-    Compression, Error, FillRule, Font, GlyphRun, GraphicsPath, Image, LinkTarget, Result, Stroke,
+    Compression, Error, FillRule, Font, GlyphRun, GraphicsPath, Image, ImageAllowance, LinkTarget,
+    Result, Stroke, UncutPart,
 };
 
 /// Pages smaller or larger than this are outside ISO 32000-1, Annex C.
@@ -63,6 +64,8 @@ pub struct Document {
     pages: Vec<Page>,
     compression: Compression,
     subset_budget: u64,
+    /// What cutting parts out of image files may take each time the document is written.
+    image_allowance: ImageAllowance,
     /// The CIDs of the embedded fonts' glyphs that the encoded pages show.
     codes: FontCodes,
     /// The page handed out last, by `add_page` or `page_mut`: the only page whose text
@@ -94,6 +97,7 @@ impl Default for Document {
             pages: Vec::new(),
             compression: Compression::default(),
             subset_budget: SUBSET_BUDGET,
+            image_allowance: ImageAllowance::default(),
             codes: FontCodes::default(),
             open: None,
             link_targets: LinkTargets::default(),
@@ -180,6 +184,7 @@ impl Clone for Document {
             pages,
             compression: self.compression,
             subset_budget: self.subset_budget,
+            image_allowance: self.image_allowance.clone(),
             codes: self.codes.clone(),
             open: self.open,
             link_targets: self.link_targets.clone(),
@@ -306,6 +311,13 @@ impl Document {
         self.subset_budget
     }
 
+    #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
+    /// Sets what cutting the parts of image files that the pages draw
+    /// ([`ImageFile::part`](crate::ImageFile::part)) may take, each time the document is written.
+    pub fn set_image_allowance(&mut self, allowance: ImageAllowance) {
+        self.image_allowance = allowance;
+    }
+
     /// Writes the document as a PDF file to `out`.
     ///
     /// Embedded fonts are reduced to the glyphs the document shows now, unless a font's
@@ -329,6 +341,18 @@ impl Document {
     /// and named destinations, which the layout engine draws, fail it when a link goes to
     /// a name that no page adds or two destinations have one name.
     pub fn write_to(&self, out: impl Write) -> Result<()> {
+        self.write_naming_uncut(out).map(drop)
+    }
+
+    #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
+    /// Writes the document as [`write_to`](Self::write_to) does, and names the parts of image
+    /// files ([`ImageFile::part`](crate::ImageFile::part)) that could not be cut out of them and
+    /// are a grey pixel in the PDF, each with the reason.
+    ///
+    /// # Errors
+    ///
+    /// As [`write_to`](Self::write_to).
+    pub fn write_naming_uncut(&self, out: impl Write) -> Result<Vec<UncutPart>> {
         let (images, page_images) = self.images();
         self.write(images, &page_images, out, MAX_XREF_OFFSET)
     }
@@ -353,7 +377,7 @@ impl Document {
         page_images: &[Vec<usize>],
         out: impl Write,
         most: u64,
-    ) -> Result<()> {
+    ) -> Result<Vec<UncutPart>> {
         if self.pages.is_empty() {
             return Err(Error::NoPages);
         }
@@ -448,7 +472,8 @@ impl Document {
             }
         }
         // The images' objects are only numbered here: making them cannot fail, so each is
-        // made as it is written, and the images are never all copied at once.
+        // made as it is written, and the images are never all copied at once. A part that is cut
+        // out of its file only then has as many numbers as it may need.
         let mut image_objects = Vec::with_capacity(images.len());
         for image in &images {
             image_objects.push(next_object);
@@ -490,8 +515,7 @@ impl Document {
         let tree_object = next_object;
         next_object += destinations.object_count();
 
-        let mut out = CountingWriter::new(out);
-        let mut offsets = Vec::with_capacity(next_object);
+        let mut out = CountingWriter::new(out, next_object);
 
         // Replacement text in marked content (§14.9.4) and 16-bit image samples (§8.9.5.1)
         // need PDF 1.5; everything else PDF 1.4. The comment's bytes above 127 tell
@@ -501,29 +525,25 @@ impl Document {
         out.put(format!("%PDF-{version}\n").as_bytes())?;
         out.put(b"%\xE2\xE3\xCF\xD3\n")?;
 
-        offsets.push(out.written);
         let names = if destinations.object_count() == 0 {
             String::new()
         } else {
             format!(" /Names << /Dests {tree_object} 0 R >>")
         };
-        out.put(format!("1 0 obj\n<< /Type /Catalog /Pages 2 0 R{names} >>\nendobj\n").as_bytes())?;
+        let catalog = format!("<< /Type /Catalog /Pages 2 0 R{names} >>");
+        out.put_object(1, catalog.as_bytes())?;
 
-        offsets.push(out.written);
         let kids: Vec<String> = (0..self.pages.len())
             .map(|i| format!("{} 0 R", page_object(i)))
             .collect();
-        out.put(
-            format!(
-                "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {} >>\nendobj\n",
-                kids.join(" "),
-                self.pages.len()
-            )
-            .as_bytes(),
-        )?;
+        let tree = format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            self.pages.len()
+        );
+        out.put_object(2, tree.as_bytes())?;
 
         for (i, dictionary) in font_dictionaries.iter().enumerate() {
-            offsets.push(out.written);
             out.put_object(font_object(i), dictionary)?;
         }
 
@@ -569,58 +589,46 @@ impl Document {
                 }
                 _ => String::new(),
             };
-            offsets.push(out.written);
-            out.put(
-                format!(
-                    "{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] \
-                     /Resources {resources} /Contents {} 0 R{annotations} >>\nendobj\n",
-                    number(page.size.width().0),
-                    number(page.size.height().0),
-                    page_id + 1
-                )
-                .as_bytes(),
-            )?;
+            let dictionary = format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources {resources} \
+                 /Contents {} 0 R{annotations} >>",
+                number(page.size.width().0),
+                number(page.size.height().0),
+                page_id + 1
+            );
+            out.put_object(page_id, dictionary.as_bytes())?;
 
             // One page's content stream at a time.
             let content = match encoded.iter().find(|(page, _)| *page == i) {
                 Some((_, stream)) => page.content_stream(stream),
                 None => page.content_stream(&[]),
             };
-            offsets.push(out.written);
             out.put_object(page_id + 1, &stream_object("", &content, self.compression))?;
         }
 
         let mut id = first_page + 2 * self.pages.len();
         for object in &font_objects {
-            offsets.push(out.written);
             out.put_object(id, object)?;
             id += 1;
         }
-        for (image, &first) in images.into_iter().zip(&image_objects) {
-            for object in image.borrow().objects(first, self.compression) {
-                offsets.push(out.written);
-                out.put_object(id, &object)?;
-                id += 1;
-            }
-        }
+        let uncut = self.write_images(images, &image_objects, &mut out)?;
+        id = link_objects.first().copied().unwrap_or(id);
         let links = self.pages.iter().flat_map(|page| &page.links);
         for (link, action) in links.zip(&link_actions) {
-            offsets.push(out.written);
             out.put_object(id, &link.dictionary(action_object + action))?;
             id += 1;
         }
         for action in &actions {
-            offsets.push(out.written);
             out.put_object(id, &action.action())?;
             id += 1;
         }
         for object in destinations.objects(tree_object, page_object) {
-            offsets.push(out.written);
             out.put_object(id, &object)?;
             id += 1;
         }
 
         let xref = out.written;
+        let offsets = std::mem::take(&mut out.offsets);
         let size = offsets.len() + 1;
         out.put(format!("xref\n0 {size}\n0000000000 65535 f\r\n").as_bytes())?;
         for offset in offsets {
@@ -635,7 +643,78 @@ impl Document {
                 .as_bytes(),
         )?;
         out.inner.flush()?;
-        Ok(())
+        Ok(uncut)
+    }
+
+    /// Writes the objects of `images`, whose first numbers are `first_objects`, and drops each
+    /// image once it is written. The parts that are to be cut out of one file are cut in one
+    /// reading of it when the first of them is due, and written together. Returns the parts that
+    /// were not cut.
+    fn write_images<I: Borrow<Image>>(
+        &self,
+        images: Vec<I>,
+        first_objects: &[usize],
+        out: &mut CountingWriter<impl Write>,
+    ) -> Result<Vec<UncutPart>> {
+        let mut parts_of: HashMap<*const u8, Vec<usize>> = HashMap::new();
+        for (index, image) in images.iter().enumerate() {
+            if let Some(file) = image.borrow().file_to_cut() {
+                parts_of.entry(file).or_default().push(index);
+            }
+        }
+        let mut allowance = self.image_allowance.clone();
+        let mut uncut = Vec::new();
+        let mut images: Vec<Option<I>> = images.into_iter().map(Some).collect();
+        for index in 0..images.len() {
+            // One already written with another part of its file is gone.
+            let Some(image) = images.get_mut(index).and_then(Option::take) else {
+                continue;
+            };
+            let parts = image.borrow().file_to_cut();
+            let Some(parts) = parts.and_then(|file| parts_of.remove(&file)) else {
+                self.write_image(image.borrow(), first_objects.get(index), out)?;
+                continue;
+            };
+            let mut due = vec![image];
+            due.extend(
+                (parts.iter().skip(1))
+                    .filter_map(|&part| images.get_mut(part).and_then(Option::take)),
+            );
+            let of_file: Vec<&Image> = due.iter().map(Borrow::borrow).collect();
+            let cut = Image::cut(&of_file, &mut allowance);
+            for ((part, cut), index) in of_file.into_iter().zip(cut).zip(parts) {
+                let first = first_objects.get(index);
+                let written = match cut {
+                    Ok(cut) => self.write_image(&cut, first, out)?,
+                    Err(why) => {
+                        uncut.extend(part.part().map(|part| UncutPart { part, why }));
+                        self.write_image(part, first, out)?
+                    }
+                };
+                // The numbers the part did not need.
+                for rest in written..part.object_count() {
+                    if let Some(first) = first {
+                        out.put_object(first + rest, b"null")?;
+                    }
+                }
+            }
+        }
+        Ok(uncut)
+    }
+
+    /// Writes the objects of `image`, the first numbered `first`, and returns how many they are.
+    fn write_image(
+        &self,
+        image: &Image,
+        first: Option<&usize>,
+        out: &mut CountingWriter<impl Write>,
+    ) -> Result<usize> {
+        let first = first.copied().unwrap_or_default();
+        let objects = image.objects(first, self.compression);
+        for (id, object) in (first..).zip(&objects) {
+            out.put_object(id, object)?;
+        }
+        Ok(objects.len())
     }
 
     /// Returns the document as a PDF file in memory.
@@ -650,8 +729,9 @@ impl Document {
     }
 
     #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
-    /// The document as a PDF file in memory, as [`to_bytes`](Self::to_bytes) returns it.
-    /// Each image is dropped once it is written, so that the images are not held twice.
+    /// The document as a PDF file in memory, as [`to_bytes`](Self::to_bytes) returns it, and the
+    /// parts of image files that [`write_naming_uncut`](Self::write_naming_uncut) names. Each
+    /// image is dropped once it is written, so that the images are not held twice.
     ///
     /// # Errors
     ///
@@ -663,17 +743,19 @@ impl Document {
     /// let mut doc = Document::new();
     /// doc.add_page(PageSize::A4)?;
     /// let bytes = doc.to_bytes()?;
-    /// assert_eq!(doc.into_bytes()?, bytes);
+    /// let (written, uncut) = doc.into_bytes_naming_uncut()?;
+    /// assert_eq!(written, bytes);
+    /// assert!(uncut.is_empty());
     /// # Ok::<(), officewright_pdf::Error>(())
     /// ```
-    pub fn into_bytes(self) -> Result<Vec<u8>> {
+    pub fn into_bytes_naming_uncut(self) -> Result<(Vec<u8>, Vec<UncutPart>)> {
         let mut bytes = Vec::new();
-        self.write_dropping(&mut bytes)?;
-        Ok(bytes)
+        let uncut = self.write_dropping(&mut bytes)?;
+        Ok((bytes, uncut))
     }
 
     /// [`write_to`](Self::write_to), with each image dropped once it is written.
-    fn write_dropping(mut self, out: impl Write) -> Result<()> {
+    fn write_dropping(mut self, out: impl Write) -> Result<Vec<UncutPart>> {
         let (images, page_images) = self.images();
         let images = images.into_iter().cloned().collect();
         for page in &mut self.pages {
@@ -692,8 +774,19 @@ impl Document {
     ///
     /// As [`write_to`](Self::write_to), and [`Error::Write`] if the file cannot be written.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.save_naming_uncut(path).map(drop)
+    }
+
+    #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
+    /// Writes the document as [`save`](Self::save) does, and names the parts of image files that
+    /// [`write_naming_uncut`](Self::write_naming_uncut) names.
+    ///
+    /// # Errors
+    ///
+    /// As [`save`](Self::save).
+    pub fn save_naming_uncut(&self, path: impl AsRef<Path>) -> Result<Vec<UncutPart>> {
         let path = path.as_ref();
-        self.write_to(NewFile { path, file: None })
+        self.write_naming_uncut(NewFile { path, file: None })
             .map_err(|error| match error {
                 Error::Io(source) => Error::Write {
                     path: path.to_path_buf(),
@@ -1322,15 +1415,22 @@ impl Write for NewFile<'_> {
     }
 }
 
-/// Counts the bytes written, so object offsets can go into the cross-reference table.
+/// Counts the bytes written, and keeps where each object starts for the cross-reference table.
 struct CountingWriter<W> {
     inner: W,
     written: u64,
+    /// The offset of each object, the first that of object 1.
+    offsets: Vec<u64>,
 }
 
 impl<W: Write> CountingWriter<W> {
-    fn new(inner: W) -> Self {
-        Self { inner, written: 0 }
+    /// A writer of a file with objects numbered below `end`.
+    fn new(inner: W, end: usize) -> Self {
+        Self {
+            inner,
+            written: 0,
+            offsets: vec![0; end.saturating_sub(1)],
+        }
     }
 
     fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -1339,8 +1439,11 @@ impl<W: Write> CountingWriter<W> {
         Ok(())
     }
 
-    /// Writes indirect object `id` with `body`, a dictionary or a stream.
+    /// Writes indirect object `id` with `body`, a dictionary, a stream or `null`.
     fn put_object(&mut self, id: usize, body: &[u8]) -> io::Result<()> {
+        if let Some(offset) = self.offsets.get_mut(id.saturating_sub(1)) {
+            *offset = self.written;
+        }
         self.put(format!("{id} 0 obj\n").as_bytes())?;
         self.put(body)?;
         self.put(b"\nendobj\n")
@@ -2135,7 +2238,7 @@ mod tests {
             }
         }
         let bytes = doc.to_bytes().unwrap();
-        assert_eq!(doc.clone().into_bytes().unwrap(), bytes);
+        assert_eq!(doc.clone().into_bytes_naming_uncut().unwrap().0, bytes);
         let mut left = Vec::new();
         doc.write_dropping(Watch(&images, &mut left)).unwrap();
         assert_eq!(left, [3, 2, 1]);

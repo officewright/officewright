@@ -5,14 +5,15 @@ use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use officewright_core::{Color, PageSize, Pt};
 use officewright_font::{FaceId, FontBook, FontOrigin, GlyphId};
 use officewright_pdf as pdf;
 
-use self::images::{Cropped, Images};
+use self::images::Images;
 use crate::display::{
     DisplayItem, DrawnGlyph, GlyphItem, ImageItem, LineItem, LineStyle, Point, UnderlineDashes,
 };
@@ -209,15 +210,79 @@ impl Rendered {
         &self.pdf
     }
 
-    /// What the layout did differently from Word: substitutions, omissions, clamps.
+    /// What the layout did differently from Word: substitutions, omissions, clamps. What only
+    /// shows once the PDF is written is added by [`write_to`](Self::write_to),
+    /// [`save`](Self::save) and [`into_bytes`](Self::into_bytes).
     pub fn report(&self) -> &LayoutReport {
         &self.report
+    }
+
+    /// Writes the PDF to `out` and returns the whole report. The parts that crops leave of the
+    /// pictures are cut out of their files now; the report names those that cannot be, and are
+    /// grey boxes in the PDF.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`write_to`](pdf::Document::write_to) of the PDF.
+    ///
+    /// ```
+    /// use officewright_core::PageSize;
+    /// use officewright_font::FontBook;
+    /// use officewright_layout::ir::{Document, PageSetup, Section};
+    /// use officewright_layout::{RenderOptions, render_pdf};
+    ///
+    /// let mut document = Document::default();
+    /// document.add_section(Section::new(PageSetup::new(PageSize::A4)));
+    /// let render = || render_pdf(&document, &FontBook::new(), &RenderOptions::new());
+    /// let mut written = Vec::new();
+    /// let report = render()?.write_to(&mut written)?;
+    /// assert_eq!(render()?.into_bytes()?, (written, report));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn write_to(self, out: impl Write) -> pdf::Result<LayoutReport> {
+        let uncut = self.pdf.write_naming_uncut(out)?;
+        Ok(with_uncut(self.report, &uncut))
+    }
+
+    /// Writes the PDF to the file at `path`, as [`write_to`](Self::write_to) does, and returns
+    /// the whole report.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`save`](pdf::Document::save) of the PDF.
+    pub fn save(self, path: impl AsRef<Path>) -> pdf::Result<LayoutReport> {
+        let uncut = self.pdf.save_naming_uncut(path)?;
+        Ok(with_uncut(self.report, &uncut))
+    }
+
+    /// The PDF in memory, as [`write_to`](Self::write_to) writes it, and the whole report.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`write_to`](pdf::Document::write_to) of the PDF.
+    pub fn into_bytes(self) -> pdf::Result<(Vec<u8>, LayoutReport)> {
+        let (bytes, uncut) = self.pdf.into_bytes_naming_uncut()?;
+        Ok((bytes, with_uncut(self.report, &uncut)))
     }
 
     /// The PDF and the report.
     pub fn into_parts(self) -> (pdf::Document, LayoutReport) {
         (self.pdf, self.report)
     }
+}
+
+/// `report` with an entry for each reason why parts of pictures are not cut.
+fn with_uncut(mut report: LayoutReport, parts: &[pdf::UncutPart]) -> LayoutReport {
+    let mut messages: Vec<&str> = Vec::new();
+    for part in parts {
+        let message = uncut(part.why);
+        if !messages.contains(&message) {
+            messages.push(message);
+            let kind = ReportKind::FeatureUnsupported;
+            report.push(kind, Location::default(), message.to_owned());
+        }
+    }
+    report
 }
 
 /// Renders `document` into PDF with the fonts of `fonts`: checks it
@@ -261,12 +326,12 @@ fn render(
     fonts: &FontBook,
     options: &RenderOptions,
 ) -> Result<(Rendered, usize)> {
-    let crops = document.validated()?;
+    document.validate()?;
     let mut document = document.clone();
     let mut report = document.clamp();
     let mut layout_fonts = Fonts::for_document(fonts, &document);
     let mut shaper = Shaper::new();
-    let images = RefCell::new(Images::new(crops));
+    let images = RefCell::new(Images::default());
     // Each page is painted as soon as it is laid out, and dropped (#332).
     let mut painted = pages::paginate_into(
         &document,
@@ -873,10 +938,10 @@ impl Painter<'_, '_, '_> {
     /// What picture `item` draws: the part of its image that its crop leaves, stretched over
     /// the frame, with empty strips where the crop adds room, as Word draws it
     /// (`word-rules/E-vml-crop-rotate.docx`, cases 02 to 07); a grey box of the part of its
-    /// frame on the page when its format cannot be drawn, when the part its crop leaves is not
-    /// cut out of its image (the box of that part), since the image would keep what the crop
-    /// hides, or when the frame or the image is larger than a PDF holds, which is reported;
-    /// nothing when it has no width or height or is wholly off the page. A crop that leaves nothing is not followed, and is reported. A
+    /// frame on the page when its format cannot be drawn, or when the frame or the image is
+    /// larger than a PDF holds, which is reported; nothing when it has no width or height or
+    /// is wholly off the page. The part a crop leaves is cut out of its file as the PDF is
+    /// written, and a grey box if it cannot be ([`Rendered::write_to`]). A crop that leaves nothing is not followed, and is reported. A
     /// rotation or mirroring is not drawn yet, and is reported.
     fn image(&mut self, item: &ImageItem, flip: impl Fn(Pt) -> Pt, page: Area) -> Vec<Drawn> {
         let (left, width, height) = (item.at.x.0, item.width.0, item.height.0);
@@ -922,13 +987,8 @@ impl Painter<'_, '_, '_> {
         let load = || image_data(document, item.image);
         let (image, at) = match (item.crop, whole) {
             (Some(crop), Some(whole)) => match self.images.cropped(item.image, crop, load) {
-                Ok(Cropped::Part(image, pixels)) => (Ok(image), pixels.within(whole)),
-                Ok(Cropped::Uncut(pixels, why)) => {
-                    self.unsupported(uncut(why));
-                    let shown = |visible| overlap(pixels.within(whole), visible);
-                    return grey_box(visible.and_then(shown));
-                }
-                Ok(Cropped::Nothing) => {
+                Ok(Some((image, pixels))) => (Ok(image), pixels.within(whole)),
+                Ok(None) => {
                     self.unsupported(BESIDE);
                     return Vec::new();
                 }
@@ -1012,9 +1072,11 @@ const BESIDE: &str = "pictures whose crop lies beside their image are left out";
 const ENLARGED: &str =
     "pictures enlarged by their crop past what a PDF holds are drawn as grey boxes";
 
-/// The message for a cropped picture whose part is not cut out of its image, and `why`.
+/// The message for a cropped picture whose part is not cut out of its image, and `why`: the
+/// image does not go into the PDF, since it would hold what the crop hides.
 fn uncut(why: pdf::Uncut) -> &'static str {
     match why {
+        pdf::Uncut::Png => "cropped PNG pictures that are damaged are drawn as grey boxes",
         pdf::Uncut::Jpeg => {
             "cropped JPEG pictures that are damaged or of a rare kind are drawn as grey boxes"
         }
@@ -2064,15 +2126,6 @@ mod tests {
         Pt(100.0 - y.0)
     }
 
-    /// The crops of the pictures among `items`, as those of a document are found before it is
-    /// painted.
-    fn crops(items: &[DisplayItem]) -> impl Iterator<Item = (ImageId, Crop)> {
-        items.iter().filter_map(|item| match item {
-            DisplayItem::Image(item) => item.crop.map(|crop| (item.image, crop)),
-            _ => None,
-        })
-    }
-
     /// What `items` of `document` draw on a page 100 pt wide and 200 pt high, with the
     /// test font `font`, and what the painter reported.
     fn painted(
@@ -2086,7 +2139,7 @@ mod tests {
             document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: Images::new(crops(items)),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
@@ -2541,11 +2594,6 @@ mod tests {
         (drawn, all)
     }
 
-    /// A greyscale JPEG file of 8 by 8 pixels, without its scan's meaning: the PDF takes it
-    /// as it is.
-    const JPEG: &[u8] = b"\xFF\xD8\xFF\xC0\x00\x0B\x08\x00\x08\x00\x08\x01\x01\x11\x00\
-        \xFF\xC4\x00\x03\x00\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00\x12\x34\xFF\xD9";
-
     #[test]
     fn a_crop_that_enlarges_past_what_a_pdf_holds_shows_a_grey_box_and_nothing_cut_off() {
         // A hundred thousandth of an image: its last pixel is 4,000,000 pt wide in a PNG file of
@@ -2828,42 +2876,13 @@ mod tests {
         assert_eq!(all.len(), 0);
     }
 
-    #[test]
-    fn a_damaged_cropped_jpeg_image_is_a_grey_box_unless_nothing_is_cut_off() {
-        let mut document = Document::default();
-        let jpeg = document.add_image(crate::ir::ImageData::new(ImageFormat::Jpeg, JPEG.to_vec()));
-        let none = Crop::default();
-        // The box is that of the part: the room a crop adds stays empty.
-        for (crop, (left, width)) in [
-            (none.with_left(0.5), (10.0, 40.0)),
-            (none.with_left(0.5).with_right(-0.5), (10.0, 20.0)),
-        ] {
-            let (drawn, all) = cropped(&document, jpeg, crop);
-            assert_eq!(clipped(&drawn), ["other"]);
-            let part = pdf::GraphicsPath::rect(Pt(left), Pt(140.0), Pt(width), Pt(40.0));
-            assert_eq!(fills(&drawn), [(part, PLACEHOLDER)]);
-            assert_eq!(
-                all,
-                [
-                    "cropped JPEG pictures that are damaged or of a rare kind are drawn as grey boxes"
-                ]
-            );
-        }
-        let (drawn, all) = cropped(&document, jpeg, none.with_left(-0.5));
-        assert_eq!((sizes(&drawn), all.len()), (vec![(8, 8)], 0));
-        // Nor is anything cut off a picture without a crop.
-        let item = DisplayItem::Image(picture(jpeg, 10.0, 20.0, 40.0, 40.0));
-        let (drawn, report) = painted(&document, crate::testing::minimal(), &[item]);
-        assert_eq!((sizes(&drawn), report.is_empty()), (vec![(8, 8)], true));
-    }
-
-    /// The PDF, without compression, of a paragraph of pictures, each with its crop, whose
-    /// `images` are read within `allowance`, and the messages of its report.
-    fn pdf_of_crops(
-        images: Vec<crate::ir::ImageData>,
-        crops: &[(usize, Crop)],
+    /// A paragraph of pictures, each with its crop if it has one, rendered without compression,
+    /// whose parts are cut within `allowance`.
+    fn rendered_crops(
+        images: &[crate::ir::ImageData],
+        crops: &[(usize, Option<Crop>)],
         allowance: pdf::ImageAllowance,
-    ) -> (Vec<u8>, Vec<String>) {
+    ) -> Rendered {
         use crate::ir::{
             Inline, InlineObject, ObjectContent, PageSetup, Paragraph, Picture, RunFonts, RunStyle,
             Section, Size,
@@ -2872,12 +2891,10 @@ mod tests {
         let mut document = Document::default();
         let style = document
             .add_run_style(RunStyle::default().with_fonts(RunFonts::new("Officewright Test")));
-        let ids: Vec<ImageId> = images
-            .into_iter()
-            .map(|image| document.add_image(image))
-            .collect();
+        let images = images.iter().cloned();
+        let ids: Vec<ImageId> = images.map(|image| document.add_image(image)).collect();
         let pictures = crops.iter().map(|&(image, crop)| {
-            let picture = Picture::new(ids[image]).with_crop(Some(crop));
+            let picture = Picture::new(ids[image]).with_crop(crop);
             let size = Size::new(Pt(8.0), Pt(5.0));
             Inline::Object(InlineObject::new(ObjectContent::Picture(picture), size))
         });
@@ -2885,21 +2902,23 @@ mod tests {
         document.add_section(
             Section::new(PageSetup::new(PageSize::A4)).with_blocks([paragraph.into()]),
         );
-        let mut images = Images::new(document.validated().expect("a document"));
-        images.allowance = allowance;
-        let images = RefCell::new(images);
         let book = crate::testing::book(vec![crate::testing::minimal()]);
-        let painted = pages::paginate_into(
-            &document,
-            &mut Fonts::new(&book),
-            &mut Shaper::new(),
-            DEFAULT_MAX_PAGES,
-            || PdfPages::new(&document, &images, pdf::Compression::None),
-        )
-        .expect("the pages");
-        let notes = painted.notes.entries.into_iter();
-        let bytes = painted.pdf.to_bytes().expect("the bytes");
-        (bytes, notes.map(|(.., message)| message).collect())
+        let options = RenderOptions::new().with_compression(pdf::Compression::None);
+        let mut rendered = render_pdf(&document, &book, &options).expect("a PDF");
+        rendered.pdf.set_image_allowance(allowance);
+        rendered
+    }
+
+    /// The PDF of [`rendered_crops`], and the messages of its report.
+    fn pdf_of_crops(
+        images: &[crate::ir::ImageData],
+        crops: &[(usize, Option<Crop>)],
+        allowance: pdf::ImageAllowance,
+    ) -> (Vec<u8>, Vec<String>) {
+        let rendered = rendered_crops(images, crops, allowance);
+        let (pdf, report) = rendered.into_bytes().expect("the bytes");
+        let all = messages(&report).iter().map(ToString::to_string).collect();
+        (pdf, all)
     }
 
     /// The width, the height and the data of each image of a PDF.
@@ -2928,12 +2947,15 @@ mod tests {
     const SHOWN: u8 = 0x11;
     const HIDDEN: u8 = 0xEE;
 
+    /// The image in the place of a part that is not cut: a pixel of the placeholder's grey.
+    const BOX: (u32, u32, &[u8]) = (1, 1, &[0xC0]);
+
     #[test]
     fn a_document_of_150_photos_holds_the_shown_part_of_each_and_reports_nothing() {
         use crate::ir::ImageData;
 
         // Files that all differ: PNG files by their size, JPEG files by a comment.
-        let photos = (0..150_u8).map(|n| {
+        let photos: Vec<ImageData> = Vec::from_iter((0..150_u8).map(|n| {
             if n % 2 == 0 {
                 let (width, height) = (20 + 2 * u32::from(n / 2 % 10), 10 + u32::from(n / 20));
                 let file = images::tests::png_of_halves(width, height, HIDDEN, SHOWN);
@@ -2943,10 +2965,10 @@ mod tests {
                 file.splice(2..2, [0xFF, 0xFE, 0, 3, n]);
                 ImageData::new(ImageFormat::Jpeg, file)
             }
-        });
+        }));
         let half = Crop::default().with_left(0.5);
-        let crops: Vec<(usize, Crop)> = (0..150).map(|n| (n, half)).collect();
-        let (pdf, notes) = pdf_of_crops(photos.collect(), &crops, pdf::ImageAllowance::default());
+        let crops: Vec<(usize, Option<Crop>)> = (0..150).map(|n| (n, Some(half))).collect();
+        let (pdf, notes) = pdf_of_crops(&photos, &crops, pdf::ImageAllowance::default());
         assert_eq!(notes, [""; 0]);
         let drawn = images_of(&pdf);
         let jpegs = drawn
@@ -2968,10 +2990,10 @@ mod tests {
         use crate::ir::ImageData;
 
         // A hundred times ten different parts of the right half.
-        let crops: Vec<(usize, Crop)> = (0..1000)
+        let crops: Vec<(usize, Option<Crop>)> = (0..1000)
             .map(|n| {
                 let (left, top) = (f64::from(n % 100) / 200.0, f64::from(n / 100) / 10.0);
-                (0, Crop::default().with_left(0.5 + left).with_top(top))
+                (0, Some(Crop::default().with_left(0.5 + left).with_top(top)))
             })
             .collect();
         let png = ImageData::new(
@@ -2980,7 +3002,7 @@ mod tests {
         );
         // Each part takes 400,000 for the compressor alone.
         let allowance = pdf::ImageAllowance::default().with_cutting(100_000_000, 1 << 20);
-        let (pdf, notes) = pdf_of_crops(vec![png], &crops, allowance);
+        let (pdf, notes) = pdf_of_crops(&[png], &crops, allowance);
         assert_eq!(
             notes,
             [
@@ -2988,18 +3010,58 @@ mod tests {
                  boxes"
             ]
         );
+        // The others are a grey pixel in their place each.
         let drawn = images_of(&pdf);
-        assert!((100..250).contains(&drawn.len()), "{}", drawn.len());
-        for (width, height, data) in &drawn {
-            assert_eq!(*data, vec![SHOWN; (width * height) as usize]);
+        assert_eq!(drawn.len(), 1000);
+        let (boxes, cut): (Vec<_>, Vec<_>) = drawn.into_iter().partition(|image| *image == BOX);
+        assert!((100..250).contains(&cut.len()), "{} cut", cut.len());
+        assert_eq!(boxes.len() + cut.len(), 1000);
+        for (width, height, data) in cut {
+            assert_eq!(data, vec![SHOWN; (width * height) as usize]);
         }
-        // The other pictures are boxes of the placeholder's grey.
-        let text = String::from_utf8_lossy(&pdf);
-        let boxes = text.matches(" re\nf\n").count();
-        assert_eq!(
-            (drawn.len() + boxes, text.matches(" Do\n").count()),
-            (1000, drawn.len())
-        );
+    }
+
+    #[test]
+    fn every_way_of_saving_reports_the_cropped_pictures_that_are_damaged() {
+        use crate::ir::ImageData;
+
+        // A JPEG file with a code its table does not have, and a PNG file whose rows end early.
+        let mut jpeg = images::tests::jpeg();
+        let at = jpeg.len() - 7;
+        assert_eq!(jpeg[at], 0x9F);
+        jpeg[at] = 0xFE;
+        let png = images::tests::png_without_rows(20, 10);
+        let images = [
+            ImageData::new(ImageFormat::Jpeg, jpeg.clone()),
+            ImageData::new(ImageFormat::Png, png),
+        ];
+        let half = Some(Crop::default().with_left(0.5));
+        let allowance = pdf::ImageAllowance::default;
+        let said = [
+            "cropped JPEG pictures that are damaged or of a rare kind are drawn as grey boxes",
+            "cropped PNG pictures that are damaged are drawn as grey boxes",
+        ];
+        let (bytes, all) = pdf_of_crops(&images, &[(0, half), (1, half)], allowance());
+        assert_eq!(all, said);
+        assert_eq!(images_of(&bytes), [BOX, BOX]);
+        let render = || rendered_crops(&images, &[(0, half), (1, half)], allowance());
+        // Nothing is said of them before the PDF is written.
+        assert_eq!(messages(render().report()), [""; 0]);
+        let mut written = Vec::new();
+        let report = render().write_to(&mut written).expect("written");
+        assert_eq!(messages(&report), said);
+        assert_eq!(written, bytes);
+        let path = std::env::temp_dir().join(format!("ow-uncut-{}.pdf", std::process::id()));
+        let report = render().save(&path).expect("saved");
+        assert_eq!(std::fs::read(&path).expect("the file"), bytes);
+        std::fs::remove_file(&path).expect("removed");
+        assert_eq!(messages(&report), said);
+        // The JPEG file is drawn as it is where nothing is cut off it.
+        for crop in [None, Some(Crop::default().with_left(-0.5))] {
+            let (bytes, all) = pdf_of_crops(&images, &[(0, crop)], allowance());
+            assert_eq!(all, [""; 0]);
+            assert_eq!(images_of(&bytes), [(16, 8, &jpeg[..])]);
+        }
     }
 
     #[test]

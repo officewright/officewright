@@ -30,6 +30,11 @@ use crate::{Compression, Error, Result, jpeg};
 pub(crate) const MAX_PNG_DATA: u64 = 1 << 28;
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+const JPEG_SIGNATURE: &[u8] = b"\xFF\xD8";
+
+/// The grey of the pixel in the place of a part that is not cut, that of the boxes the layout
+/// draws for pictures it cannot draw.
+const UNCUT_GREY: u8 = 0xC0;
 
 /// A raster image to draw on pages with [`Page::draw_image`](crate::Page::draw_image): a
 /// JPEG or PNG file, or pixels ([`from_pixels`](Self::from_pixels)).
@@ -225,6 +230,15 @@ enum Encoding {
         samples: Plane,
         space: ColorSpace,
         alpha: Option<Plane>,
+    },
+    /// A part that is cut out of its file each time the document is written, so that no part
+    /// waits for that in memory ([`ImageFile::part`]).
+    ToCut {
+        /// The most objects that the part takes: whether it needs the second shows only once it
+        /// is cut.
+        objects: usize,
+        /// The part has 16 bits a sample.
+        deep: bool,
     },
 }
 
@@ -435,6 +449,11 @@ impl fmt::Debug for Encoding {
                 .field("space", space)
                 .field("alpha", &alpha.is_some())
                 .finish(),
+            Self::ToCut { objects, deep } => f
+                .debug_struct("ToCut")
+                .field("objects", objects)
+                .field("deep", deep)
+                .finish(),
         }
     }
 }
@@ -494,11 +513,13 @@ impl ColorSpace {
 /// Parts cut out of the images take work and room of their own, which an image that is only
 /// shown whole needs none of. There is more of both for each byte of the files that parts are
 /// cut out of, so that any number of photos can be cropped. A part that needs more than is left
-/// is not cut: one of many of a single image, or of a small file with a large image.
+/// is not cut: one of many of a single image, or of a small file with a large image. The parts of
+/// an [`ImageFile`] are cut each time a document is written, within an allowance of its own
+/// ([`Document::set_image_allowance`](crate::Document::set_image_allowance)).
 ///
 /// One of the drawing primitives the layout engine paints with: public, but exempt from
 /// semantic versioning until officewright 1.0 (feature `unstable-drawing`).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ImageAllowance {
     /// The bytes that images may still take over [`TIMES`](Self::TIMES) their files.
     left: usize,
@@ -707,7 +728,40 @@ impl Image {
         allowance: &mut ImageAllowance,
         parts: impl FnOnce(u32, u32) -> Vec<ImagePart>,
     ) -> Result<Vec<std::result::Result<Self, Uncut>>> {
-        Self::read(data.into(), None, allowance, parts)
+        let data = data.into();
+        let digest = digest(&data);
+        Self::read(data, digest, None, false, allowance, parts)
+    }
+
+    /// Cuts `parts` of one file, which are still to be cut ([`file_to_cut`](Self::file_to_cut)),
+    /// out of it in one reading, each an image or why it is not cut.
+    pub(crate) fn cut(
+        parts: &[&Self],
+        allowance: &mut ImageAllowance,
+    ) -> Vec<std::result::Result<Self, Uncut>> {
+        let Some(Self { inner }) = parts.first() else {
+            return Vec::new();
+        };
+        let wanted = parts.iter().filter_map(|part| part.inner.part).collect();
+        let source = Arc::clone(&inner.source);
+        Self::read(source, inner.digest, None, true, allowance, |_, _| wanted).unwrap_or_else(
+            |error| {
+                let why = match error {
+                    Error::ImageTooLarge { .. } | Error::DecodedImagesTooLarge { .. } => {
+                        Uncut::Allowance
+                    }
+                    _ if inner.source.starts_with(PNG_SIGNATURE) => Uncut::Png,
+                    _ => Uncut::Jpeg,
+                };
+                vec![Err(why); parts.len()]
+            },
+        )
+    }
+
+    /// Where the data of the file is in memory that this part is still to be cut out of; `None`
+    /// for an image that is ready to be written.
+    pub(crate) fn file_to_cut(&self) -> Option<*const u8> {
+        matches!(self.inner.encoding, Encoding::ToCut { .. }).then(|| self.inner.source.as_ptr())
     }
 
     /// Makes an image of decoded pixels, for a document whose decoded images share
@@ -740,7 +794,7 @@ impl Image {
                 space,
                 alpha,
             } => digest((width, height, samples, space, alpha)),
-            Encoding::Jpeg { .. } | Encoding::JpegPart { .. } | Encoding::Png { .. } => 0,
+            _ => 0,
         };
         Ok(Self {
             inner: Arc::new(Inner {
@@ -761,7 +815,8 @@ impl Image {
         allowance: &mut ImageAllowance,
     ) -> Result<Self> {
         let whole = |width, height| vec![ImagePart::new(0, 0, width, height)];
-        let mut parts = Self::read(source, path, allowance, whole)?;
+        let digest = digest(&source);
+        let mut parts = Self::read(source, digest, path, false, allowance, whole)?;
         let whole = parts.pop().and_then(std::result::Result::ok);
         whole.ok_or_else(|| Error::UnsupportedImage {
             path: path.map(Path::to_owned),
@@ -769,24 +824,24 @@ impl Image {
         })
     }
 
+    /// The parts that `parts` names of the image of the file `source`, whose hash is `digest`;
+    /// `checked` if [`ImageFile::from_bytes`] has read its header.
     fn read(
         source: Arc<[u8]>,
+        digest: u64,
         path: Option<&Path>,
+        checked: bool,
         allowance: &mut ImageAllowance,
         parts: impl FnOnce(u32, u32) -> Vec<ImagePart>,
     ) -> Result<Vec<std::result::Result<Self, Uncut>>> {
         let path = || path.map(Path::to_owned);
         let read = if source.starts_with(PNG_SIGNATURE) {
-            read_png(&source, allowance, parts).map_err(|problem| problem.error(path()))?
-        } else if source.starts_with(b"\xFF\xD8") {
+            read_png(&source, checked, allowance, parts).map_err(|problem| problem.error(path()))?
+        } else if source.starts_with(JPEG_SIGNATURE) {
             read_jpeg_parts(&source, allowance, parts).map_err(|problem| problem.error(path()))?
         } else {
-            return Err(Error::UnsupportedImage {
-                path: path(),
-                reason: "it is neither a JPEG nor a PNG file".to_owned(),
-            });
+            return Err(Problem::other_format().error(path()));
         };
-        let digest = digest(&source);
         let image = |part: Option<ImagePart>, encoding: Encoding| {
             let (width, height) = part.map_or((read.width, read.height), |part| {
                 (part.width(), part.height())
@@ -826,9 +881,17 @@ impl Image {
         self.inner.height
     }
 
+    /// The part of its file's image that this is; `None` for the whole of it.
+    pub(crate) fn part(&self) -> Option<ImagePart> {
+        self.inner.part
+    }
+
     /// Whether the image needs PDF 1.5: 16-bit samples do.
     pub(crate) fn needs_pdf_15(&self) -> bool {
-        matches!(self.inner.encoding, Encoding::Png { bits: 16, .. })
+        matches!(
+            self.inner.encoding,
+            Encoding::Png { bits: 16, .. } | Encoding::ToCut { deep: true, .. }
+        )
     }
 
     /// Tells whether the image is still held somewhere.
@@ -849,23 +912,27 @@ impl Image {
             Encoding::JpegPart { cut, .. } => cut.data.len(),
             Encoding::Png { data, .. } => data.len(),
             Encoding::Decoded { samples, .. } => plane(samples),
+            Encoding::ToCut { .. } => 0,
         };
         u64::try_from(bytes).unwrap_or(u64::MAX)
     }
 
     /// How many objects the image takes in a PDF: one, and one more for a soft mask or for
-    /// the form that clips a part of a JPEG file.
+    /// the form that clips a part of a JPEG file. A part that is still to be cut may take fewer
+    /// once it is.
     pub(crate) fn object_count(&self) -> usize {
         match &self.inner.encoding {
             Encoding::Decoded { alpha: Some(_), .. } | Encoding::Png { alpha: Some(_), .. } => 2,
             Encoding::JpegPart { cut, .. } if cut.left > 0 || cut.top > 0 => 2,
+            Encoding::ToCut { objects, .. } => *objects,
             _ => 1,
         }
     }
 
     /// The image's objects, the first numbered `first`, which is what draws the image into
     /// the unit square: the image XObject and its soft mask, if any, or for a part of a JPEG
-    /// file whose image begins before the part, a form XObject that clips it.
+    /// file whose image begins before the part, a form XObject that clips it. For a part that is
+    /// not cut it is a grey pixel, which hides nothing.
     pub(crate) fn objects(&self, first: usize, compression: Compression) -> Vec<Vec<u8>> {
         let inner = &self.inner;
         let size = size_entries(inner.width, inner.height);
@@ -968,7 +1035,132 @@ impl Image {
                 objects.extend(alpha.as_ref().map(mask_object));
                 objects
             }
+            Encoding::ToCut { .. } => {
+                let entries = format!(
+                    "{} /ColorSpace /DeviceGray /BitsPerComponent 8",
+                    size_entries(1, 1)
+                );
+                vec![stream_object(&entries, &[UNCUT_GREY], Compression::None)]
+            }
         }
+    }
+}
+
+/// A JPEG or PNG file in memory whose header is read, and whose parts are cut out of it each
+/// time a document that draws them is written: a part takes no memory until then, and no longer
+/// than it is written.
+///
+/// One of the drawing primitives the layout engine paints with: public, but exempt from
+/// semantic versioning until officewright 1.0 (feature `unstable-drawing`).
+#[derive(Clone, Debug)]
+pub struct ImageFile {
+    source: Arc<[u8]>,
+    digest: u64,
+    width: u32,
+    height: u32,
+    /// What the parts are, as the header tells.
+    parts: PartsOf,
+}
+
+/// What the header of a file tells of the parts of its image.
+#[derive(Clone, Copy, Debug)]
+enum PartsOf {
+    Jpeg,
+    Png {
+        /// A pixel of the image may be transparent, and a colour key does not say which.
+        alpha: bool,
+        /// The parts have 16 bits a sample.
+        deep: bool,
+    },
+}
+
+impl ImageFile {
+    /// Reads the header of a JPEG or PNG file, and all that can be told of the file without
+    /// decompressing its image.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Image::from_bytes`], but for what only shows once the image is decompressed.
+    pub fn from_bytes(data: impl Into<Arc<[u8]>>) -> Result<Self> {
+        let source = data.into();
+        let read = if source.starts_with(PNG_SIGNATURE) {
+            png_file(&source, false).map(|file| {
+                let parts = PartsOf::Png {
+                    alpha: file.header.has_alpha() || file.keyed().is_some(),
+                    deep: file.pass_through && file.header.bits == 16,
+                };
+                (file.header.width, file.header.height, parts)
+            })
+        } else if source.starts_with(JPEG_SIGNATURE) {
+            read_jpeg(&source).map(|(width, height, _)| (width, height, PartsOf::Jpeg))
+        } else {
+            Err(Problem::other_format())
+        };
+        let (width, height, parts) = read.map_err(|problem| problem.error(None))?;
+        Ok(Self {
+            digest: digest(&source),
+            source,
+            width,
+            height,
+            parts,
+        })
+    }
+
+    /// The width of the image in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// The height of the image in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// A part of the image, as [`Image::from_bytes_with_parts`] cuts it, but cut only when a
+    /// document that draws it is written: a PDF holds no other pixel of the file. All parts of a
+    /// file that a document draws are cut in one reading, within the document's
+    /// [allowance](crate::Document::set_image_allowance). One that cannot be cut then is a grey
+    /// pixel in its place, which
+    /// [`write_naming_uncut`](crate::Document::write_naming_uncut) and the like name. `None` if
+    /// the part is empty or reaches past the image.
+    ///
+    /// ```
+    /// use officewright_pdf::{Document, ImageFile, ImagePart, PageSize, Pt};
+    ///
+    /// // A PNG of a red pixel and a green one beside it.
+    /// let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x01\x08\x02\0\0\0{@\xe8\xdd\
+    ///     \0\0\0\x0fIDATx\xdac\xf8\xcf\xc0\xc0\xf0\x9f\x01\0\x07\xff\x01\xff\xb8\x045\xe0\
+    ///     \0\0\0\0IEND\xaeB`\x82";
+    /// let file = ImageFile::from_bytes(&png[..])?;
+    /// assert!(file.part(ImagePart::new(2, 0, 1, 1)).is_none());
+    /// let red = file.part(ImagePart::new(0, 0, 1, 1)).expect("a part inside the image");
+    ///
+    /// let mut doc = Document::new();
+    /// doc.add_page(PageSize::A4)?
+    ///     .draw_image(&red, Pt(72.0), Pt(600.0), Pt(144.0), Pt(144.0))?;
+    /// let mut pdf = Vec::new();
+    /// assert_eq!(doc.write_naming_uncut(&mut pdf)?, []);
+    /// # Ok::<(), officewright_pdf::Error>(())
+    /// ```
+    pub fn part(&self, part: ImagePart) -> Option<Image> {
+        if !part.is_inside(self.width, self.height) {
+            return None;
+        }
+        let (objects, deep) = match self.parts {
+            // A form clips what the JPEG file of a part holds before the part, if anything.
+            PartsOf::Jpeg => (1 + usize::from((part.x(), part.y()) != (0, 0)), false),
+            PartsOf::Png { alpha, deep } => (1 + usize::from(alpha), deep),
+        };
+        Some(Image {
+            inner: Arc::new(Inner {
+                source: Arc::clone(&self.source),
+                digest: self.digest,
+                part: Some(part),
+                width: part.width(),
+                height: part.height(),
+                encoding: Encoding::ToCut { objects, deep },
+            }),
+        })
     }
 }
 
@@ -1008,6 +1200,11 @@ enum Problem {
 }
 
 impl Problem {
+    /// The problem of a file in another format.
+    fn other_format() -> Self {
+        unsupported("it is neither a JPEG nor a PNG file")
+    }
+
     fn error(self, path: Option<PathBuf>) -> Error {
         match self {
             Self::Malformed(reason) => Error::MalformedImage { path, reason },
@@ -1710,6 +1907,11 @@ impl Header {
         }
     }
 
+    /// Whether the image has an alpha channel.
+    fn has_alpha(self) -> bool {
+        matches!(self.color_type, 4 | 6)
+    }
+
     /// The work of taking the image apart, in pixels of about the same time: a pixel of the
     /// slowest kinds takes four times as long as one of the others. That is measured: 4 to 13
     /// ns with at most 8 bits a sample and without interlacing, and up to 29 ns for 16 bits,
@@ -1841,15 +2043,41 @@ fn encode(
     })
 }
 
-/// Reads a PNG file (PNG specification, third edition): its header, palette, transparency
-/// and compressed data, checking the CRC of every critical chunk and that the data
-/// decompresses to the size the header gives. The parts `parts` names for its width and height
-/// are cut out of its rows.
-fn read_png(
-    data: &[u8],
-    allowance: &mut ImageAllowance,
-    parts: impl FnOnce(u32, u32) -> Vec<ImagePart>,
-) -> std::result::Result<ReadImage, Problem> {
+/// What a PNG file holds, its image still compressed.
+struct PngFile {
+    header: Header,
+    /// The bytes of the rows of its image, decompressed.
+    size: usize,
+    /// The colours of a palette image, as the file has them.
+    palette: Option<Vec<u8>>,
+    /// The transparent colour, or the alpha of the palette's entries.
+    transparency: Option<Vec<u8>>,
+    space: ColorSpace,
+    /// Whether the colours go into the PDF as they are.
+    pass_through: bool,
+    /// The colour key that expresses a palette's transparency, if one does.
+    key: Option<Option<(u8, u8)>>,
+    compressed: Vec<u8>,
+    /// Where the compressed data is in the file ([`PngData`]).
+    chunks: Option<Vec<Range<usize>>>,
+}
+
+impl PngFile {
+    /// The transparency, if no colour key expresses it.
+    fn keyed(&self) -> Option<&[u8]> {
+        self.transparency.as_deref().filter(|_| self.key.is_none())
+    }
+
+    /// Whether the pixels are taken apart.
+    fn taken_apart(&self) -> bool {
+        !self.pass_through || self.keyed().is_some()
+    }
+}
+
+/// Reads the chunks of a PNG file (PNG specification, third edition): its header, palette,
+/// transparency and compressed data, checking the CRC of every critical chunk, unless they are
+/// `checked` already.
+fn png_file(data: &[u8], checked: bool) -> std::result::Result<PngFile, Problem> {
     let mut at = PNG_SIGNATURE.len();
     let mut header = None;
     let mut palette = None;
@@ -1875,7 +2103,8 @@ fn read_png(
             )));
         };
         let critical = kind.first().is_some_and(u8::is_ascii_uppercase);
-        let damaged = crc32(data.get(at + 4..end).unwrap_or_default()) != crc;
+        let damaged =
+            !(checked && critical) && crc32(data.get(at + 4..end).unwrap_or_default()) != crc;
         if damaged && critical {
             return Err(malformed(format!(
                 "the PNG chunk {} at byte {at} has a wrong CRC",
@@ -1973,16 +2202,18 @@ fn read_png(
         Some(alpha) if pass_through && header.color_type == 3 => palette_mask(alpha),
         _ => None,
     };
-    let keyed = transparency.as_deref().filter(|_| key.is_none());
-    // An alpha of one bit is enough unless a palette has entries between.
-    let alpha_bits = match keyed {
-        Some(alpha) if header.color_type == 3 && alpha.iter().any(|a| !matches!(a, 0 | 255)) => 8,
-        _ => 1,
+    let file = PngFile {
+        header,
+        size,
+        palette,
+        transparency,
+        space,
+        pass_through,
+        key,
+        compressed,
+        chunks,
     };
-    let (width, height) = (header.width, header.height);
-    let mut cuts = Cuts::new(parts(width, height), width, height);
-    let taken_apart = !pass_through || keyed.is_some();
-    if taken_apart {
+    if file.taken_apart() {
         // Each pixel is taken apart, which takes far longer than its share of the data where
         // that is a bit: its colours and its alpha count as a byte for each sample, even
         // where the colours are passed through.
@@ -1992,14 +2223,46 @@ fn read_png(
         } else {
             3
         };
-        let alpha = u64::from(matches!(header.color_type, 4 | 6) || transparency.is_some());
+        let alpha = u64::from(header.has_alpha() || file.transparency.is_some());
         if pixels.saturating_mul(color + alpha) > MAX_PNG_DATA {
             return Err(Problem::TooLarge);
         }
-        // What the parts take is taken off their own allowance.
-        if cuts.whole() {
-            allowance.work(header.work(), compressed.len())?;
-        }
+    }
+    Ok(file)
+}
+
+/// Reads a PNG file ([`png_file`]), checking that its data decompresses to the size the header
+/// gives. The parts `parts` names for its width and height are cut out of its rows.
+fn read_png(
+    data: &[u8],
+    checked: bool,
+    allowance: &mut ImageAllowance,
+    parts: impl FnOnce(u32, u32) -> Vec<ImagePart>,
+) -> std::result::Result<ReadImage, Problem> {
+    let file = png_file(data, checked)?;
+    let taken_apart = file.taken_apart();
+    let PngFile {
+        header,
+        size,
+        palette,
+        transparency,
+        space,
+        pass_through,
+        key,
+        compressed,
+        chunks,
+    } = file;
+    let keyed = transparency.as_deref().filter(|_| key.is_none());
+    // An alpha of one bit is enough unless a palette has entries between.
+    let alpha_bits = match keyed {
+        Some(alpha) if header.color_type == 3 && alpha.iter().any(|a| !matches!(a, 0 | 255)) => 8,
+        _ => 1,
+    };
+    let (width, height) = (header.width, header.height);
+    let mut cuts = Cuts::new(parts(width, height), width, height);
+    // What the parts take is taken off their own allowance.
+    if taken_apart && cuts.whole() {
+        allowance.work(header.work(), compressed.len())?;
     }
     let samples_of = |channels: u8, bits: u8, filtered: bool| PixelRows {
         width,
