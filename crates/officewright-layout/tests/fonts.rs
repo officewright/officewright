@@ -157,6 +157,43 @@ fn the_line_height_of_georgia_is_measured_to_its_fourth_digit() -> TestResult {
     Ok(())
 }
 
+/// Text in the font that stands in for Georgia stands where Word's text in Georgia does.
+#[test]
+fn baselines_of_a_stand_in_are_words_for_the_font_it_replaces() -> TestResult {
+    // The first baseline below the top of the text, in pt. First by page 7 of the reference
+    // of `E-line-fonts`, whose shading begins at that top: the middle of what the pixel rows
+    // of the letters' feet allow (10.07 to 10.12 and 10.89 to 11.07). Then the cases of
+    // Georgia in the group `named` of family 2 of `tools/word-sweep`, whose text begins
+    // 84 pt down each page. Word puts baselines on the dots of its printer, 0.12 pt apart.
+    let shading = [(11.0, 10.09), (12.0, 10.98)];
+    let sweep = [
+        (8.0, 7.34),
+        (9.0, 8.30),
+        (10.0, 9.26),
+        (10.5, 9.62),
+        (11.0, 10.10),
+        (12.0, 11.06),
+        (14.0, 12.86),
+        (36.0, 33.02),
+    ];
+    let book = book()?;
+    for (size, word) in shading.into_iter().chain(sweep) {
+        let mut document = Document::default();
+        let georgia = RunStyle::default()
+            .with_fonts(RunFonts::new("Georgia"))
+            .with_size(Pt(size));
+        let id = document.add_run_style(georgia);
+        let paragraph = Paragraph::new(id).with_inlines([Inline::text("Hxgp", id)]);
+        let laid = fuzzing::lay_out(&book, &document, &paragraph, 400.0);
+        let ours = laid.lines().first().ok_or("no line")?.baseline();
+        assert!(
+            (ours - word).abs() < 0.12,
+            "{size} pt: ours {ours:.3}, Word {word:.3}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn use_typo_metrics_counts_for_truetype_fonts_only() -> TestResult {
     // Noto Sans (CFF) sets the flag; its typographic line is 11 % shorter.
@@ -392,7 +429,7 @@ fn the_report_names_both_fonts_that_stand_in_for_georgia() -> TestResult {
         report.map(|entry| entry.message().to_owned()).collect()
     };
     let gelasio = "\"Georgia\" → \"Gelasio\" (metric-compatible substitute), on lines as high \
-                   as those of \"Georgia\"";
+                   as those of \"Georgia\", with the same baseline";
     assert_eq!(messages("Contract"), [gelasio]);
     for text in ["25 Договір", "● Item"] {
         let ch = text

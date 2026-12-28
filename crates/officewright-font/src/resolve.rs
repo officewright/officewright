@@ -106,7 +106,8 @@ impl FontRequest {
 
     /// Says that the caller lays text out character by character: it draws the characters
     /// the chosen face lacks in other fonts, and sets lines of the height
-    /// [`Resolution::line_height`] gives. `false` unless this says otherwise.
+    /// [`Resolution::line_height`] gives, with the baseline of
+    /// [`Resolution::line_baseline`]. `false` unless this says otherwise.
     ///
     /// Only for such a caller does a font stand in that has the advance widths of the
     /// requested one but not all its characters, nor its line height: Gelasio for Georgia,
@@ -262,8 +263,8 @@ pub struct Resolution {
     synthetic_italic: bool,
     unrequested_bold: bool,
     typographic_ascent: bool,
-    /// The family whose line height the face takes, and that height.
-    line_height: Option<(&'static str, u16)>,
+    /// The lines the face takes: those of the family it stands in for.
+    line_height: Option<&'static MeasuredLine>,
 }
 
 impl Resolution {
@@ -394,7 +395,15 @@ impl Resolution {
     /// [character fallback](FontRequest::character_fallback), whose caller does not say
     /// that it takes the height.
     pub fn line_height(&self) -> Option<u16> {
-        self.line_height.map(|(_, height)| height)
+        self.line_height.map(|line| line.height)
+    }
+
+    /// How far below the top of a line of [`line_height`](Self::line_height) its baseline is,
+    /// in ten-thousandths of the font size, where that was measured from Word's output too, so
+    /// that the text stands where Word's does. `None` where only the height is known: the
+    /// baseline then parts the line as the face's own ascent and descent do.
+    pub fn line_baseline(&self) -> Option<u16> {
+        self.line_height.and_then(|line| line.baseline)
     }
 
     /// Whether the output will differ from the document as its author saw it: another
@@ -509,8 +518,11 @@ impl fmt::Display for Resolution {
         if self.unrequested_bold {
             f.write_str(", in bold: the family has no regular face installed")?;
         }
-        if let Some((family, _)) = self.line_height {
-            write!(f, ", on lines as high as those of \"{family}\"")?;
+        if let Some(line) = self.line_height {
+            write!(f, ", on lines as high as those of \"{}\"", line.family)?;
+            if line.baseline.is_some() {
+                f.write_str(", with the same baseline")?;
+            }
         }
         Ok(())
     }
@@ -620,16 +632,31 @@ const TYPOGRAPHIC_ASCENT: [&str; 1] = ["calibri"];
 const SIMILAR_DESIGNS: [(&str, &str, GenericFamily); 1] =
     [("cambria", "Caladea", GenericFamily::Serif)];
 
-/// How far apart Word sets the lines of a family on single line spacing, by its normalized
-/// name, in ten-thousandths of the font size. A font that stands in for one of these without its
-/// metrics takes this height ([`Resolution::line_height`]), so that a page holds as many
-/// lines as Word's does, where the request says that the caller sets lines of it
+/// How Word sets the lines of a family on single line spacing, in ten-thousandths of the
+/// font size.
+#[derive(Debug, PartialEq, Eq)]
+struct MeasuredLine {
+    /// The family's normalized name.
+    key: &'static str,
+    /// Its name to show.
+    family: &'static str,
+    /// How far apart the lines are.
+    height: u16,
+    /// How far the baseline is below the top of the line, where that was measured.
+    baseline: Option<u16>,
+}
+
+/// How far apart Word sets the lines of a family on single line spacing, and where in them
+/// their baseline is. A font that stands in for one of these without its metrics takes this
+/// height ([`Resolution::line_height`]), so that a page holds as many lines as Word's does,
+/// and the baseline ([`Resolution::line_baseline`]), so that the text stands where Word's
+/// does, where the request says that the caller sets lines of it
 /// ([`FontRequest::character_fallback`]).
 ///
-/// The numbers are measured from what Word shows, the baselines in the PDFs it exports, and
-/// never read from a font file. The fourth digit counts: on a page of 47 lines of 12 pt, half
-/// a thousandth adds up to 0.3 pt, and less can decide whether a line still fits. Each names
-/// the documents that show it:
+/// The numbers are measured from what Word shows, the baselines in the PDFs it exports and
+/// the shading of its lines, and never read from a font file. The fourth digit of a height
+/// counts: on a page of 47 lines of 12 pt, half a thousandth adds up to 0.3 pt, and less can
+/// decide whether a line still fits. Each names the documents that show it:
 ///
 /// - Georgia: `tests/corpus/word-rules/E-line-fonts.docx`, 12.51 pt at 11 pt and 13.64 pt at
 ///   12 pt over nine lines each, and
@@ -640,16 +667,24 @@ const SIMILAR_DESIGNS: [(&str, &str, GenericFamily); 1] =
 ///   for, 0.12 pt apart; one dot over the eleven steps of a case allows 1.13588 em at least by
 ///   the case of 36 pt and 1.13636 em at most by that of 12 pt, and all eight allow what is
 ///   between.
-const LINE_HEIGHTS: [(&str, &str, u16); 1] = [("georgia", "Georgia", 11361)];
+///
+///   Its baseline, 0.918 em below the top of the line: `E-line-fonts.docx`, whose shading
+///   shows that top on page 7 of the reference. By the pixel rows of the letters' feet and
+///   the distances of the lines, the first baseline is 10.07 to 10.12 pt below it at 11 pt and
+///   10.89 to 11.07 pt at 12 pt, which allows 0.9155 to 0.9195 em, give or take the 0.01 em
+///   of a dot. The same cases of the sweep, whose text begins 84 pt down the page, allow
+///   0.914 to 0.921 em, each within a dot.
+const LINE_HEIGHTS: [MeasuredLine; 1] = [MeasuredLine {
+    key: "georgia",
+    family: "Georgia",
+    height: 11361,
+    baseline: Some(9180),
+}];
 
-/// The family of [`LINE_HEIGHTS`] that the normalized name `key` stands for, by its name to
-/// show, and its line height.
-fn measured_line_height(key: &str) -> Option<(&'static str, u16)> {
+/// The lines of the family of [`LINE_HEIGHTS`] that the normalized name `key` stands for.
+fn measured_line_height(key: &str) -> Option<&'static MeasuredLine> {
     let family = alias_of(key).map_or_else(|| key.to_owned(), name_key);
-    LINE_HEIGHTS
-        .iter()
-        .find(|(name, ..)| *name == family)
-        .map(|&(_, name, height)| (name, height))
+    LINE_HEIGHTS.iter().find(|line| line.key == family)
 }
 
 /// The other font of a pair of [`METRIC_COMPATIBLE`], [`SAME_WIDTHS`] or
@@ -1040,8 +1075,9 @@ impl FontBook {
     ///    and Mono for Arial, Times New Roman and Courier New, and the other way round,
     ///    so a document written in Carlito uses Calibri where only Calibri is installed.
     ///    For a request with a [character fallback](FontRequest::character_fallback) also
-    ///    Gelasio for Georgia, on lines of Georgia's height
-    ///    ([`line_height`](Resolution::line_height)).
+    ///    Gelasio for Georgia, on lines of Georgia's height and baseline
+    ///    ([`line_height`](Resolution::line_height),
+    ///    [`line_baseline`](Resolution::line_baseline)).
     /// 6. A font of similar design that lays out differently: Caladea for Cambria, and
     ///    Cambria for Caladea; for a request with a character fallback also Georgia for
     ///    Gelasio. It is reported as a fallback.
@@ -1523,11 +1559,29 @@ mod tests {
         let georgia = fonts.resolve(&by_character("Georgia").bold(true));
         assert_eq!(georgia.kind(), ResolutionKind::Fallback);
         assert_eq!(georgia.line_height(), Some(11361));
+        assert_eq!(georgia.line_baseline(), Some(9180));
         assert_eq!(
             georgia.to_string(),
             "\"Georgia\" bold → \"Liberation Serif\" (fallback; metric-compatible substitute \
              \"Gelasio\" is not installed) with synthetic bold, on lines as high as those of \
-             \"Georgia\""
+             \"Georgia\", with the same baseline"
+        );
+        // The report names no baseline where only the height was measured.
+        let height_only = Resolution {
+            line_height: Some(&MeasuredLine {
+                key: "georgia",
+                family: "Georgia",
+                height: 11361,
+                baseline: None,
+            }),
+            ..georgia
+        };
+        assert_eq!(height_only.line_height(), Some(11361));
+        assert_eq!(height_only.line_baseline(), None);
+        assert!(
+            height_only
+                .to_string()
+                .ends_with(", on lines as high as those of \"Georgia\"")
         );
         // Whatever the document gives as Georgia's other name, Word has Georgia.
         let request = by_character("Georgia").alternative("Arial");
@@ -1541,7 +1595,7 @@ mod tests {
         assert!(
             other
                 .to_string()
-                .ends_with("as high as those of \"Georgia\"")
+                .ends_with("as high as those of \"Georgia\", with the same baseline")
         );
         let known = fonts.resolve(&by_character("Verdana").alternative("Georgia"));
         assert_eq!(known.kind(), ResolutionKind::Fallback);
@@ -1550,6 +1604,7 @@ mod tests {
         for family in ["Arial", "Liberation Serif", "Nowhere Serif"] {
             let resolution = fonts.resolve(&by_character(family));
             assert_eq!(resolution.line_height(), None, "{family}");
+            assert_eq!(resolution.line_baseline(), None, "{family}");
             assert!(!resolution.to_string().contains("lines"), "{resolution}");
         }
         // Georgia itself, under its own name and as another font's other name.
@@ -1962,7 +2017,7 @@ mod tests {
         assert_eq!(
             georgia.to_string(),
             "\"Georgia\" → \"Gelasio\" (metric-compatible substitute), on lines as high as \
-             those of \"Georgia\""
+             those of \"Georgia\", with the same baseline"
         );
         // As the other name of a font nothing is known of, too.
         let other = fonts.resolve(&by_character("Nowhere Serif").alternative("Georgia"));

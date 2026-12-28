@@ -49,11 +49,18 @@ pub(crate) struct StandInLine {
 }
 
 impl StandInLine {
-    /// Lines `height` ten-thousandths of the font size high, whose baseline parts them as the
-    /// ascent and descent of `face` do; `None` for a face that has no height of its own.
-    pub(crate) fn parted_as(face: &FontFace, height: u16) -> Option<Self> {
-        let own = line_metrics(face, Pt(1.0), TypoRule::default());
-        Self::parted(own, height)
+    /// Lines `height` ten-thousandths of the font size high, whose baseline is `baseline`
+    /// ten-thousandths below their top, or where that is not known, parts them as the ascent
+    /// and descent of `face` do; `None` then for a face that has no height of its own.
+    pub(crate) fn new(face: &FontFace, height: u16, baseline: Option<u16>) -> Option<Self> {
+        let Some(baseline) = baseline else {
+            let own = line_metrics(face, Pt(1.0), TypoRule::default());
+            return Self::parted(own, height);
+        };
+        Some(Self {
+            ascent: f64::from(baseline) / 10_000.0,
+            descent: (f64::from(height) - f64::from(baseline)) / 10_000.0,
+        })
     }
 
     fn parted(own: LineMetrics, height: u16) -> Option<Self> {
@@ -159,6 +166,18 @@ mod tests {
             assert_eq!((stand_in.ascent, stand_in.descent), (Pt(15.0), Pt(5.0)));
             assert_eq!((stand_in.leading, stand_in.height()), (Pt(0.0), Pt(20.0)));
         }
+        // A baseline that is known is where the lines have it, whatever the face.
+        let face = crate::testing::face(crate::testing::minimal());
+        let measured = StandInLine::new(&face, 11_250, Some(10_000));
+        let stand_in = own.standing_in(measured, Pt(8.0));
+        assert_eq!((stand_in.ascent, stand_in.descent), (Pt(8.0), Pt(1.0)));
+        let height = stand_in.height();
+        assert_eq!((stand_in.leading, height), (Pt(0.0), Pt(9.0)));
+        // The test font's own parts the line at 0.9 of its 1.15 em.
+        let parted = StandInLine::new(&face, 11_250, None);
+        let stand_in = own.standing_in(parted, Pt(8.0));
+        assert!((stand_in.ascent.0 - 9.0 * 0.9 / 1.15).abs() < 1e-9);
+        assert!((stand_in.height().0 - 9.0).abs() < 1e-9);
         // A face with no height of its own has no baseline to part a line at.
         let none = LineMetrics {
             ascent: Pt(0.0),

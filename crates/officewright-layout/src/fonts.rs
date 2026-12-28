@@ -36,8 +36,10 @@ pub(crate) struct Choice {
     /// own typographic ascent
     /// ([`Resolution::typographic_ascent`](officewright_font::Resolution::typographic_ascent)).
     pub(crate) typographic_ascent: bool,
-    /// How high its lines are, where the face stands in for a font whose line height is
-    /// known ([`Resolution::line_height`](officewright_font::Resolution::line_height)).
+    /// How high its lines are and where their baseline is, where the face stands in for a
+    /// font whose line height is known
+    /// ([`Resolution::line_height`](officewright_font::Resolution::line_height),
+    /// [`Resolution::line_baseline`](officewright_font::Resolution::line_baseline)).
     pub(crate) line_height: Option<StandInLine>,
 }
 
@@ -175,7 +177,7 @@ impl<'a> Fonts<'a> {
         let resolution = self.resolver.resolve(&request).clone();
         let line_height = resolution.line_height().and_then(|height| {
             let face = self.face(resolution.face()?)?;
-            StandInLine::parted_as(face.face(), height)
+            StandInLine::new(face.face(), height, resolution.line_baseline())
         });
         Choice {
             line_height,

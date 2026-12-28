@@ -3344,10 +3344,10 @@ mod tests {
         // the font that stands in for it, with text and without, while text in that font
         // under its own name keeps the font's 1.15 em.
         let book = book(vec![with_family(minimal(), "Liberation Serif")]);
-        for (family, text, height) in [
-            ("Georgia", "A", 13.6332),
-            ("Georgia", "", 13.6332),
-            ("Liberation Serif", "A", 13.8),
+        for (family, text, height, baseline) in [
+            ("Georgia", "A", 13.6332, 11.016),
+            ("Georgia", "", 13.6332, 11.016),
+            ("Liberation Serif", "A", 13.8, 10.8),
         ] {
             let mut document = Document::default();
             let style = document.add_run_style(
@@ -3367,9 +3367,10 @@ mod tests {
             );
             let line = layout.lines.first().expect("a line");
             assert!((line.height.0 - height).abs() < 1e-9, "{family}: {line:?}");
-            // The baseline parts the line as the face's 0.9 em above it and 0.25 below do.
+            // Word's baseline in Georgia is 0.918 em below the top of the line, as the
+            // shading of `E-line-fonts.docx` shows it; the face's own is at its 0.9 em.
             assert!(
-                (line.baseline.0 - height * 0.9 / 1.15).abs() < 1e-9,
+                (line.baseline.0 - baseline).abs() < 1e-9,
                 "{family}: {line:?}"
             );
         }
