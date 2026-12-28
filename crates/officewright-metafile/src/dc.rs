@@ -724,11 +724,16 @@ impl<'l> Dc<'l> {
     }
 
     /// `written` in the picture, and the way it runs in logical units; `None` for a text that
-    /// is mirrored or has no size. How a font is turned and stretched is in [MS-EMF] 2.1.16
-    /// (GraphicsMode): in the compatible mode it stands upright on the device whatever the
-    /// mapping, as high as the scale down the page makes it and as wide as its shapes are; in
-    /// the advanced one it goes with the world transformation. GDI knows none in the compatible
+    /// is mirrored or has no size. How a font is turned is in [MS-EMF] 2.1.16 (GraphicsMode):
+    /// in the compatible mode it stands upright on the device whatever the mapping, in the
+    /// advanced one it goes with the world transformation. GDI knows none in the compatible
     /// mode, but programs write one beside texts of that mode: its scale counts, not its turn.
+    ///
+    /// The letters are stretched as the mapping stretches the places between them. [MS-EMF]
+    /// scales only their height in the compatible mode, which on a device whose pixels are not
+    /// square would leave gaps between the letters of the pictures Word itself writes there:
+    /// their places are those of letters stretched with the page. A hypothesis until a Word
+    /// render (#898).
     fn place(&self, written: &Written) -> (Option<Text>, Point) {
         let font = &self.state.font;
         let world = self.state.world;
@@ -761,11 +766,7 @@ impl<'l> Dc<'l> {
         let (run, fall) = (turned(cos, -sin), turned(sin, cos));
         let wide = run.x.hypot(run.y);
         let area = run.x * fall.y - run.y * fall.x;
-        let high = if written.advanced {
-            area / wide
-        } else {
-            down * world_down
-        };
+        let high = area / wide;
         let height = font.height.abs() * high;
         let at = self.transform().apply(written.at);
         if !area.is_finite() || area <= 0.0 || !wide.is_finite() {
@@ -780,7 +781,7 @@ impl<'l> Dc<'l> {
                 below if below < 0.0 => FontSize::Em(height),
                 _ => FontSize::Line(height),
             },
-            stretch: if written.advanced { wide / high } else { 1.0 },
+            stretch: wide / high,
             average_width: (font.width > 0.0).then_some(font.width * wide),
             color: self.state.text_color,
             background: self.state.opaque.then_some(self.state.background),

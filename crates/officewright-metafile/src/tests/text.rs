@@ -107,7 +107,7 @@ fn a_font_is_as_high_as_its_em_or_its_line() {
 }
 
 #[test]
-fn the_page_scales_a_font_by_its_height_and_the_distances_by_its_width() {
+fn the_page_stretches_a_font_and_its_distances_alike() {
     let on = |viewport, escapement| {
         draw(&all(&[
             &page([100, 100], viewport),
@@ -117,22 +117,22 @@ fn the_page_scales_a_font_by_its_height_and_the_distances_by_its_width() {
     };
     assert_eq!(
         on([200, 300], 0),
-        ["text \"Ab\" em 30 at 6,12 [10 12] average 8"]
+        ["text \"Ab\" em 30 at 6,12 [10 12] average 8 stretch 0.667"]
     );
     // Turned, the text runs down the page and takes its scale.
     assert_eq!(
         on([200, 300], 900),
-        ["text \"Ab\" em 30 at 6,12 [15 18] average 12 angle 90"]
+        ["text \"Ab\" em 20 at 6,12 [15 18] average 12 stretch 1.5 angle 90"]
     );
     // Where the units go up the page, a text stands upright all the same, and turns the same
     // way.
     assert_eq!(
         on([200, -300], 0),
-        ["text \"Ab\" em 30 at 6,-12 [10 12] average 8"]
+        ["text \"Ab\" em 30 at 6,-12 [10 12] average 8 stretch 0.667"]
     );
     assert_eq!(
         on([200, -300], 900),
-        ["text \"Ab\" em 30 at 6,-12 [15 18] average 12 angle 90"]
+        ["text \"Ab\" em 20 at 6,-12 [15 18] average 12 stretch 1.5 angle 90"]
     );
     // A font without a height stays as high as it is.
     let left = draw(&all(&[
@@ -140,7 +140,7 @@ fn the_page_scales_a_font_by_its_height_and_the_distances_by_its_width() {
         &plain(0, 0, 0),
         &[text([0, 0], "A", &[])],
     ]));
-    assert_eq!(left, ["text \"A\" line 16 at 0,0"]);
+    assert_eq!(left, ["text \"A\" line 16 at 0,0 stretch 0.667"]);
 }
 
 #[test]
@@ -166,8 +166,8 @@ fn the_world_turns_texts_of_the_advanced_mode_alone() {
         on(2, quarter),
         drawn("text \"Ab\" em 10 at 46,3 [5 6] angle -90")
     );
-    // The other mode takes the place and the scale, but not the turn, and stretches no letter.
-    assert_eq!(on(1, larger), drawn("text \"Ab\" em 30 at 6,12 [10 12]"));
+    // The other mode takes the place and the scale, but not the turn.
+    assert_eq!(on(1, larger), on(2, larger));
     assert_eq!(on(1, quarter), drawn("text \"Ab\" em 10 at 46,3 [5 6]"));
     // A text in a mirror is not drawn, nor one of no height.
     let named = (Vec::new(), vec!["some text".to_owned()]);
@@ -259,8 +259,8 @@ fn texts_at_the_current_position_move_it() {
     assert_eq!(
         draw(&all(&[&page, &plain(-10, 0, 900), &start, &two])),
         [
-            "text \"Ab\" em 30 at 100,-180 [15 18] angle 90",
-            "text \"C\" em 30 at 100,-213 [12] angle 90"
+            "text \"Ab\" em 20 at 100,-180 [15 18] stretch 1.5 angle 90",
+            "text \"C\" em 20 at 100,-213 [12] stretch 1.5 angle 90"
         ]
     );
 }
