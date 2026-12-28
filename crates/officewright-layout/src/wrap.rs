@@ -486,7 +486,7 @@ fn parts(met: &[&Exclusion], edges: (f64, f64), line: (f64, f64)) -> Vec<(f64, f
         for &span in &spans {
             exclusion.beside(span, edges, &kept, &mut next);
         }
-        next.retain(|&(from, to)| to - from >= LEAST_ROOM);
+        next.retain(|&(from, to)| to - from >= LEAST_ROOM - EPSILON);
         spans = next;
     }
     spans
@@ -982,6 +982,18 @@ mod tests {
             above: 0.0,
             spans: spans.to_vec(),
         }
+    }
+
+    #[test]
+    fn a_side_of_just_the_least_room_takes_text_whatever_the_sums_lose() {
+        // 110.2 to 128.2 is 18, which the subtraction gives as a little less (the Word
+        // sweep of floating objects, `S8-1450`).
+        let edges = (110.2, 523.3);
+        let object = square(WrapSide::Left, (128.2, 523.3), (0.0, 100.0));
+        assert_eq!(
+            room(&[object], 10.0, 12.0, edges),
+            beside(&[(110.2, 128.2)])
+        );
     }
 
     #[test]
