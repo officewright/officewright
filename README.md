@@ -110,9 +110,10 @@ The main things not laid out yet:
 - rotated or mirrored pictures, which are drawn upright and not mirrored, pictures in
   formats other than PNG, JPEG, EMF and WMF, which are drawn as grey boxes, and the outlines
   and colour adjustments of pictures;
-- the text, bitmaps, patterns and gradients inside EMF and WMF pictures, such as the
-  previews most embedded objects are shown by: their lines and filled shapes are drawn, and
-  a picture that holds nothing else is a grey box;
+- EMF and WMF pictures with text, such as the previews most embedded objects are shown by,
+  which are drawn as grey boxes, and the bitmaps, patterns and gradients inside the others:
+  their lines and filled shapes are drawn, and a picture that holds nothing else is a grey
+  box;
 - fields other than page numbers and page counts, which show the result stored in the
   document, but for the drop-down lists of legacy forms, which show their chosen entry, and
   their check boxes, which are left out, and page numbers in table header rows repeated on later pages or in a table
@@ -121,11 +122,12 @@ The main things not laid out yet:
 Of this list, the report names everything but links
 ([#303](https://github.com/officewright/officewright/issues/303)) and the rows of a
 table in a table cell that move whole to the next page. It also names smaller
-differences that the list leaves out, such as absolute position tabs. Comments are left
-out and tracked changes are shown as accepted, as in Word's PDF of a document without
-markup, except that deleted paragraph marks, table rows and table cells stay, so a
-deleted paragraph leaves an empty line; the report names those. DOC and RTF files, and
-files that need a password to open, cannot be opened yet.
+differences that the list leaves out, such as pictures in raised or lowered text, which
+are drawn on the baseline. Comments are left out and tracked changes are shown as
+accepted, as in Word's PDF of a document without markup, except that deleted paragraph
+marks, table rows and table cells stay, so a deleted paragraph leaves an empty line; the
+report names those. DOC and RTF files, and files that need a password to open, cannot be
+opened yet.
 
 From the command line:
 

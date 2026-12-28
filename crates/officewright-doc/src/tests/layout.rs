@@ -170,6 +170,12 @@ pub(super) fn describe(inline: &ir::Inline) -> String {
     match inline {
         ir::Inline::Text { text, .. } => format!("text {text}"),
         ir::Inline::Tab { .. } => "tab".to_owned(),
+        ir::Inline::PositionTab { tab, .. } => format!(
+            "position tab {:?} {:?} {:?}",
+            tab.alignment(),
+            tab.base(),
+            tab.leader()
+        ),
         ir::Inline::Break { kind, .. } => format!("break {kind:?}"),
         ir::Inline::Symbol { font, code, .. } => format!("symbol {font} {code:04X}"),
         ir::Inline::SoftHyphen { .. } => "soft hyphen".to_owned(),
@@ -769,9 +775,74 @@ fn takes_revisions_as_accepted_and_sees_through_containers() {
 }
 
 #[test]
+fn translates_absolute_position_tabs() {
+    let tab = |base: &str, alignment: &str, leader: &str| {
+        format!(
+            r#"<w:r><w:ptab w:relativeTo="{base}" w:alignment="{alignment}" w:leader="{leader}"/></w:r>"#
+        )
+    };
+    let body = format!(
+        "<w:p>{}{}{}{}{}</w:p><w:p>{}</w:p>",
+        tab("margin", "left", "none"),
+        tab("indent", "center", "dot"),
+        tab("margin", "right", "hyphen"),
+        tab("indent", "right", "underscore"),
+        tab("margin", "center", "middleDot"),
+        // Not valid, so left out and listed.
+        tab("page", "left", "none"),
+    );
+    let translation = translate(&open(&body));
+    let inlines: Vec<String> = paragraphs(&translation)[0]
+        .inlines()
+        .iter()
+        .map(describe)
+        .collect();
+    assert_eq!(
+        inlines,
+        [
+            "position tab Start Margins None",
+            "position tab Center Indents Dot",
+            "position tab End Margins Hyphen",
+            "position tab End Indents Underscore",
+            "position tab Center Margins MiddleDot",
+        ]
+    );
+    assert!(paragraphs(&translation)[1].inlines().is_empty());
+    let left_out: Vec<String> = translation
+        .left_out()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        left_out,
+        ["sections[0].blocks[1].inlines: an element in a run is left out (w:ptab)"]
+    );
+    // A field whose result starts with one takes its style.
+    let field_char = |kind: &str| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
+    let bold = tab("margin", "right", "none").replace("<w:r>", "<w:r><w:rPr><w:b/></w:rPr>");
+    let translation = translate(&open(&format!(
+        "<w:p>{}<w:r><w:instrText>PAGE</w:instrText></w:r>{}{bold}{}{}</w:p>",
+        field_char("begin"),
+        field_char("separate"),
+        text_run("7"),
+        field_char("end"),
+    )));
+    let ir::Inline::Field(page) = &paragraphs(&translation)[0].inlines()[0] else {
+        panic!("a field");
+    };
+    assert!(
+        translation
+            .document()
+            .run_style(page.style())
+            .unwrap()
+            .bold()
+    );
+}
+
+#[test]
 fn lists_what_it_leaves_out() {
     let document = open(
-        r#"<w:p><w:r><w:drawing/></w:r><w:r><w:footnoteReference w:id="1"/><w:endnoteReference w:id="2"/><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"/></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:altChunk r:id="rId9"/><w:p><w:pPr><w:ind w:leftChars="200"/></w:pPr></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId8"/></w:sectPr>"#,
+        r#"<w:p><w:r><w:drawing/></w:r><w:r><w:footnoteReference w:id="1"/><w:endnoteReference w:id="2"/><w:dayShort/></w:r><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"/></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:altChunk r:id="rId9"/><w:p><w:pPr><w:ind w:leftChars="200"/></w:pPr></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId8"/></w:sectPr>"#,
     );
     let translation = translate(&document);
     let left_out: Vec<String> = translation
@@ -785,7 +856,7 @@ fn lists_what_it_leaves_out() {
             "sections[0].blocks[0].inlines: a drawing that shows no picture (a shape, chart or group) is left out",
             "sections[0].blocks[0].inlines: a reference to footnote 1, which the document does not have, is left out",
             "sections[0].blocks[0].inlines: a reference to endnote 2, which the document does not have, is left out",
-            "sections[0].blocks[0].inlines: an absolute position tab is left out (w:ptab)",
+            "sections[0].blocks[0].inlines: an element in a run is left out (w:dayShort)",
             "sections[0].blocks[0].inlines: an equation is left out",
             "sections[0].blocks[2]: a block-level w:altChunk is left out",
         ]
@@ -919,6 +990,8 @@ fn lists_a_border_around_a_run_of_a_tab_and_the_glyph_features_of_symbols_and_re
     let embossed =
         "embossed text (w:emboss) is drawn plain, here and wherever else the document has it";
     assert_eq!(messages(&run(border, "<w:tab/>")), [bordered]);
+    let position_tab = r#"<w:ptab w:relativeTo="margin" w:alignment="center" w:leader="none"/>"#;
+    assert_eq!(messages(&run(border, position_tab)), [bordered]);
     assert_eq!(
         messages(&run(&format!("{border}<w:emboss/>"), "<w:tab/>")),
         [bordered]
@@ -3049,7 +3122,7 @@ fn translates_tables_with_their_rows_and_cells() {
     assert_eq!(props.indent(), Pt(18.0));
     assert_eq!(props.alignment(), ir::TableAlignment::Center);
     assert_eq!(props.cell_spacing(), Pt(2.0));
-    assert!(props.floating() && props.bidi_visual());
+    assert!(props.position().is_some() && props.bidi_visual());
     // A margin in percent is 0 (MS-OI29500 2.1.146 a; from Copilot's review of #159).
     assert_eq!(
         props.cell_margins(),
@@ -3563,7 +3636,10 @@ fn floats_tables_as_word_does() {
         let body = format!(
             "<w:tbl><w:tblPr>{position}</w:tblPr><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/>"
         );
-        tables(&translate(&open(&body)))[0].props().floating()
+        tables(&translate(&open(&body)))[0]
+            .props()
+            .position()
+            .is_some()
     };
     // Word ignores a w:tblpPr without attributes, and one at 0, 0 from the text
     // horizontally and from anything but the text vertically, with the anchors Word
@@ -3591,6 +3667,117 @@ fn floats_tables_as_word_does() {
     ] {
         assert!(floats(kept), "{kept}");
     }
+}
+
+#[test]
+fn translates_where_a_table_floats() {
+    use ir::{AnchorHorizontalAlign as Across, AnchorVerticalAlign as Down};
+    use ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement, VerticalReference};
+
+    let position = |attributes: &str, more: &str| {
+        let body = format!(
+            "<w:tbl><w:tblPr><w:tblpPr {attributes}/>{more}</w:tblPr><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/>"
+        );
+        *tables(&translate(&open(&body)))[0]
+            .props()
+            .position()
+            .expect("a floating table")
+    };
+    let place = |attributes: &str| {
+        let position = position(attributes, "");
+        let (across, down) = (position.horizontal(), position.vertical());
+        (
+            (across.relative_to(), across.placement()),
+            (down.relative_to(), down.placement()),
+        )
+    };
+    let across = |points| HorizontalPlacement::Offset(Pt(points));
+    let down = |points| VerticalPlacement::Offset(Pt(points));
+    // The header of business/contract-hhs-sow-usability-testing.docx; 1 twip is 0
+    // (MS-OI29500 §17.4.57(e)).
+    assert_eq!(
+        place(r#"w:vertAnchor="page" w:horzAnchor="page" w:tblpX="85" w:tblpY="1""#),
+        (
+            (HorizontalReference::Page, across(4.25)),
+            (VerticalReference::Page, down(0.0))
+        )
+    );
+    assert_eq!(
+        place(r#"w:vertAnchor="text" w:horzAnchor="margin" w:tblpX="1" w:tblpY="475""#),
+        (
+            (HorizontalReference::Margin, across(0.0)),
+            (VerticalReference::Paragraph, down(23.75))
+        )
+    );
+    // Without anchors: from the text across and from the margin down (§17.4.57(c)).
+    assert_eq!(
+        place(r#"w:tblpX="-40" w:tblpY="2""#),
+        (
+            (HorizontalReference::Column, across(-2.0)),
+            (VerticalReference::Margin, down(0.1))
+        )
+    );
+    // An alignment wins over a distance, but not down from the text, where there is none.
+    for (name, across, down) in [
+        ("center", Across::Center, Down::Center),
+        ("inside", Across::Inside, Down::Inside),
+        ("outside", Across::Outside, Down::Outside),
+    ] {
+        assert_eq!(
+            place(&format!(
+                r#"w:tblpX="40" w:tblpY="40" w:tblpXSpec="{name}" w:tblpYSpec="{name}""#
+            )),
+            (
+                (
+                    HorizontalReference::Column,
+                    HorizontalPlacement::Align(across)
+                ),
+                (VerticalReference::Margin, VerticalPlacement::Align(down))
+            ),
+            "{name}"
+        );
+    }
+    for (name, align) in [("left", Across::Left), ("right", Across::Right)] {
+        let ((_, placement), _) = place(&format!(r#"w:tblpXSpec="{name}""#));
+        assert_eq!(placement, HorizontalPlacement::Align(align), "{name}");
+    }
+    for (name, align) in [("top", Down::Top), ("bottom", Down::Bottom)] {
+        let (_, (_, placement)) = place(&format!(r#"w:tblpYSpec="{name}""#));
+        assert_eq!(placement, VerticalPlacement::Align(align), "{name}");
+    }
+    assert_eq!(
+        place(r#"w:vertAnchor="text" w:tblpY="40" w:tblpYSpec="bottom""#).1,
+        (VerticalReference::Paragraph, down(2.0))
+    );
+    assert_eq!(
+        place(r#"w:vertAnchor="page" w:tblpY="40" w:tblpYSpec="inline""#).1,
+        (VerticalReference::Paragraph, down(0.0))
+    );
+
+    // The distances from the text, and whether it may overlap others.
+    let position = |attributes: &str, more: &str| {
+        let position = position(attributes, more);
+        let around = position.distances();
+        (
+            [around.left(), around.top(), around.right(), around.bottom()].map(|side| side.0),
+            position.allow_overlap(),
+        )
+    };
+    assert_eq!(
+        position(
+            r#"w:leftFromText="180" w:rightFromText="20" w:topFromText="40" w:bottomFromText="60" w:tblpY="1""#,
+            r#"<w:tblOverlap w:val="never"/>"#
+        ),
+        ([9.0, 2.0, 1.0, 3.0], false)
+    );
+    assert_eq!(position(r#"w:tblpY="1""#, ""), ([0.0; 4], true));
+    assert_eq!(
+        position(
+            r#"w:leftFromText="-20" w:tblpY="1""#,
+            r#"<w:tblOverlap w:val="overlap"/>"#
+        ),
+        ([0.0; 4], true)
+    );
 }
 
 #[test]
@@ -3767,7 +3954,7 @@ fn translates_headers_and_footers_in_effect() {
                 "header1.xml",
                 story(
                     "hdr",
-                    r#"default header</w:t></w:r><w:r><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r><w:r><w:t>"#,
+                    r#"default header</w:t></w:r><w:r><w:dayShort/></w:r><w:r><w:t>"#,
                 ),
             ),
             ("header", "header2.xml", story("hdr", "first header")),
@@ -3776,7 +3963,7 @@ fn translates_headers_and_footers_in_effect() {
                 "footer1.xml",
                 story(
                     "ftr",
-                    r#"default footer</w:t></w:r><w:r><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r><w:r><w:t>"#,
+                    r#"default footer</w:t></w:r><w:r><w:dayShort/></w:r><w:r><w:t>"#,
                 ),
             ),
             ("footer", "footer2.xml", story("ftr", "even footer")),
@@ -3792,8 +3979,8 @@ fn translates_headers_and_footers_in_effect() {
     assert_eq!(
         left_out,
         [
-            "sections[0].headers.primary[0].inlines: an absolute position tab is left out (w:ptab)",
-            "sections[0].footers.primary[0].inlines: an absolute position tab is left out (w:ptab)",
+            "sections[0].headers.primary[0].inlines: an element in a run is left out (w:dayShort)",
+            "sections[0].footers.primary[0].inlines: an element in a run is left out (w:dayShort)",
         ]
     );
     let sections = translation.document().sections();
@@ -3857,7 +4044,7 @@ fn bounds_the_copies_of_headers_in_sections_by_their_memory() {
 fn translates_notes_where_the_text_refers_to_them() {
     let notes = |root: &str, note: &str, extra: &str| {
         format!(
-            r#"<w:{root} xmlns:w="{W}"><w:{note} w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r><w:r><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r></w:p></w:{note}><w:{note} w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:{note}>{extra}<w:{note} w:id="1"><w:p><w:r><w:{note}Ref/></w:r><w:r><w:t xml:space="preserve"> note one</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r></w:p></w:{note}><w:{note} w:id="2"><w:p><w:r><w:t>note two</w:t></w:r></w:p></w:{note}></w:{root}>"#
+            r#"<w:{root} xmlns:w="{W}"><w:{note} w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r><w:r><w:dayShort/></w:r></w:p></w:{note}><w:{note} w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:{note}>{extra}<w:{note} w:id="1"><w:p><w:r><w:{note}Ref/></w:r><w:r><w:t xml:space="preserve"> note one</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r></w:p></w:{note}><w:{note} w:id="2"><w:p><w:r><w:t>note two</w:t></w:r></w:p></w:{note}></w:{root}>"#
         )
     };
     let notice = r#"<w:footnote w:type="continuationNotice" w:id="3"><w:p><w:r><w:t>continued</w:t></w:r></w:p></w:footnote>"#;
@@ -3932,8 +4119,8 @@ fn translates_notes_where_the_text_refers_to_them() {
         [
             "sections[0].blocks[0].inlines: a reference to footnote -1, which is the separator, is left out",
             "notes[0].blocks[0].inlines: a reference to a footnote inside a note is left out",
-            "footnote_separators.separator[0].inlines: an absolute position tab is left out (w:ptab)",
-            "endnote_separators.separator[0].inlines: an absolute position tab is left out (w:ptab)",
+            "footnote_separators.separator[0].inlines: an element in a run is left out (w:dayShort)",
+            "endnote_separators.separator[0].inlines: an element in a run is left out (w:dayShort)",
         ]
     );
 }
@@ -3990,7 +4177,7 @@ fn keeps_tables_in_notes_from_floating() {
     let body = format!(r#"{table}<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#);
     let document = with_parts(&body, &[("footnotes", "footnotes.xml", footnotes)]);
     let translation = translate(&document);
-    assert!(tables(&translation)[0].props().floating());
+    assert!(tables(&translation)[0].props().position().is_some());
     let ir = translation.document();
     let ir::Block::Paragraph(paragraph) = &ir.sections()[0].blocks()[1] else {
         panic!("a paragraph");
@@ -4001,7 +4188,7 @@ fn keeps_tables_in_notes_from_floating() {
     let ir::Block::Table(in_note) = &ir.note(*note).unwrap().blocks()[0] else {
         panic!("a table");
     };
-    assert!(!in_note.props().floating());
+    assert!(!in_note.props().position().is_some());
 }
 
 /// How many of 31 sections, the first naming the header `header` and the others
@@ -4993,7 +5180,7 @@ fn translates_pictures_whose_lengths_are_out_of_range_into_valid_ir() {
 fn lists_a_cell_s_own_entries_before_those_of_its_content() {
     // A cell's properties are listed before its content, and the paragraph added to a
     // cell that ends with a table last, as a value the translation changed.
-    let body = r#"<w:tbl><w:tr><w:tc><w:tcPr><w:tcFitText/></w:tcPr><w:p><w:r><w:ptab w:relativeTo="margin" w:alignment="left" w:leader="none"/></w:r></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl></w:tc></w:tr></w:tbl><w:p/>"#;
+    let body = r#"<w:tbl><w:tr><w:tc><w:tcPr><w:tcFitText/></w:tcPr><w:p><w:r><w:dayShort/></w:r></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl></w:tc></w:tr></w:tbl><w:p/>"#;
     let translation = translate(&open(body));
     let entries: Vec<(String, ReportKind)> = translation
         .left_out()
@@ -5009,7 +5196,7 @@ fn lists_a_cell_s_own_entries_before_those_of_its_content() {
                 ReportKind::FeatureUnsupported
             ),
             (
-                format!("{cell}.blocks[0].inlines: an absolute position tab is left out (w:ptab)"),
+                format!("{cell}.blocks[0].inlines: an element in a run is left out (w:dayShort)"),
                 ReportKind::FeatureUnsupported
             ),
             (

@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use officewright_core::Pt;
 
-use crate::display::{self, DisplayItem, Float, LeaderBudget, PageBox, Painting, Point};
+use crate::display::{
+    self, DisplayItem, Float, LeaderBudget, PageBox, Painting, Point, table_position,
+};
 use crate::error::{Error, Result};
 use crate::fonts::Fonts;
 use crate::ir::{
@@ -34,11 +36,16 @@ use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS, MAX_PAGE_OUTLINE_POINTS};
 mod endnotes;
 #[cfg(test)]
 mod endnotes_tests;
+#[cfg(test)]
+mod float_table_tests;
+mod float_tables;
 mod footnotes;
 #[cfg(test)]
 mod wrap_tests;
 
 use endnotes::{Endnote, Endnotes};
+use float_tables::{FloatingTable, FrameTable, PageTable, TableFrame, TablePlace};
+pub(crate) use footnotes::references_footnote;
 use footnotes::{NoteLayouts, PageNotes, Specials, Waiting};
 
 /// Lengths closer than this are equal, so that lines that reach the bottom of the body
@@ -72,6 +79,10 @@ pub(crate) struct Page {
     /// What those of them that text wraps around keep the body's text out of, in the order
     /// their paragraphs were placed.
     pub(crate) exclusions: Vec<Exclusion>,
+    /// The floating tables among them.
+    pub(crate) tables: Vec<PageTable>,
+    /// The floating tables of its header and footer that reach into its body.
+    pub(crate) frame_tables: Vec<FrameTable>,
     /// Whether it is a blank page an odd- or even-page section start put in, which has
     /// no header or footer.
     pub(crate) blank: bool,
@@ -81,6 +92,9 @@ pub(crate) struct Page {
     /// The room that the continuation separator of endnotes takes at the top of its body, if
     /// it is there.
     pub(crate) under_separator: Option<Pt>,
+    /// The bottom of the continuation notice of endnotes, which is none of its fragments, if
+    /// it is there.
+    pub(crate) notice_bottom: Option<Pt>,
 }
 
 /// The area of a page the body text flows in, in points from the page's top left
@@ -131,6 +145,9 @@ pub(crate) struct Flowed<'a> {
     pub(crate) location: Location,
     /// What of the endnotes it is, none for the body's text.
     pub(crate) endnote: Option<Endnote>,
+    /// Whether it is a table laid out at its position ([`TablePosition`]), anchored to the
+    /// paragraph after it, and takes no room among the others.
+    pub(crate) floats: bool,
 }
 
 impl<'a> Flowed<'a> {
@@ -149,6 +166,14 @@ impl<'a> Flowed<'a> {
             || self
                 .paragraph()
                 .is_some_and(|paragraph| paragraph.props().keep_next())
+    }
+
+    /// The table with the labels of its paragraphs, unless it is a paragraph.
+    fn table(&self) -> Option<(&'a Table, &[Option<Label>])> {
+        match &self.content {
+            Content::Table(table, labels) => Some((*table, labels)),
+            Content::Paragraph(..) => None,
+        }
     }
 }
 
@@ -184,6 +209,28 @@ pub(crate) fn flow<'a>(
     endnotes.put(document, last, &mut out, fonts)?;
     report_list_formats(&counters, fonts);
     Ok((out, endnotes.spent))
+}
+
+/// Which of `blocks` are tables laid out at their positions: those with one that a
+/// paragraph follows, past other such tables, their anchor (ECMA-376 Part 1, §17.4.57: the
+/// next paragraph), and that hold no reference of a footnote. That a table in the text
+/// between them leaves a floating table without an anchor is our choice: such a table is
+/// laid out in the text and reported.
+fn floating(document: &Document, blocks: &[Block]) -> Vec<bool> {
+    let mut floats = vec![false; blocks.len()];
+    let mut anchored = false;
+    for (floats, block) in floats.iter_mut().zip(blocks).rev() {
+        match block {
+            Block::Paragraph(_) => anchored = true,
+            Block::Table(table) => {
+                anchored = anchored
+                    && table.props().position().is_some()
+                    && !footnotes::has_footnote(document, table, 0);
+                *floats = anchored;
+            }
+        }
+    }
+    floats
 }
 
 /// A walk over the blocks of a section for [`flow`].
@@ -238,7 +285,8 @@ pub(crate) fn report_list_formats(counters: &Counters, fonts: &mut Fonts<'_>) {
 impl<'a> Walk<'a, '_> {
     /// Adds the paragraphs and tables of `blocks`.
     fn blocks(&mut self, blocks: &'a [Block]) -> Result<()> {
-        for (index, block) in blocks.iter().enumerate() {
+        let floats = floating(self.document, blocks);
+        for ((index, block), floats) in blocks.iter().enumerate().zip(floats) {
             self.location.push(Step::Index(index));
             let content = match block {
                 Block::Paragraph(paragraph) => Content::Paragraph(paragraph, self.label(paragraph)),
@@ -253,6 +301,7 @@ impl<'a> Walk<'a, '_> {
                 content,
                 location: self.location.clone(),
                 endnote: None,
+                floats,
             });
             self.location.pop();
         }
@@ -502,6 +551,7 @@ fn paginate_wrapping<S: PageSink>(
             cursor: 0.0,
             above: None,
             last_piece: None,
+            tables_in_text: HashSet::new(),
             next_number: 1,
             leaders: LeaderBudget::default(),
             frame_budget: max_frame_drawn,
@@ -850,7 +900,8 @@ struct Candidates<'d> {
 }
 
 /// A header or footer laid out for a page: its candidates; the paragraphs drawn, each by
-/// its place among the candidates, with its layout and its top from the frame's top; its
+/// its place among the candidates, with its layout and its top from the frame's top, which
+/// for a floating table is that of the paragraph it is anchored to, space before included; its
 /// height; when it has a `PAGE` field, the field values it was laid out with; and where
 /// it is cut on a page whose body it leaves no room, worked out once with the layout, as
 /// the frame is drawn on every page.
@@ -863,10 +914,12 @@ struct Frame<'d> {
 }
 
 /// A paragraph of a header or footer laid out, with the pieces painting it walks (one for
-/// each line that has none), or a table of it drawn, with where each of its bands ends.
+/// each line that has none), or a table of it drawn, with where each of its bands ends, or
+/// a floating table of it drawn, with its left and right edges ([`Prepared::edges`]).
 enum FramePart {
     Paragraph(Box<ParagraphLayout>, usize),
     Table(Drawn, Vec<BandEnd>),
+    Floating(Drawn, (f64, f64)),
 }
 
 /// Where a header or footer cut at a height ends: the parts drawn whole, by their place in
@@ -887,11 +940,12 @@ impl FramePart {
         Self::Paragraph(Box::new(layout), walked)
     }
 
-    /// Its height.
+    /// The height it takes among the others.
     fn height(&self) -> f64 {
         match self {
             Self::Paragraph(layout, _) => layout.height().0,
             Self::Table(drawn, _) => drawn.height.0,
+            Self::Floating(..) => 0.0,
         }
     }
 }
@@ -957,6 +1011,19 @@ fn space_laid_above(
         paragraph::own_space_after(document, above, Some(props)).0
     });
     (gap - after).max(0.0)
+}
+
+/// [`space_laid_above`] for `part` of a stack below `above`, `gap` apart; none for a table.
+fn paragraph_space(
+    document: &Document,
+    above: Option<&Flowed<'_>>,
+    part: &Flowed<'_>,
+    gap: f64,
+) -> f64 {
+    let above = above.and_then(Flowed::paragraph).map(Paragraph::props);
+    part.paragraph().map_or(0.0, |paragraph| {
+        space_laid_above(document, above, paragraph.props(), gap)
+    })
 }
 
 /// The space below `last`, the last of a stack.
@@ -1102,6 +1169,10 @@ struct Pager<'d, 'f, 'b, S> {
     /// Where the last piece of lines [`Pager::place`] put begins: what was laid out
     /// before it, and its first line.
     last_piece: Option<(Checkpoint, usize)>,
+    /// The floating tables laid out in the text for want of room on the page of their
+    /// paragraph (`Pager::leave_in_text`), by their place in the flow. Not kept at
+    /// checkpoints: a table stays in the text once it is.
+    tables_in_text: HashSet<usize>,
     /// The number of the next page.
     next_number: u32,
     /// The leader glyphs the run may still draw.
@@ -1189,6 +1260,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut pending_break = false;
         while let Some(flowed) = flow.get(index) {
             self.endnote = flowed.endnote;
+            // A floating table is placed with the paragraph after it.
+            if self.floats(flow, index) {
+                index += 1;
+                continue;
+            }
             // The sections from the last one started up to this paragraph's, those
             // without paragraphs included.
             let mut kept_top = false;
@@ -1242,8 +1318,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         !boundary && matches!(layouts.get(kept.index), Some(Some(_)))
                     });
                     let ends = chain.filter(|_| !boundary).map(|start| {
-                        let previous = index
-                            .checked_sub(1)
+                        let previous = self
+                            .item_before(flow, index)
                             .and_then(|i| placed.get(i).copied().flatten())
                             .map(|previous| previous.last_page);
                         (
@@ -1264,6 +1340,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             {
                                 let last_page =
                                     self.move_kept_lines(flow, kept, (before, *laid_for))?;
+                                // Laid out again around what floats there, the lines moved may be
+                                // fewer or more.
+                                if let Some(count) = line_counts.get_mut(kept.index) {
+                                    *count = before.lines.len();
+                                }
                                 if let Some(Some(before)) = placed.get_mut(kept.index) {
                                     before.last_page = last_page;
                                 }
@@ -1320,6 +1401,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             };
             let props = paragraph.props();
+            // Placing goes back here, before a page break before the paragraph, when a
+            // floating table of it is laid out in the text after all.
+            let first_table = Self::first_table_of(flow, index);
+            let before_tables = (first_table < index)
+                .then(|| (self.checkpoint(first_table), broke_page || section_here));
+            if let Some((start, _)) = &before_tables {
+                self.keep_from = self.keep_from.min(start.pages.saturating_sub(1));
+            }
             // A page break before a paragraph that already starts a page makes no page.
             // Hypothesis until a Word render (`E-page-break-before-top.docx`).
             let break_before_made = props.page_break_before() && !self.page_is_empty();
@@ -1380,8 +1469,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // mode is a hypothesis until a Word render.
             let break_kept =
                 break_before_made && self.document.settings().compat_mode() < CompatMode::Word2013;
-            let keeps_space = (kept_top || index == 0 || break_kept) && !moved_on;
-            let (mut first_page, mut ends_with_break) = self.place(
+            let keeps_space =
+                (kept_top || self.item_before(flow, index).is_none() || break_kept) && !moved_on;
+            let mut here = self.place(
                 flow,
                 index,
                 (&mut *layout, *laid_for),
@@ -1392,7 +1482,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // for the page it began on (or, kept from before a keep chain moved, the page it
             // was first placed on), a paragraph that lands on another page is laid out again
             // for that page, and placed again.
-            let landed = self.page_at(first_page).map(|page| page.number);
+            let landed = here
+                .and_then(|(first_page, _)| self.page_at(first_page))
+                .map(|page| page.number);
             if let Some(landed) = landed.filter(|&n| n != *laid_for && page_field) {
                 self.restore(checkpoint);
                 let values = FieldValues {
@@ -1408,14 +1500,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     &flowed.location,
                     Some(&values),
                 );
-                (first_page, ends_with_break) = self.place(
+                here = self.place(
                     flow,
                     index,
                     (&mut *layout, *laid_for),
                     keeps_space,
                     (0, None),
                 )?;
-                if self.page_at(first_page).map(|page| page.number) != Some(landed) {
+                if here.is_some_and(|(first_page, _)| {
+                    self.page_at(first_page).map(|page| page.number) != Some(landed)
+                }) {
                     self.fonts.report_once(
                         ReportKind::FieldCached,
                         &flowed.location,
@@ -1425,6 +1519,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     );
                 }
             }
+            let Some((first_page, ends_with_break)) = here else {
+                // The tables in the text first, then the paragraph again.
+                if let Some((start, broke)) = before_tables {
+                    self.restore(start);
+                    broke_page = broke;
+                }
+                index = first_table;
+                continue;
+            };
             // A paragraph split over pages is laid out once, for its first: a `PAGE` field
             // in its later lines shows that page's number, where Word shows the number of
             // the page the field is on.
@@ -1462,8 +1565,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // Hypothesis until a Word render (`E-keepnext-chain.docx`).
             let boundary = broke_page || section_here;
             if let Some(start) = chain.filter(|_| !boundary) {
-                let previous = index
-                    .checked_sub(1)
+                let previous = self
+                    .item_before(flow, index)
                     .and_then(|i| placed.get(i).copied().flatten());
                 let apart = previous.is_some_and(|previous| previous.last_page != here.first_page);
                 if apart {
@@ -1484,6 +1587,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         kept.map(|kept| (kept, layouts.get_mut(kept.index)))
                     {
                         let last_page = self.move_kept_lines(flow, kept, (before, *laid_for))?;
+                        if let Some(count) = line_counts.get_mut(kept.index) {
+                            *count = before.lines.len();
+                        }
                         if let Some(Some(before)) = placed.get_mut(kept.index) {
                             before.last_page = last_page;
                         }
@@ -1778,6 +1884,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// they go on (`Pager::wrap`), and `layout` is left as they were placed. Returns the
     /// page of the first line it places, and whether its last line ends in a page or column
     /// break, after which the next paragraph starts on a new page.
+    ///
+    /// Its floating tables go on the page of its first line, which goes around them with
+    /// the others. Where they do not fit there, it places nothing and returns `None`: they
+    /// are laid out in the text before it (`Pager::leave_in_text`).
     fn place(
         &mut self,
         flow: &[Flowed<'d>],
@@ -1785,14 +1895,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         (layout, laid_for): (&mut ParagraphLayout, u32),
         keeps_space: bool,
         (from, cut): (usize, Option<usize>),
-    ) -> Result<(usize, bool)> {
+    ) -> Result<Option<(usize, bool)>> {
         let Some((flowed, paragraph, label)) =
             flow.get(index).and_then(|flowed| match &flowed.content {
                 Content::Paragraph(paragraph, label) => Some((flowed, *paragraph, label.as_ref())),
                 Content::Table(..) => None,
             })
         else {
-            return Ok((self.page_count().saturating_sub(1), false));
+            return Ok(Some((self.page_count().saturating_sub(1), false)));
         };
         self.endnote = flowed.endnote;
         let props = paragraph.props();
@@ -1805,6 +1915,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .map_or_else(PageSetup::default, |section| *section.page());
         let mut first = from;
         let mut first_page = None;
+        let mut tables = None;
         loop {
             self.last_piece = Some((self.checkpoint(index), first));
             let empty = self.page_is_empty();
@@ -1861,7 +1972,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             };
             let here = self.page_count().saturating_sub(1);
             if layout.lines.len() <= first {
-                return Ok((first_page.unwrap_or(here), false));
+                return Ok(Some((first_page.unwrap_or(here), false)));
             }
             self.keep_notice_room(flow, index, Some((&layout.lines, first)), gap)?;
             // On an empty page, the space above never pushes the first line off the body:
@@ -1879,7 +1990,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .and_then(|i| flow.get(i))
                     .and_then(|above| above.paragraph())
                     .map(Paragraph::props),
-                flow.get(index + 1)
+                self.item_after(flow, index)
                     .and_then(Flowed::paragraph)
                     .map(Paragraph::props),
             );
@@ -1896,6 +2007,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // Floating objects are positioned from the paragraph's top (`float_position`),
             // above its top border's room, as `put` draws them.
             let space = space_laid_above(self.document, neighbours.0, props, gap) + border;
+            // Its floating tables are positioned from there too, on the page the line fits on.
+            // Lines put again where they were (`cut`) have their tables where they were.
+            let mut places = Vec::new();
+            if first == 0 {
+                self.lay_out_floating(flow, index, &mut tables)?;
+                let tables = tables.as_deref().unwrap_or_default();
+                places = self.table_places(tables, top - space);
+            }
             // The lines go around the objects of the lines that stay on the page, those the
             // page draws (`Painting::float`), and those of line `first` whatever happens to
             // it: where one they went around goes on to a later page with its line, they are
@@ -1921,13 +2040,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     (layout, laid_for),
                     first,
                     (top, space, limit, past_page.is_some()),
+                    if past_page.is_some() { &[] } else { &places },
                 );
                 let rest = layout.lines.len().saturating_sub(first);
                 if rest == 0 {
-                    return Ok((first_page.unwrap_or(here), false));
+                    return Ok(Some((first_page.unwrap_or(here), false)));
                 }
-                let (mut fit, mut breaks) =
-                    self.fitting_with_notes((flowed.section, paragraph), layout, first, top)?;
+                let (mut fit, mut breaks) = self.fitting_with_notes(
+                    (flowed.section, paragraph, neighbours.1),
+                    layout,
+                    (first, bare),
+                    top,
+                )?;
                 if let Some(cut) = cut.filter(|&cut| first < cut && first + fit > cut) {
                     (fit, breaks) = (cut - first, true);
                 }
@@ -1979,7 +2103,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         })
                         .and_then(|line| line.pieces.first())
                         .map(item_of)
-                        .filter(|&item| limit.is_none_or(|limit| item < limit));
+                        // Also the guess's own item: a line laid out before may be guessed
+                        // off the page for the room it took there.
+                        .filter(|&item| limit.is_none_or(|bound| item < bound) || limit == guess);
                     if let Some(item) = item {
                         past_page = Some(item);
                         (guess, limit) = (None, Some(item));
@@ -2011,6 +2137,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 wrapping_objects(layout, paragraph, first..first + taken)
                     .any(|(_, item)| item >= limit)
             });
+            // Its floating tables go with its first line: where that stays on the page, as
+            // laid out around them, and one of them does not fit there, they are left in the
+            // text. Where it goes on to the next page, they go with it.
+            let stays = fit == rest || (breaks && fit > 0) || taken > 0;
+            let floating = tables.as_deref().unwrap_or_default();
+            if first == 0
+                && cut.is_none()
+                && stays
+                && self.leave_in_text(flow, index, (floating, &places), bottom)
+            {
+                return Ok(None);
+            }
             if past_page.is_some() {
                 self.fonts.report_once(
                     ReportKind::FeatureUnsupported,
@@ -2037,6 +2175,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     layout,
                     first..first + fit,
                     top,
+                    (tables.take(), std::mem::take(&mut places)),
                 )?;
                 first_page.get_or_insert(here);
                 first += fit;
@@ -2047,7 +2186,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     if ends {
                         self.report_mark_after_break(flowed);
                     }
-                    return Ok((first_page.unwrap_or(here), ends));
+                    return Ok(Some((first_page.unwrap_or(here), ends)));
                 }
                 // A page break inside the paragraph: the rest on the next page.
                 self.new_page(flowed.section, &section)?;
@@ -2076,11 +2215,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 layout,
                 first..first + take,
                 top,
+                (tables.take(), places),
             )?;
             first_page.get_or_insert(here);
             first += take;
             if first == count {
-                return Ok((first_page.unwrap_or(here), false));
+                return Ok(Some((first_page.unwrap_or(here), false)));
             }
             self.new_page(flowed.section, &section)?;
         }
@@ -2092,7 +2232,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// objects of the paragraphs above on the page, and those the paragraph anchors in
     /// these lines, positioned from its top (`float_position`), but for those of its items
     /// from `limit` on, if any, after line `first`, or with `first_too` in line `first` too
-    /// (see `Pager::place`). Its lines before
+    /// (see `Pager::place`), and `tables`, its floating tables. Its lines before
     /// `first` stay as they are. A layout whose lines from `first` on meet none of them, and
     /// went around none or met none past their end (`Line::objects`) where they were placed
     /// before, stays as it is: a document without floating objects that text wraps around
@@ -2109,6 +2249,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         (layout, laid_for): (&mut ParagraphLayout, u32),
         first: usize,
         (top, space, limit, first_too): (f64, f64, Option<usize>, bool),
+        tables: &[TablePlace],
     ) {
         let Some(page) = self.pages.last() else {
             return;
@@ -2134,6 +2275,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // Past the most a page wraps around, the paragraph's own objects are left out. That is
         // reported where the page takes their lines (`put`), not here: lines this lays out
         // again may go on to later pages with their objects (#654).
+        exclusions.extend(
+            tables
+                .iter()
+                .take(MAX_EXCLUSIONS.saturating_sub(exclusions.len()))
+                .map(|table| table.exclusion.clone()),
+        );
         for (index, line) in layout.lines.iter().enumerate().skip(first) {
             // The lines from the one that starts at `limit` on hold no object to go around.
             let after = index > first || first_too;
@@ -2280,7 +2427,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 
     /// Puts `lines` of paragraph `index` on the current page, the first with its top at
-    /// `top`, and with them the footnotes they reference that no page holds yet.
+    /// `top`, and with them the footnotes they reference that no page holds yet, and its
+    /// floating tables with where they go, under its text.
     fn put(
         &mut self,
         index: usize,
@@ -2288,6 +2436,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         layout: &ParagraphLayout,
         lines: Range<usize>,
         top: f64,
+        (tables, places): (Option<Vec<FloatingTable>>, Vec<TablePlace>),
     ) -> Result<()> {
         let Some(page) = self.pages.last() else {
             return Ok(());
@@ -2306,13 +2455,22 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // bar tab reaching through the space after it crosses their separator: a
         // hypothesis until a Word render, as no reference has both.
         self.add_footnotes(
-            (flowed.section, paragraph),
+            (flowed.section, paragraph, neighbours.1),
             layout,
             lines.clone(),
             top + height,
         )?;
         let bottom = self.notes_top()?;
         let mut items = Vec::new();
+        let edges = self.current_page_box();
+        for (table, place) in tables.into_iter().flatten().zip(&places) {
+            let mut drawn = table.drawn.items;
+            tables::shift(&mut drawn, place.at.0, place.at.1);
+            if let Some(edges) = &edges {
+                self.report_past_page_edge(&flowed.location, (place.frame.ends(), &drawn), edges);
+            }
+            items.append(&mut drawn);
+        }
         tables::report_bar(paragraph, &flowed.location, self.fonts);
         let origin = Point {
             x: left,
@@ -2417,15 +2575,28 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         ) + border;
         painting.paint_with_space_before(lines.clone(), origin, space, &mut items);
         let floats = painting.floats;
-        let exclusions = painting
-            .exclusions
-            .map(|(exclusions, _)| exclusions)
-            .unwrap_or_default();
+        let own = painting.exclusions.map(|(exclusions, _)| exclusions);
+        let frames: Vec<TableFrame> = places.iter().map(|place| place.frame).collect();
+        if !frames.is_empty() {
+            let placed = self.pages.last().map(|page| page.tables.clone());
+            let placed = placed.iter().flatten().map(|table| &table.frame);
+            self.report_overlap(&flowed.location, placed.chain(&frames));
+        }
+        let exclusions: Vec<Exclusion> = places
+            .into_iter()
+            .map(|table| table.exclusion)
+            .chain(own.into_iter().flatten())
+            .collect();
         // The lines above the paragraph on its page stay as they were placed, where the band
         // of an object reaches up to them: Word moves them aside or below it
         // (`E-wrap-square` case 08 and `E-wrap-top-bottom` case 02, whose distance above
         // reaches into the line above the paragraph).
-        if !self.page_is_empty()
+        // So does the continuation separator of endnotes, above which nothing is.
+        let continued = self
+            .pages
+            .last()
+            .is_some_and(|page| page.under_separator.is_some());
+        if (!self.page_is_empty() || continued)
             && exclusions
                 .iter()
                 .any(|exclusion| exclusion.top < self.cursor - EPSILON)
@@ -2454,6 +2625,17 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             }
             page.items.extend(items);
             page.floats.extend(floats);
+            let from = page.exclusions.len();
+            page.tables.extend(
+                frames
+                    .into_iter()
+                    .take(room)
+                    .enumerate()
+                    .map(|(at, frame)| PageTable {
+                        exclusion: from + at,
+                        frame,
+                    }),
+            );
             page.exclusions.extend(exclusions.into_iter().take(room));
             page.fragments.push(Fragment {
                 paragraph: index,
@@ -2517,17 +2699,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .map_or_else(PageSetup::default, |section| *section.page());
         let width = self.body()?.width;
         if self.pages.last().is_some_and(|page| {
-            page.exclusions
-                .iter()
-                .any(|exclusion| exclusion.bottom > self.cursor + EPSILON)
+            page.exclusions.iter().enumerate().any(|(at, exclusion)| {
+                exclusion.bottom > self.cursor + EPSILON
+                    && !page.tables.iter().any(|table| table.exclusion == at)
+            })
         }) {
-            self.fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                &flowed.location,
-                "tables do not wrap around floating objects yet: a table that reaches one runs \
-                 over or under it"
-                    .to_owned(),
-            );
+            self.report_table_over_object(&flowed.location);
         }
         // A table that fits its columns to their content measures it once, with the field
         // values of the page it starts on.
@@ -2541,7 +2718,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             values: Some(&values),
             measured: &mut measured,
         };
-        let prepared = Prepared::new(table, labels, width, &flowed.location, &mut context);
+        let prepared = match table.props().position().filter(|_| flowed.floats) {
+            // A floating table laid out in the text for want of room keeps its place across
+            // the page.
+            Some(position) => {
+                let mut prepared =
+                    Prepared::floating(table, labels, width, &flowed.location, &mut context);
+                tables::report_in_text(&flowed.location, self.fonts);
+                self.move_across(&mut prepared, position)?;
+                prepared
+            }
+            None => Prepared::new(table, labels, width, &flowed.location, &mut context),
+        };
+        let edges = prepared.edges();
+        // Where the table starts below the floating tables it would run into.
+        let mut start = f64::NEG_INFINITY;
         let cell_notes = footnotes::has_footnote(self.document, table, 0);
         let count = prepared.band_count();
         let header = prepared.header_bands();
@@ -2569,11 +2760,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let gap = above.map_or(0.0, |above| {
                 paragraph::space_after(self.document, above.props()).0
             });
-            let top = self.cursor + gap;
+            let mut top = (self.cursor + gap).max(start);
             if pieces == 0 {
                 self.keep_notice_room(flow, index, None, gap)?;
             }
-            let room = self.text_bottom()? - top;
+            let mut room = self.text_bottom()? - top;
             let block = if pieces == 0 && header > 0 && !empty {
                 Some(self.lay_out_header(&prepared, &mut repeats, flowed.section))
             } else {
@@ -2604,11 +2795,35 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     header.checked_sub(1).filter(|_| repeated)
                 };
                 prepared.put_under(current, above.and_then(|above| prepared.last_row(above)));
-                // The footnotes its cells reference take room from the piece.
-                let mut piece_room = room;
-                if cell_notes {
-                    (piece_room, notes) =
-                        self.table_room((&prepared, current), (top, room), flags, flowed.section)?;
+                // A table whose start would run into a floating table starts below it, as
+                // those of `contract-usds-agile-task-order` after its floating tables would
+                // (a hypothesis, as no Word render shows one). What the piece would take
+                // tells, so that the band, which may be long, is laid out once.
+                let mut piece_room;
+                let fits = |room: f64| block.is_none_or(|block| block <= room + EPSILON);
+                loop {
+                    // The footnotes its cells reference take room from the piece.
+                    piece_room = room;
+                    if cell_notes {
+                        (piece_room, notes) = self.table_room(
+                            (&prepared, current),
+                            (top, room),
+                            flags,
+                            flowed.section,
+                        )?;
+                    }
+                    let below = (pieces == 0)
+                        .then(|| prepared.trial(current, Some(piece_room), flags))
+                        .flatten()
+                        .and_then(|trial| {
+                            self.floating_table_met((top, top + trial.height), edges)
+                        });
+                    let Some(below) = below else {
+                        break;
+                    };
+                    start = below;
+                    top = below;
+                    room = self.text_bottom()? - top;
                 }
                 let mut context = Context {
                     document: self.document,
@@ -2619,7 +2834,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     measured: &mut measured,
                 };
                 let budget = &mut self.table_budget;
-                prepared.piece(current, (Some(piece_room), budget), flags, &mut context)
+                fits(room)
+                    .then(|| {
+                        prepared.piece(current, (Some(piece_room), budget), flags, &mut context)
+                    })
+                    .flatten()
             };
             let Some(piece) = piece else {
                 let uncut = if prepared.ties_rows(band) {
@@ -2651,6 +2870,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     laid = None;
                 }
                 self.close_table_page(closing.take());
+                // The floating tables it started below are on a page before.
+                start = f64::NEG_INFINITY;
                 repeated = self.next_table_page(
                     (index, flowed.section, &setup),
                     (&prepared, band, header),
@@ -2659,6 +2880,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 )?;
                 continue;
             };
+            // Later pieces, which run over a floating table further down, stay where they
+            // are (a hypothesis).
+            if pieces > 0
+                && self
+                    .floating_table_met((top, top + piece.drawn.height.0), edges)
+                    .is_some()
+            {
+                self.report_table_over_object(&flowed.location);
+            }
             if piece.drawn.height.0 > room + EPSILON {
                 self.fonts.report_once(
                     ReportKind::Overflow,
@@ -2692,7 +2922,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 0.0
             };
             let end = top + piece.drawn.height.0 + below;
-            self.put_band(index, pieces, piece.drawn, top, false);
+            let drawn = (piece.drawn, prepared.positioned());
+            self.put_band(index, pieces, drawn, top, false);
             self.put_footnotes(notes, flowed.section, end)?;
             pieces += 1;
             repeated = false;
@@ -2705,6 +2936,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 laid = None;
             } else {
                 closing = None;
+                // The floating tables it started below are on a page before.
+                start = f64::NEG_INFINITY;
                 repeated = self.next_table_page(
                     (index, flowed.section, &setup),
                     (&prepared, band, header),
@@ -2721,6 +2954,17 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             pieces,
             repeats.too_tall,
         )))
+    }
+
+    /// Reports, once, that a table of the text runs over a floating object.
+    fn report_table_over_object(&mut self, location: &Location) {
+        self.fonts.report_once(
+            ReportKind::FeatureUnsupported,
+            location,
+            "tables do not wrap around floating objects yet: a table that reaches one runs \
+             over or under it"
+                .to_owned(),
+        );
     }
 
     /// Draws `closing`, the line below a table's last piece on the page, under it.
@@ -2911,6 +3155,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
         }
         for drawn in bands {
+            let drawn = (drawn, prepared.positioned());
             self.put_band(index, *pieces, drawn, self.cursor, true);
             *pieces += 1;
         }
@@ -2953,12 +3198,27 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
 
     /// Puts piece `piece` of table `index`, `drawn`, on the current page with its top at
     /// `top`; `repeated` when it is header rows repeated.
-    fn put_band(&mut self, index: usize, piece: usize, drawn: Drawn, top: f64, repeated: bool) {
-        let Some(page) = self.pages.last_mut() else {
+    fn put_band(
+        &mut self,
+        index: usize,
+        piece: usize,
+        (drawn, positioned): (Drawn, Option<&Location>),
+        top: f64,
+        repeated: bool,
+    ) {
+        let edges = self.current_page_box();
+        let Some(left) = self.pages.last().map(|page| page.body.left.0) else {
             return;
         };
         let mut items = drawn.items;
-        tables::shift(&mut items, page.body.left.0, top);
+        tables::shift(&mut items, left, top);
+        if let (Some(location), Some(edges)) = (positioned, edges) {
+            let ends = (top, top + drawn.height.0);
+            self.report_past_page_edge(location, (ends, &items), &edges);
+        }
+        let Some(page) = self.pages.last_mut() else {
+            return;
+        };
         page.items.extend(items);
         page.fragments.push(Fragment {
             paragraph: index,
@@ -3033,6 +3293,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut body = body(setup);
         let mut items = Vec::new();
         let mut floats = Vec::new();
+        let mut frame_tables = Vec::new();
         let mut below = setup.size().height().0;
         if !blank {
             self.report_margins(section, setup, number);
@@ -3123,33 +3384,40 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             }
             let page = page_box(setup, number);
-            self.paint_frame(
+            let mut tables = self.paint_frame(
                 &header,
                 Point {
                     x: body.left,
                     y: Pt(header_top),
                 },
                 (&mut items, &mut floats),
-                (page, header_cut),
+                (page, body.width, header_cut),
             );
             let footer_top = footer_bottom - footer_cut.map_or(footer.height, |cut| cut.bottom);
-            let of_header = floats.len();
-            self.paint_frame(
+            let (of_header, tables_of_header) = (floats.len(), tables.len());
+            tables.extend(self.paint_frame(
                 &footer,
                 Point {
                     x: body.left,
                     y: Pt(footer_top),
                 },
                 (&mut items, &mut floats),
-                (page, footer_cut),
-            );
+                (page, body.width, footer_cut),
+            ));
             if !footer.parts.is_empty() {
                 below = floats
                     .iter()
                     .skip(of_header)
                     .filter(|float| float.bottom > body.bottom)
                     .fold(below.min(footer_top), |below, float| below.min(float.top.0));
+                // A floating table of the footer counts as its floating objects do.
+                below = tables
+                    .iter()
+                    .skip(tables_of_header)
+                    .filter(|table| table.band.bottom > body.bottom.0)
+                    .fold(below, |below, table| below.min(table.band.top));
             }
+            frame_tables.extend(float_tables::in_body(tables, &body));
         }
         // The header's and footer's floating objects are stacked at once with them: nothing
         // adds to their layer.
@@ -3165,9 +3433,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             items,
             floats: Vec::new(),
             exclusions: Vec::new(),
+            tables: Vec::new(),
+            frame_tables,
             blank,
             footer_top: Pt(below),
             under_separator: None,
+            notice_bottom: None,
         });
         self.footnotes.push(PageNotes::default());
         if !blank {
@@ -3235,6 +3506,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             }
             self.taken += 1;
+            let text = page.fragments.iter().map(|fragment| {
+                let top = fragment.top.0;
+                (top, top + fragment.height.0)
+            });
+            if let Some(reach) = text.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) {
+                self.report_over_frame_tables(&page, reach);
+            }
             // Its footnotes, now that nothing can add to them; their layouts are not needed
             // again.
             if let Some(notes) = notes.next() {
@@ -3476,7 +3754,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         for (index, (part, _)) in candidates.parts.iter().enumerate() {
             // The space between it and the part before, or before the first: a part that
             // would start past the page's height is not laid out, nor any after it.
-            let gap = stack_space(document, before, part);
+            let gap = if part.floats {
+                0.0
+            } else {
+                stack_space(document, before, part)
+            };
             if taken + gap >= page_height.0 {
                 self.report_cut(&candidates.location);
                 break;
@@ -3495,27 +3777,43 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             };
             taken += gap + laid.height();
-            before = Some(part);
+            if !part.floats {
+                before = Some(part);
+            }
             kept.push((index, laid));
         }
-        let mut parts = Vec::new();
+        let part_at = |index: usize| candidates.parts.get(index).map(|(part, _)| part);
+        // A floating table goes with the paragraph after it, its anchor.
+        let anchored = |(index, _): &(usize, _)| part_at(*index).is_some_and(|part| !part.floats);
+        kept.truncate(kept.iter().rposition(anchored).map_or(0, |last| last + 1));
+        // The part below each, past the floating tables, which take no room.
+        let mut nexts = vec![None; kept.len()];
+        let mut next = None;
+        for (slot, (index, _)) in nexts.iter_mut().zip(&kept).rev() {
+            *slot = next;
+            next = part_at(*index).filter(|part| !part.floats).or(next);
+        }
+        let mut parts: Vec<(usize, Rc<FramePart>, f64)> = Vec::new();
         let mut height = 0.0;
         let mut above: Option<&Flowed<'d>> = None;
-        let nexts: Vec<Option<usize>> = kept
-            .iter()
-            .skip(1)
-            .map(|(index, _)| Some(*index))
-            .chain([None])
-            .collect();
-        for ((index, laid), next) in kept.into_iter().zip(nexts) {
-            let Some((part, _)) = candidates.parts.get(index) else {
+        // The first of the floating tables whose anchor comes next.
+        let mut floating = 0;
+        for ((index, laid), below) in kept.into_iter().zip(nexts) {
+            let Some(part) = part_at(index) else {
                 continue;
             };
-            let below = next
-                .and_then(|next| candidates.parts.get(next))
-                .map(|(below, _)| below);
+            if part.floats {
+                parts.push((index, laid, 0.0));
+                continue;
+            }
             let (top_border, bottom_border, _) = stack_borders(above, part, below);
-            height += stack_space(document, above, part);
+            let gap = stack_space(document, above, part);
+            let anchor = height + gap - paragraph_space(document, above, part, gap);
+            for (_, _, top) in parts.iter_mut().skip(floating) {
+                *top = anchor;
+            }
+            floating = parts.len() + 1;
+            height += gap;
             height += top_border.map_or(0.0, paragraph::border_room);
             let top = height;
             height += laid.height() + bottom_border.map_or(0.0, paragraph::border_room);
@@ -3541,11 +3839,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// limit: Word drew only the first line of exact 400 pt of a header and a footer, and
     /// only the first row of exact 400 pt of a table there (`E-header-cut-first-line.docx`),
     /// and the whole first line of a picture 400 pt tall (`E-header-cut-first-picture.docx`).
+    /// A floating table takes no room in it and is drawn whole where a line of the paragraph
+    /// it is anchored to is: a hypothesis, as no reference cuts a header with one.
     fn frame_cut(&mut self, parts: &[(usize, Rc<FramePart>, f64)], limit: f64) -> Option<FrameCut> {
         self.frames_cut += 1;
         let mut bottom = 0.0;
-        for (whole, (_, laid, top)) in parts.iter().enumerate() {
-            let first = whole == 0;
+        let mut first = true;
+        // The first of the floating tables anchored to the part, which go with it.
+        let mut floating = None;
+        for (at, (_, laid, top)) in parts.iter().enumerate() {
+            if matches!(laid.as_ref(), FramePart::Floating(..)) {
+                floating.get_or_insert(at);
+                continue;
+            }
+            let anchored = floating.take().unwrap_or(at);
             match laid.as_ref() {
                 FramePart::Paragraph(layout, _) => {
                     let mut end = *top;
@@ -3562,7 +3869,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             bottom = end;
                         }
                         return Some(FrameCut {
-                            whole,
+                            whole: if lines > 0 { at } else { anchored },
                             lines,
                             bottom,
                         });
@@ -3592,14 +3899,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     }
                     if bands < ends.len() {
                         return Some(FrameCut {
-                            whole,
+                            whole: at,
                             lines: bands,
                             bottom: end,
                         });
                     }
                     bottom = top + drawn.height.0;
                 }
+                FramePart::Floating(..) => {}
             }
+            first = false;
         }
         None
     }
@@ -3626,6 +3935,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     values: Some(values),
                     measured: &mut measured,
                 };
+                if part.floats {
+                    let prepared =
+                        Prepared::floating(table, labels, width, &part.location, &mut context);
+                    let (drawn, _) = prepared.whole(&mut context);
+                    return FramePart::Floating(drawn, prepared.edges());
+                }
                 let prepared = Prepared::new(table, labels, width, &part.location, &mut context);
                 let (drawn, ends) = prepared.whole(&mut context);
                 FramePart::Table(drawn, ends)
@@ -3633,17 +3948,26 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
     }
 
-    /// Adds to `items` what `frame` draws, its top left corner at `origin`, down to where
-    /// `cut` ends it, and as far as the budget of what frames draw goes: a part that would
-    /// take more than is left is not drawn, nor is anything of a frame after it. A
+    /// Adds to `items` what `frame` draws, its top left corner at `origin` and `width` wide,
+    /// down to where `cut` ends it, and as far as the budget of what frames draw goes: a
+    /// part that would take more than is left is not drawn, nor is anything of a frame after
+    /// it. A
     /// paragraph costs what it draws, or the pieces painting walks where those are more.
+    /// Returns the floating tables it draws.
     fn paint_frame(
         &mut self,
         frame: &Frame<'d>,
         origin: Point,
         (items, floats): (&mut Vec<DisplayItem>, &mut Vec<Float>),
-        (page, cut): (PageBox, Option<FrameCut>),
-    ) {
+        (page, width, cut): (PageBox, Pt, Option<FrameCut>),
+    ) -> Vec<FrameTable> {
+        // From where to where what is drawn in the frame reaches, its floating objects left
+        // out.
+        let mut reach: Option<(f64, f64)> = None;
+        let mut tables: Vec<FrameTable> = Vec::new();
+        let mut frames: Vec<TableFrame> = Vec::new();
+        // The part above, past floating tables.
+        let mut above_part: Option<&Flowed<'d>> = None;
         for (at_part, (index, laid, top)) in frame.parts.iter().enumerate() {
             // The lines of a paragraph, or the bands of a table, drawn: all, or the first of
             // the one the cut crosses.
@@ -3657,15 +3981,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let Some((part, _)) = frame.candidates.parts.get(*index) else {
                 continue;
             };
-            // The paragraph above it, for the space laid out between them.
-            let above = at_part
-                .checked_sub(1)
-                .and_then(|at| frame.parts.get(at))
-                .and_then(|(above, _, _)| frame.candidates.parts.get(*above))
-                .and_then(|(above, _)| above.paragraph());
             let walked = match laid.as_ref() {
                 FramePart::Paragraph(_, walked) => *walked,
-                FramePart::Table(..) => 0,
+                FramePart::Table(..) | FramePart::Floating(..) => 0,
             };
             if self.frame_budget > 0 {
                 let start = items.len();
@@ -3680,14 +3998,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         tables::report_bar(paragraph, &part.location, self.fonts);
                         // Its borders, as the frame keeps room for them: the bottom one only
                         // where all its lines are drawn (#597).
-                        let part_at = |at: Option<usize>| {
-                            at.and_then(|at| frame.parts.get(at))
-                                .and_then(|(index, _, _)| frame.candidates.parts.get(*index))
-                                .map(|(part, _)| part)
-                        };
-                        let above_part = part_at(at_part.checked_sub(1));
+                        let below = frame
+                            .parts
+                            .iter()
+                            .skip(at_part + 1)
+                            .filter_map(|(index, _, _)| frame.candidates.parts.get(*index))
+                            .map(|(part, _)| part)
+                            .find(|part| !part.floats);
                         let (top_border, bottom_border, shares_above) =
-                            stack_borders(above_part, part, part_at(Some(at_part + 1)));
+                            stack_borders(above_part, part, below);
                         let bottom_border = bottom_border.filter(|_| drawn_lines.is_none());
                         let gap = stack_space(self.document, above_part, part);
                         let joined = if shares_above { gap } else { 0.0 };
@@ -3707,8 +4026,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             bar_reach: (0.0, 0.0),
                         };
                         let lines = 0..drawn_lines.unwrap_or(layout.lines.len());
-                        let above = above.map(Paragraph::props);
                         let border = top_border.map_or(0.0, paragraph::border_room);
+                        let above = above_part.and_then(Flowed::paragraph).map(Paragraph::props);
                         let space =
                             space_laid_above(self.document, above, paragraph.props(), gap) + border;
                         let gap = painting.paint_shading(
@@ -3755,9 +4074,50 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             None => drawn.items.clone(),
                         };
                         tables::shift(&mut table, at.x.0, at.y.0);
+                        if matches!(&part.content, Content::Table(table, _) if tables::positioned(table, 0))
+                        {
+                            let bottom = last
+                                .map_or(drawn.height.0, |last| last.bottom + last.closing.height.0);
+                            let ends = (at.y.0, at.y.0 + bottom);
+                            self.report_past_page_edge(&part.location, (ends, &table), &page);
+                        }
                         items.extend(table);
                     }
+                    (FramePart::Floating(drawn, edges), _) => {
+                        let position = match &part.content {
+                            Content::Table(table, _) => table.props().position(),
+                            Content::Paragraph(..) => None,
+                        };
+                        let position = position.copied().unwrap_or_default();
+                        let (left, right) = *edges;
+                        let height = drawn.height.0;
+                        let (x, y) =
+                            table_position(&position, &page, (left, right, height), at.y.0);
+                        let mut table = drawn.items.clone();
+                        tables::shift(&mut table, x, y);
+                        let at = TableFrame::new(&position, (x, y), (left, right), height);
+                        self.report_past_page_edge(&part.location, (at.ends(), &table), &page);
+                        items.extend(table);
+                        frames.push(at);
+                        tables.push(FrameTable {
+                            location: part.location.clone(),
+                            band: Exclusion::around_table(
+                                (x + left, x + right),
+                                (y, y + height),
+                                position.distances(),
+                            ),
+                        });
+                    }
                     (FramePart::Paragraph(..), None) => {}
+                }
+                if !part.floats {
+                    above_part = Some(part);
+                    if items.len() > start {
+                        let end = at.y.0 + laid.height();
+                        reach = Some(reach.map_or((at.y.0, end), |(top, bottom): (f64, f64)| {
+                            (top.min(at.y.0), bottom.max(end))
+                        }));
+                    }
                 }
                 let cost: usize = items
                     .iter()
@@ -3777,6 +4137,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             self.report_frames_left_out();
             break;
         }
+        if let Some(first) = tables.first() {
+            self.report_overlap(&first.location, frames.iter());
+        }
+        let across = (origin.x.0, origin.x.0 + width.0);
+        let beside =
+            reach.and_then(|down| tables.iter().find(|table| table.reaches_into(across, down)));
+        if let Some(table) = beside {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &table.location,
+                display::NOT_AROUND_FRAME_FLOATS.to_owned(),
+            );
+        }
+        tables
     }
 
     /// Reports, once, that headers and footers are left out past what they may draw or lay
@@ -3854,6 +4228,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             page.fragments.truncate(checkpoint.fragments);
             page.floats.truncate(checkpoint.floats);
             page.exclusions.truncate(checkpoint.exclusions);
+            page.tables
+                .retain(|table| table.exclusion < checkpoint.exclusions);
         }
         if let Some(notes) = self.footnotes.last_mut() {
             for note in notes.truncate(checkpoint.notes) {
@@ -15604,11 +15980,10 @@ mod tests {
         use crate::ir::NotePosition;
         // A line (20 to 40), then a line (40 to 60) referencing a note of nine lines and one
         // of one line, then another line of its paragraph, without widow control, and a
-        // paragraph of one line. Below the line, five lines of the first note would fit
-        // under the separator; the paragraph's next line (60 to 80) takes the room of one
-        // of them, and four fill the page under it. The next paragraph goes to the next
-        // page, with the five other lines of the note under the continuation separator, then
-        // the second note.
+        // paragraph of one line. Below the line, five lines of the first note fit under the
+        // separator and fill the page. The paragraph's next line and the next paragraph go
+        // to the next page, with the four other lines of the note under the continuation
+        // separator, then the second note.
         let document = with_notes(
             setup(),
             NotePosition::PageBottom,
@@ -15631,13 +16006,13 @@ mod tests {
         let (pages, messages) = noted_pages(&document);
         let note =
             |from: f64, count: u32| (0..count).map(move |n| at("N", from + 20.0 * f64::from(n)));
-        let mut first = vec![at("A", 36.0), at("A1", 56.0), at("2", 56.0), at("A", 76.0)];
-        first.push(at("1", raised(116.0)));
-        first.extend(note(116.0, 4));
-        let mut second = vec![at("A", 36.0)];
-        second.extend(note(76.0, 5));
+        let mut first = vec![at("A", 36.0), at("A1", 56.0), at("2", 56.0)];
+        first.push(at("1", raised(96.0)));
+        first.extend(note(96.0, 5));
+        let mut second = vec![at("A", 36.0), at("A", 56.0)];
+        second.extend(note(96.0, 4));
         second.extend([at("2", raised(176.0)), at("N", 176.0)]);
-        assert_eq!(pages, [(vec![93.75], first), (vec![53.75], second)]);
+        assert_eq!(pages, [(vec![73.75], first), (vec![73.75], second)]);
         assert!(
             !messages.iter().any(|m| m.contains("footnote")),
             "{messages:?}"
@@ -15649,9 +16024,8 @@ mod tests {
         use crate::ir::NotePosition;
         // Five lines (20 to 120), then a line (120 to 140) referencing a note of three lines,
         // which leaves room for the separator and one line of the note: with widow control
-        // the note is not cut there, without it is. Word 2013 and later then move the line
-        // to the next page with the note; Word 2010 keeps the line, and puts the whole note
-        // on the next page under the continuation separator, as long as the column.
+        // the note is not cut there, without it is. The line then goes to the next page with
+        // the note, in every mode (`E-footnote-no-room.docx` and `-14`, cases 02 and 04).
         let document = |mode: CompatMode, widow: bool, filler: usize| {
             with_notes_in(
                 mode,
@@ -15699,6 +16073,7 @@ mod tests {
             moved,
             [(vec![], filler().collect()), (vec![113.75], second)]
         );
+        assert_eq!(lay(CompatMode::Word2010, true), moved);
         let cut = lay(CompatMode::Word2013, false);
         let mut first: Vec<_> = filler().collect();
         first.extend([at("A1", 136.0), at("1", raised(176.0)), at("N", 176.0)]);
@@ -15709,10 +16084,6 @@ mod tests {
                 (vec![133.75], vec![at("N", 156.0), at("N", 176.0)])
             ]
         );
-        let deferred = lay(CompatMode::Word2010, true);
-        let mut kept: Vec<_> = filler().collect();
-        kept.push(at("A1", 136.0));
-        assert_eq!(deferred, [(vec![], kept), (vec![113.75], whole.to_vec())]);
         // Without widow control Word 2010 cuts it too.
         assert_eq!(lay(CompatMode::Word2010, false), cut);
         // Where each page's separator ends: the continuation separator above the notes
@@ -15735,7 +16106,7 @@ mod tests {
         };
         assert_eq!(
             ends(&document(CompatMode::Word2010, true, 5)),
-            [vec![], vec![280.0]]
+            [vec![], vec![164.0]]
         );
         assert_eq!(
             ends(&document(CompatMode::Word2010, false, 5)),
@@ -15807,8 +16178,9 @@ mod tests {
         use crate::ir::NotePosition;
         // Three lines (20 to 80), then a line (80 to 100) referencing a note of four lines
         // with widow control: of the three that fit below the line, two stay, leaving 20 pt
-        // above the notes (100 to 120). The next line of the paragraph goes there; the
-        // paragraph after it, or a table, goes to the next page.
+        // above the notes (100 to 120). They stay empty: the next line of the paragraph,
+        // which has no widow control, goes to the next page, as does the paragraph after it,
+        // or a table (`E-footnote-cut-lines.docx` and `-14`).
         let lay = |after: usize, next: fn(RunStyleId) -> Vec<Block>| {
             let document = with_notes(
                 setup(),
@@ -15852,13 +16224,7 @@ mod tests {
             expected
         );
         assert_eq!(lay(0, |style| vec![table_of(style, 1, false)]), expected);
-        let [(separators, mut first), (_, mut second)] = expected;
-        first.insert(4, at("A", 116.0));
-        second.remove(0);
-        assert_eq!(
-            lay(1, |_| Vec::new()),
-            [(separators.clone(), first), (separators, second)]
-        );
+        assert_eq!(lay(1, |_| Vec::new()), expected);
     }
 
     #[test]
@@ -16432,16 +16798,16 @@ mod tests {
     }
 
     #[test]
-    fn the_lines_after_a_cut_in_its_paragraph_stay_as_far_as_the_cut_gives_way() {
+    fn a_page_takes_no_line_after_the_block_of_a_note_it_cuts() {
         use crate::ir::NotePosition;
         // A line (20 to 40), then a paragraph without widow control of three lines: the
         // second (60 to 80) references a note of nine lines, the third (80 to 100) one of one
         // line, then a paragraph of one line. Under the second line four lines of the note
-        // would fit; the third line takes the room of one of them, and its own note cannot
-        // start under the three left. Word 2010 keeps the line and puts its note wholly on
-        // the next page, as Word's render of `form-ec-state-aid-notification-el` does on its
-        // page 14; Word 2013 and later move the line, as one whose note cannot start.
-        let lay = |mode: CompatMode| {
+        // fit; the third line goes to the next page with its note, in every mode. With widow
+        // control the three lines are one block, whose notes go under the third: three lines
+        // of the first note fit there, and the second goes wholly to the next page (page 14
+        // of `business/form-ec-state-aid-notification-el`; the Word sweep's family 5, #727).
+        let lay = |mode: CompatMode, widow: bool| {
             let document = with_notes_in(
                 mode,
                 setup(),
@@ -16451,7 +16817,7 @@ mod tests {
                     let long = footnote(document, (style, mark), 9, spacing(0.0, 0.0));
                     let short = footnote(document, (style, mark), 1, spacing(0.0, 0.0));
                     let paragraph = Paragraph::new(style)
-                        .with_props(spacing(0.0, 0.0).with_widow_control(false))
+                        .with_props(spacing(0.0, 0.0).with_widow_control(widow))
                         .with_inlines([
                             Inline::text("A", style),
                             Inline::line_break(BreakClear::None, style),
@@ -16477,25 +16843,26 @@ mod tests {
         first.extend(note(136.0, 3));
         let mut second: Vec<_> = note(56.0, 6).collect();
         second.extend([at("2", raised(176.0)), at("N", 176.0)]);
-        let kept = lay(CompatMode::Word2010);
-        assert_eq!(
-            kept,
-            [
-                (vec![113.75], first),
-                (vec![33.75], second),
-                (vec![], vec![at("A", 36.0)])
-            ]
-        );
-        let moved = lay(CompatMode::Word2013);
-        assert_eq!(
-            moved[0]
-                .1
-                .iter()
-                .filter(|(t, _)| t.starts_with('C'))
-                .count(),
-            0
-        );
-        assert_eq!(moved[1].1.first(), Some(&at("C2", 36.0)));
+        let block = [
+            (vec![113.75], first),
+            (vec![33.75], second),
+            (vec![], vec![at("A", 36.0)]),
+        ];
+        let mut first = vec![at("A", 36.0), at("A", 56.0), at("B1", 76.0)];
+        first.push(at("1", raised(116.0)));
+        first.extend(note(116.0, 4));
+        let mut second = vec![at("C2", 36.0)];
+        second.extend(note(76.0, 5));
+        second.extend([at("2", raised(176.0)), at("N", 176.0)]);
+        let lines = [
+            (vec![93.75], first),
+            (vec![53.75], second),
+            (vec![], vec![at("A", 36.0)]),
+        ];
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
+            assert_eq!(lay(mode, true), block, "{mode:?}");
+            assert_eq!(lay(mode, false), lines, "{mode:?}");
+        }
     }
 
     #[test]
@@ -16794,14 +17161,13 @@ mod tests {
     }
 
     #[test]
-    fn a_later_line_of_the_paragraph_does_not_cut_a_footnote_below_what_widow_control_keeps() {
+    fn the_line_after_a_cut_note_s_goes_to_the_next_page_though_it_fits_above_the_cut() {
         use crate::ir::NotePosition;
         // Two lines (20 to 60), then a paragraph without widow control of four lines, the
         // second (80 to 100) referencing a note of four lines with widow control: two lines
-        // of the note stay below it, and still below the third line (100 to 120); under the
-        // fourth only one would, which widow control does not allow, so the fourth goes to
-        // the next page. So in Word 2010 too: the note it cuts does not go wholly to the
-        // next page for a later line.
+        // of the note stay below it, and would below the third line (100 to 120) too, which
+        // goes to the next page all the same, in every mode (the Word sweep's family 5,
+        // #727).
         for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             let document = with_notes_in(
                 mode,
@@ -16827,7 +17193,6 @@ mod tests {
                 .collect();
             first.extend([
                 at("A1", 96.0),
-                at("A", 116.0),
                 at("1", raised(156.0)),
                 at("N", 156.0),
                 at("N", 176.0),
@@ -16838,7 +17203,7 @@ mod tests {
                     (vec![133.75], first),
                     (
                         vec![133.75],
-                        vec![at("A", 36.0), at("N", 156.0), at("N", 176.0)]
+                        vec![at("A", 36.0), at("A", 56.0), at("N", 156.0), at("N", 176.0)]
                     ),
                 ],
                 "{mode:?}"
@@ -16847,13 +17212,12 @@ mod tests {
     }
 
     #[test]
-    fn a_later_line_cuts_again_the_note_it_cut_under_the_notes_before_it_from_its_start() {
+    fn the_notes_of_a_block_go_under_its_last_line() {
         use crate::ir::NotePosition;
-        // A paragraph of seven lines (20 to 160) without widow control, the first
-        // referencing a note of nine lines, without widow control, after a note of one line,
-        // or, alone, with 10 pt before it. Under each later line the long note is cut again
-        // under the short one, or with its space before: after the fifth line one line of it
-        // is left, and the sixth goes to the next page.
+        // A paragraph of five lines (20 to 120) kept together, the first referencing a note
+        // of nine lines, without widow control, after a note of one line, or, alone, with
+        // 10 pt before it. Under the first line more of the long note would fit; under the
+        // fifth, which ends the paragraph's only block, one line of it does.
         let lay = |short: bool| {
             let document = with_notes(
                 setup(),
@@ -16869,9 +17233,9 @@ mod tests {
                     notes.push(footnote(document, (style, mark), 9, props));
                     vec![referencing(
                         style,
-                        (0, 6),
+                        (0, 4),
                         &notes,
-                        spacing(0.0, 0.0).with_widow_control(false),
+                        spacing(0.0, 0.0).with_keep_lines(true),
                     )]
                 },
             );
@@ -16899,55 +17263,132 @@ mod tests {
     }
 
     #[test]
-    fn the_lines_after_a_note_that_goes_on_wholly_fill_the_page_in_word_2010() {
+    fn a_paragraph_kept_together_goes_by_its_lines_only_on_a_page_that_holds_nothing_else() {
         use crate::ir::NotePosition;
-        // Word 2010: four lines (20 to 100), then a paragraph without widow control of four
-        // lines (100 to 180), the first referencing a note of three lines with widow
-        // control, which cannot start below it, the second a note of one line. Both notes go
-        // wholly to page 2, and the paragraph's lines fill page 1.
-        let document = with_notes_in(
-            CompatMode::Word2010,
-            setup(),
-            NotePosition::PageBottom,
-            Inline::separator,
-            |document, style, mark| {
-                let long = footnote(document, (style, mark), 3, spacing(0.0, 0.0));
-                let short = footnote(document, (style, mark), 1, spacing(0.0, 0.0));
-                let paragraph = Paragraph::new(style)
-                    .with_props(spacing(0.0, 0.0).with_widow_control(false))
-                    .with_inlines([
-                        Inline::text("B", style),
-                        Inline::note_reference(long, false, style),
-                        Inline::line_break(BreakClear::None, style),
-                        Inline::text("C", style),
-                        Inline::note_reference(short, false, style),
-                        Inline::line_break(BreakClear::None, style),
-                        Inline::text("D", style),
-                        Inline::line_break(BreakClear::None, style),
-                        Inline::text("E", style),
-                    ]);
-                vec![lines(style, 4, spacing(0.0, 0.0)), paragraph.into()]
-            },
-        );
-        let (pages, _) = noted_pages(&document);
-        let mut first: Vec<_> = (0..4)
-            .map(|n| at("A", 36.0 + 20.0 * f64::from(n)))
-            .collect();
-        first.extend([
-            at("B1", 116.0),
-            at("C2", 136.0),
-            at("D", 156.0),
-            at("E", 176.0),
-        ]);
-        let second = vec![
-            at("1", raised(116.0)),
-            at("N", 116.0),
-            at("N", 136.0),
-            at("N", 156.0),
-            at("2", raised(176.0)),
-            at("N", 176.0),
-        ];
-        assert_eq!(pages, [(vec![], first), (vec![93.75], second)]);
+        // Three lines kept together with 10 pt after them, the first referencing a note of
+        // three lines, which is not cut: with the separator 140 pt, and the space after goes
+        // under the last line, as the paragraph is one block. Under a line of text it leaves
+        // the page to the next, though its lines, one by one, would fit with the note. Of
+        // five lines, which with the note are longer than a page, the first four go on the
+        // page they come to.
+        let lay = |above: bool, count: usize| {
+            let document = with_notes(
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let note = footnote(document, (style, mark), 3, spacing(0.0, 0.0));
+                    let mut blocks = Vec::new();
+                    if above {
+                        blocks.push(lines(style, 1, spacing(0.0, 0.0)));
+                    }
+                    let props = spacing(0.0, 10.0)
+                        .with_keep_lines(true)
+                        .with_widow_control(false);
+                    blocks.push(referencing(style, (0, count - 1), &[note], props));
+                    blocks
+                },
+            );
+            let (pages, _) = noted_pages(&document);
+            (texts_and_notes(&pages, 0), texts_and_notes(&pages, 1))
+        };
+        assert_eq!(lay(true, 3), ((1, 0), (3, 3)));
+        assert_eq!(lay(false, 3), ((3, 3), (0, 0)));
+        assert_eq!(lay(false, 5), ((4, 3), (1, 0)));
+    }
+
+    #[test]
+    fn before_word_2013_the_first_block_stays_whole_on_a_page_that_holds_nothing_else() {
+        use crate::ir::NotePosition;
+        // A paragraph of four lines with widow control, the first referencing a note of one
+        // line of 150 pt, which cannot start under it on any page. No render shows what Word
+        // does there; the layout keeps the first block, two lines, in the older modes as on a
+        // page that holds a note, and from Word 2013 on the one line a page takes at least.
+        let lay = |mode: CompatMode| {
+            let document = with_notes_in(
+                mode,
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let tall = ParagraphProps::default()
+                        .with_spacing(Spacing::default().with_line(LineSpacing::Exact(Pt(150.0))));
+                    let note = footnote(document, (style, mark), 1, tall);
+                    vec![referencing(style, (0, 3), &[note], spacing(0.0, 0.0))]
+                },
+            );
+            texts_and_notes(&noted_pages(&document).0, 0)
+        };
+        assert_eq!(lay(CompatMode::Word2010), (2, 0));
+        assert_eq!(lay(CompatMode::Word2013), (1, 0));
+    }
+
+    #[test]
+    fn before_word_2013_the_first_block_of_a_paragraph_stays_without_its_note_on_a_page_with_notes()
+    {
+        use crate::ir::NotePosition;
+        // A line (20 to 40) referencing a note of one line where `held`, whose 40 pt with the
+        // separator leave the text 120 pt, or none; as many lines as leave 40 pt above the
+        // notes' room; and a paragraph of five lines without widow control, line `at`
+        // referencing a note of three lines, which cannot start under it. Before Word 2013
+        // the page keeps the paragraph's first line, and no more of it, where it holds a
+        // note already: its own note goes wholly to the next page, under the continuation
+        // separator, as long as the column (note 21 of
+        // `business/form-ec-state-aid-notification-de`, note 27 of `-el`). A later line goes
+        // with its note, as does the first on a page without notes, or from Word 2013 on
+        // (the Word sweep's family 5, #727). With widow control the first two lines are the
+        // block, the third is in the next.
+        let lay = |mode: CompatMode, held: bool, at: usize, widow: bool| {
+            let document = with_notes_in(
+                mode,
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let before = footnote(document, (style, mark), 1, spacing(0.0, 0.0));
+                    let note = footnote(document, (style, mark), 3, spacing(0.0, 0.0));
+                    let before: &[_] = if held { &[before] } else { &[] };
+                    vec![
+                        referencing(style, (0, 0), before, spacing(0.0, 0.0)),
+                        lines(style, if held { 3 } else { 5 }, spacing(0.0, 0.0)),
+                        referencing(
+                            style,
+                            (at - 1, 5 - at),
+                            &[note],
+                            spacing(0.0, 0.0).with_widow_control(widow),
+                        ),
+                    ]
+                },
+            );
+            let (pages, _) = noted_pages(&document);
+            (
+                texts_and_notes(&pages, 0),
+                texts_and_notes(&pages, 1),
+                pages,
+            )
+        };
+        let older = CompatMode::Word2010;
+        let (first, second, pages) = lay(older, true, 1, false);
+        assert_eq!((first, second), ((5, 1), (4, 3)), "{pages:?}");
+        assert_eq!(pages[0].1.get(4), Some(&at("A2", 116.0)));
+        for (case, mode, held, line, widow, expected) in [
+            ("the second line", older, true, 2, false, ((5, 1), (4, 3))),
+            ("the block of two", older, true, 2, true, ((6, 1), (3, 3))),
+            ("its first line", older, true, 1, true, ((6, 1), (3, 3))),
+            ("the next block", older, true, 3, true, ((6, 1), (3, 3))),
+            ("no note yet", older, false, 1, false, ((6, 0), (4, 3))),
+            (
+                "Word 2013",
+                CompatMode::Word2013,
+                true,
+                1,
+                false,
+                ((4, 1), (4, 3)),
+            ),
+        ] {
+            let (first, second, pages) = lay(mode, held, line, widow);
+            assert_eq!((first, second), expected, "{case}: {pages:?}");
+        }
     }
 
     #[test]
@@ -17004,17 +17445,17 @@ mod tests {
     }
 
     #[test]
-    fn footnotes_beneath_the_text_stay_in_the_body_under_the_room_multiple_spacing_adds() {
+    fn footnotes_beneath_the_text_go_under_the_room_multiple_spacing_adds() {
         use crate::ir::NotePosition;
         // As in `the_room_multiple_spacing_adds_reaches_over_the_notes_only_before_word_2013`,
         // with the notes beneath the text: a line referencing a note of one line (20 to 40),
         // an exact line of 53 pt, and two lines spaced 3 lines, whose second's text ends 1 pt
         // above the notes' room (140 to 180) while its spacing's room reaches 22 pt over it.
-        // Word 2010 keeps the line, and the notes end at the bottom of the body under it,
-        // the room reaching over them, not past the body (#753); Word 2013 and later move the
-        // line, and the notes follow the room of the first spaced line (93 to 127.5). With
-        // 10 pt after the note and the exact line 10 pt shorter, the same 10 pt higher, the
-        // notes' room ending with that space at the bottom of the body.
+        // Word 2010 keeps the line, and the notes go under all of its room (to 162), past
+        // the bottom of the body, as Word's render of `E-line-multiple-foot-beneath-14.docx`
+        // shows (cases 05 and 07, #753); Word 2013 and later move the line, and the notes
+        // follow the room of the first spaced line (93 to 127.5). With 10 pt after the note
+        // and the exact line 10 pt shorter, the same 10 pt higher.
         let exact = |height: f64| {
             ParagraphProps::default()
                 .with_spacing(Spacing::default().with_line(LineSpacing::Exact(Pt(height))))
@@ -17058,8 +17499,8 @@ mod tests {
                 older,
                 Some((
                     vec![(0, 0..1), (1, 0..1), (2, 0..2)],
-                    vec![153.75 - after],
-                    Some(176.0 - after)
+                    vec![175.75 - after],
+                    Some(198.0 - after)
                 )),
                 "{after}"
             );
@@ -17220,6 +17661,149 @@ mod tests {
         .flat_map(|mode| {
             [NotePosition::PageBottom, NotePosition::BeneathText].map(|position| (mode, position))
         })
+    }
+
+    #[test]
+    fn a_floating_table_goes_to_the_page_of_the_block_after_it_and_its_footnote() {
+        use crate::ir::{
+            HorizontalAnchor, HorizontalPlacement, HorizontalReference, NotePosition,
+            TablePosition, VerticalAnchor, VerticalPlacement, VerticalReference,
+        };
+        // Lines of text, a table `T` floating at the top of the paragraph after it, and that
+        // paragraph, a line `B` referencing a note of three lines, which cannot start under
+        // it. The line goes to page 2 with its note, and the table with the line. Before Word
+        // 2013 both stay where the page holds a note already, and the note goes there alone.
+        let place = TablePosition::default()
+            .with_horizontal(
+                HorizontalAnchor::default()
+                    .with_relative_to(HorizontalReference::Column)
+                    .with_placement(HorizontalPlacement::Offset(Pt(200.0))),
+            )
+            .with_vertical(
+                VerticalAnchor::default()
+                    .with_relative_to(VerticalReference::Paragraph)
+                    .with_placement(VerticalPlacement::Offset(Pt(0.0))),
+            );
+        let modes = [
+            CompatMode::Word2007,
+            CompatMode::Word2010,
+            CompatMode::Word2013,
+        ];
+        for (mode, held) in modes.map(|mode| [(mode, false), (mode, true)]).concat() {
+            let document = with_notes_in(
+                mode,
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let before = footnote(document, (style, mark), 1, spacing(0.0, 0.0));
+                    let note = footnote(document, (style, mark), 3, spacing(0.0, 0.0));
+                    let before: &[_] = if held { &[before] } else { &[] };
+                    let cell = Cell::default()
+                        .with_blocks([holding(style, vec![Inline::text("T", style)])]);
+                    let table = table_with(vec![Row::default().with_cells([cell])], 0.0);
+                    let props = table.props().clone().with_position(Some(place));
+                    let line = vec![
+                        Inline::text("B", style),
+                        Inline::note_reference(note, false, style),
+                    ];
+                    vec![
+                        referencing(style, (0, 0), before, spacing(0.0, 0.0)),
+                        lines(style, if held { 3 } else { 5 }, spacing(0.0, 0.0)),
+                        table.with_grid([Pt(40.0)]).with_props(props).into(),
+                        holding(style, line),
+                    ]
+                },
+            );
+            let (pages, _) = noted_pages(&document);
+            let on = |text: &str| -> Vec<(usize, f64)> {
+                let pages = pages.iter().enumerate();
+                pages
+                    .flat_map(|(page, drawn)| drawn.1.iter().map(move |line| (page, line)))
+                    .filter(|(_, line)| line.0.starts_with(text))
+                    .map(|(page, line)| (page, line.1))
+                    .collect()
+            };
+            let stays = held && mode < CompatMode::Word2013;
+            let line = if stays { (0, 116.0) } else { (1, 36.0) };
+            assert_eq!(on("B"), [line], "{mode:?} {held}: {pages:?}");
+            assert_eq!(on("T"), [line], "{mode:?} {held}: {pages:?}");
+            let notes = on("N").into_iter().filter(|(page, _)| *page == 1).count();
+            assert_eq!(notes, 3, "{mode:?} {held}: {pages:?}");
+        }
+    }
+
+    #[test]
+    fn a_floating_table_takes_no_room_from_header_rows_beside_the_rest_of_a_footnote() {
+        use crate::ir::{
+            HorizontalPlacement, HorizontalReference, TablePosition, VerticalPlacement,
+            VerticalReference,
+        };
+        // As above, but a table floats at the right of the first page, anchored to a paragraph
+        // above the table with the header rows: the note's rest, the header rows and the rows
+        // after them are where they are without it, for every length of the note.
+        for (mode, position) in note_places() {
+            let lay = |count: usize, floats: bool| {
+                let document = with_notes_in(
+                    mode,
+                    setup(),
+                    position,
+                    Inline::separator,
+                    |document, style, _| {
+                        let note = numbered_footnote(document, style, count);
+                        let cell = [referencing(style, (0, 0), &[note], spacing(0.0, 0.0))];
+                        let rows = vec![
+                            row_of(style, &[3], false).with_header(true),
+                            Row::default().with_cells(vec![Cell::default().with_blocks(cell)]),
+                            row_of(style, &[6], false),
+                        ];
+                        let mut blocks = vec![
+                            holding(style, vec![Inline::text("P", style)]),
+                            table_with(rows, 0.0).into(),
+                        ];
+                        if floats {
+                            let place = TablePosition::default()
+                                .with_horizontal(
+                                    crate::ir::HorizontalAnchor::default()
+                                        .with_relative_to(HorizontalReference::Column)
+                                        .with_placement(HorizontalPlacement::Offset(Pt(200.0))),
+                                )
+                                .with_vertical(
+                                    crate::ir::VerticalAnchor::default()
+                                        .with_relative_to(VerticalReference::Paragraph)
+                                        .with_placement(VerticalPlacement::Offset(Pt(0.0))),
+                                );
+                            let mut table = table_with(vec![row_of(style, &[1], false)], 0.0);
+                            let props = table.props().clone().with_position(Some(place));
+                            table = table.with_grid([Pt(40.0)]).with_props(props);
+                            blocks.insert(0, table.into());
+                        }
+                        blocks
+                    },
+                );
+                let (pages, messages) = noted_pages(&document);
+                let texts: Vec<Vec<(String, f64)>> = pages.into_iter().map(|page| page.1).collect();
+                (texts, messages)
+            };
+            for count in 1..=40 {
+                let (plain, floating) = (lay(count, false), lay(count, true));
+                let drawn: usize = floating.0.iter().map(Vec::len).sum();
+                let without: usize = plain.0.iter().map(Vec::len).sum();
+                assert_eq!(drawn, without + 1, "{mode:?} {position:?} {count}");
+                let mut rest = floating.0.clone();
+                for line in plain.0.iter().flatten() {
+                    assert!(
+                        rest.iter_mut().any(|page| {
+                            let found = page.iter().position(|other| other == line);
+                            found.map(|at| page.remove(at)).is_some()
+                        }),
+                        "{mode:?} {position:?} {count} {line:?}"
+                    );
+                }
+                assert_eq!(plain.0.len(), floating.0.len(), "{count}");
+                assert_eq!(plain.1, floating.1, "{mode:?} {position:?} {count}");
+            }
+        }
     }
 
     #[test]
@@ -17699,17 +18283,14 @@ mod tests {
         assert_eq!((texts(&pages[0]), notes_of(&pages[0])), (8, 0));
         assert_eq!(pages[1].1.first(), Some(&at("A1", 36.0)));
         assert_eq!(notes_of(&pages[1]), 1);
-        // Line 8, the last of the first page, leaves its note no room: in Word 2013 and
-        // later it goes to the next page with its note; in Word 2010 it stays, and the
-        // note goes wholly to the next page, under the continuation separator.
-        let pages = lay(CompatMode::Word2013, 0, 8);
-        assert_eq!((texts(&pages[0]), notes_of(&pages[0])), (7, 0));
-        assert_eq!(pages[1].1.first(), Some(&at("A1", 36.0)));
-        assert_eq!(notes_of(&pages[1]), 1);
-        let pages = lay(CompatMode::Word2010, 0, 8);
-        assert_eq!((texts(&pages[0]), notes_of(&pages[0])), (8, 0));
-        assert_eq!(pages[0].1.last(), Some(&at("A1", 176.0)));
-        assert_eq!(notes_of(&pages[1]), 1);
+        // Line 8, the last of the first page, leaves its note no room: it goes to the next
+        // page with its note, in every mode.
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
+            let pages = lay(mode, 0, 8);
+            assert_eq!((texts(&pages[0]), notes_of(&pages[0])), (7, 0));
+            assert_eq!(pages[1].1.first(), Some(&at("A1", 36.0)));
+            assert_eq!(notes_of(&pages[1]), 1);
+        }
         // After four lines of text, the row's first two lines and the note fit; after five,
         // its first line would, but widow control keeps two together, and the row moves.
         let pages = lay(CompatMode::Word2013, 4, 1);
@@ -17803,14 +18384,48 @@ mod tests {
         }
     }
 
+    /// `count` lines without widow control, each a paragraph or, where `one`, all of one
+    /// paragraph, `notes` giving the line of each note they reference.
+    fn lines_noted(
+        style: RunStyleId,
+        count: usize,
+        notes: &[(usize, crate::ir::NoteId)],
+        one: bool,
+    ) -> Vec<Block> {
+        let line = |at: usize| {
+            let noted = notes.iter().filter(move |(line, _)| *line == at);
+            std::iter::once(Inline::text("A", style))
+                .chain(noted.map(|(_, note)| Inline::note_reference(*note, false, style)))
+                .collect::<Vec<_>>()
+        };
+        let paragraph = |inlines: Vec<Inline>| -> Block {
+            Paragraph::new(style)
+                .with_props(spacing(0.0, 0.0).with_widow_control(false))
+                .with_inlines(inlines)
+                .into()
+        };
+        let lines = (1..=count).map(line);
+        if one {
+            let parted = lines.reduce(|mut above, below| {
+                above.push(Inline::line_break(BreakClear::None, style));
+                above.extend(below);
+                above
+            });
+            vec![paragraph(parted.unwrap_or_default())]
+        } else {
+            lines.map(paragraph).collect()
+        }
+    }
+
     #[test]
     fn before_word_2013_a_row_keeps_the_lines_that_fit_above_the_notes_before() {
         use crate::ir::NotePosition;
         // A line referencing note A, whose 40 pt with the separator leave the text 120 pt,
-        // then a row of ten lines whose line 1 references B and line 4 C. Line 4 fits above
-        // A and B, but C cannot start under it: Word 2013 and later cut the row above it,
-        // older modes keep it and send C wholly to the next page.
-        let lay = |mode: CompatMode| {
+        // then a row of ten lines, each a paragraph or all of one, whose line 1 references B
+        // and line 4 C. Line 4 fits above A and B, but C cannot start under it: Word 2013
+        // and later cut the row above it, older modes keep it and send C wholly to the next
+        // page, but only as the first of its paragraph, as in the body.
+        let lay = |mode: CompatMode, one: bool| {
             let document = with_notes_in(
                 mode,
                 setup(),
@@ -17819,25 +18434,14 @@ mod tests {
                 |document, style, mark| {
                     let notes =
                         [(); 3].map(|()| footnote(document, (style, mark), 1, spacing(0.0, 0.0)));
-                    let mut inlines = Vec::new();
-                    for line in 1..=10 {
-                        if line > 1 {
-                            inlines.push(Inline::line_break(BreakClear::None, style));
-                        }
-                        inlines.push(Inline::text("A", style));
-                        let note = match line {
-                            1 => Some(notes[1]),
-                            4 => Some(notes[2]),
-                            _ => None,
-                        };
-                        inlines.extend(note.map(|note| Inline::note_reference(note, false, style)));
-                    }
-                    let cell = Paragraph::new(style)
-                        .with_props(spacing(0.0, 0.0).with_widow_control(false))
-                        .with_inlines(inlines);
+                    let cell = lines_noted(style, 10, &[(1, notes[1]), (4, notes[2])], one);
                     vec![
                         referencing(style, (0, 0), &[notes[0]], spacing(0.0, 0.0)),
-                        row_holding(vec![cell.into()]),
+                        table_with(
+                            vec![Row::default().with_cells([Cell::default().with_blocks(cell)])],
+                            0.0,
+                        )
+                        .into(),
                     ]
                 },
             );
@@ -17850,7 +18454,7 @@ mod tests {
                 .map(|(text, _)| text.clone())
                 .collect()
         };
-        let newer = lay(CompatMode::Word2013);
+        let newer = lay(CompatMode::Word2013, false);
         // The notes of A and B under the separator from 120: one 20 pt line each.
         assert_eq!(newer[0].0, [133.75]);
         assert_eq!(newer[0].1.get(3), Some(&at("A", 96.0)));
@@ -17858,7 +18462,9 @@ mod tests {
         assert_eq!(notes(&newer[0]), ["1", "2"]);
         assert_eq!(newer[1].1.first(), Some(&at("A3", 36.0)));
         assert_eq!(notes(&newer[1]), ["3"]);
-        let older = lay(CompatMode::Word2010);
+        assert_eq!(lay(CompatMode::Word2013, true), newer);
+        assert_eq!(lay(CompatMode::Word2010, true), newer);
+        let older = lay(CompatMode::Word2010, false);
         assert_eq!(older[0].1.get(4), Some(&at("A3", 116.0)));
         assert_eq!(notes(&older[0]), ["1", "2"]);
         assert_eq!(older[1].1.first(), Some(&at("A", 36.0)));
@@ -17868,11 +18474,12 @@ mod tests {
     #[test]
     fn before_word_2013_a_row_keeps_the_lines_that_fit_above_the_space_after_the_notes() {
         use crate::ir::NotePosition;
-        // A line referencing note A, with 15 pt after it, then a row of ten lines whose
-        // line 1 references B and line 3 C. The separator, A, the space after it and B take
-        // the body's last 75 pt, from 105, the space after A no longer ending the notes:
-        // line 3 (80 to 100) fits above them, but C cannot start under it. Word 2007 keeps
-        // it, with lines 1 and 2, and sends C wholly to the next page, where the row goes on.
+        // A line referencing note A, with 15 pt after it, then a row of ten paragraphs of
+        // one line, whose first references B and third C. The separator, A, the space after
+        // it and B take the body's last 75 pt, from 105, the space after A no longer ending
+        // the notes: line 3 (80 to 100) fits above them, but C cannot start under it. Word
+        // 2007 keeps it, with lines 1 and 2, and sends C wholly to the next page, where the
+        // row goes on.
         // With 10 pt after B, which then ends the notes, from 95, line 3 goes on too.
         let lay = |after: f64| {
             let document = with_notes_in(
@@ -17884,25 +18491,14 @@ mod tests {
                     let first = footnote(document, (style, mark), 1, spacing(0.0, 15.0));
                     let notes = [after, 0.0]
                         .map(|after| footnote(document, (style, mark), 1, spacing(0.0, after)));
-                    let mut inlines = Vec::new();
-                    for line in 1..=10 {
-                        if line > 1 {
-                            inlines.push(Inline::line_break(BreakClear::None, style));
-                        }
-                        inlines.push(Inline::text("A", style));
-                        let note = match line {
-                            1 => Some(notes[0]),
-                            3 => Some(notes[1]),
-                            _ => None,
-                        };
-                        inlines.extend(note.map(|note| Inline::note_reference(note, false, style)));
-                    }
-                    let cell = Paragraph::new(style)
-                        .with_props(spacing(0.0, 0.0).with_widow_control(false))
-                        .with_inlines(inlines);
+                    let cell = lines_noted(style, 10, &[(1, notes[0]), (3, notes[1])], false);
                     vec![
                         referencing(style, (0, 0), &[first], spacing(0.0, 0.0)),
-                        row_holding(vec![cell.into()]),
+                        table_with(
+                            vec![Row::default().with_cells([Cell::default().with_blocks(cell)])],
+                            0.0,
+                        )
+                        .into(),
                     ]
                 },
             );
@@ -17963,27 +18559,57 @@ mod tests {
     }
 
     #[test]
+    fn a_note_that_cannot_start_under_header_rows_forces_no_other_cell() {
+        // Header rows of 100 pt and a row of 60 take page 1. The next row has a line that
+        // references a note of three lines, which widow control keeps whole and the 40 pt
+        // left under it cannot take, beside a nested row of 80 pt. Under the header rows
+        // page 2 takes the line alone; the nested row, higher than the 60 pt under them, goes
+        // to page 3, which has room for it and the note without them.
+        for place in note_places() {
+            let (pages, _) = noted_rows(place, |document, style| {
+                let note = numbered_footnote(document, style, 3);
+                let line = referencing(style, (0, 0), &[note], spacing(0.0, 0.0));
+                let nested = table_with(vec![row_of(style, &[4], false)], 0.0);
+                vec![
+                    row_of(style, &[5, 5], false).with_header(true),
+                    row_of(style, &[3, 3], false),
+                    Row::default().with_cells(vec![
+                        Cell::default().with_blocks([line]),
+                        Cell::default().with_blocks([Block::from(nested)]),
+                    ]),
+                ]
+            });
+            let lows: Vec<f64> = pages
+                .iter()
+                .map(|page| page.iter().map(|(_, y)| *y).fold(0.0, f64::max))
+                .collect();
+            assert!(lows.iter().all(|&low| low <= 176.0), "{place:?}: {pages:?}");
+            assert_eq!(pages.len(), 3, "{place:?}: {pages:?}");
+            let mut last = [36.0, 56.0, 76.0, 96.0].map(|y| at("A", y)).to_vec();
+            last.extend([at("N0", 136.0), at("N1", 156.0), at("N2", 176.0)]);
+            assert_eq!(pages.last(), Some(&last), "{place:?}");
+        }
+    }
+
+    #[test]
     fn a_cell_takes_lines_after_a_note_it_cuts_as_the_body_does() {
         use crate::ir::{NoteId, NotePosition};
         // The same blocks in the body and in the one cell of a row without borders or
         // margins put the same on each page (reviews of #577). 1: eight paragraphs of one
         // line, the third referencing a note of six lines, which is cut: page 1 takes no
         // later paragraph. 2: one paragraph of eight lines without widow control, line 3
-        // referencing a note of six lines and line 5 one of one: after the cut, Word 2013
-        // and later move line 5 with its note to the next page, Word 2010 keeps it there
-        // and sends its note wholly after it. 3: case 1 with a note of five lines, which
-        // widow control cuts after three, short of the page's bottom: page 1 takes no
-        // later paragraph in Word 2010 either. 4: case 1 with the third paragraph
-        // referencing a note of one line after the long one: the line stays with the cut
-        // note, the short one going wholly to the next page. 5: two lines, a line
+        // referencing a note of six lines and line 5 one of one: page 1 takes no line after
+        // the cut. 3: case 1 with a note of five lines, which widow control cuts after
+        // three, short of the page's bottom: page 1 takes no later paragraph. 4: case 1 with
+        // the third paragraph referencing a note of one line after the long one: the line
+        // stays with the cut note, the short one going wholly to the next page. 5: two lines, a line
         // referencing a note of seven lines, a table of one line, and a line: the table
         // goes to the next page. 6: case 2 with only line 2 referencing a note, of four
         // lines, which fits whole under it: page 1 takes three lines and the note whole,
         // not five lines and a cut note. 7: case 6 with line 7 referencing a note of six
         // lines: page 2 takes line 7 and the note whole. 8: case 1 with the seventh
-        // paragraph referencing a note of six lines, which cannot start under it: in Word
-        // 2010 the page keeps that line and takes no later paragraph, the note going
-        // wholly to the next page. 9: case 8 with a table of one line for the eighth
+        // paragraph referencing a note of six lines, which cannot start under it: it goes to
+        // the next page with its note. 9: case 8 with a table of one line for the eighth
         // paragraph. 10: case 1 with the sixth paragraph referencing a note of two lines,
         // which widow control keeps from starting under it, and the eighth one of one
         // line. 11: a paragraph of four lines, the first referencing a note of four
@@ -17991,9 +18617,10 @@ mod tests {
         // its line, so page 1 takes three lines and the note. 12: case 2 with the note of
         // one line referenced by line 4, right under the line of the cut note. 13: a line,
         // then a paragraph of eight lines with widow control, the first referencing a note
-        // of five lines, which fits whole under it: widow control keeps the paragraph from
-        // ending there, and it goes to the next page. 14: case 13 with a paragraph of three
-        // lines and a note of four. 15: case 2 with line 1 referencing a note of two lines
+        // of five lines, which fits whole under it: widow control lets the paragraph end
+        // under its second line first, and the note is cut there, after three lines. 14:
+        // case 13 with a paragraph of three lines and a note of four, which is cut under
+        // the third line, after two. 15: case 2 with line 1 referencing a note of two lines
         // and line 2 one of five: the second does not fit whole under its line after the
         // first, and is cut. 16: four lines, then a paragraph of four lines with widow
         // control, the first referencing a note of four lines, two lines of which fit
@@ -18002,8 +18629,18 @@ mod tests {
         // referencing a note of one line and line 2 one of four: the note of line 1 counts
         // under line 2, though widow control lets no page end there, and page 1 takes
         // everything with two lines of the second note. 18: case 17 without the line.
-        // Before Word 2013's mode a cell does not follow widow control, so there cases 13,
-        // 14 and 16 to 18 put what the same blocks without it put in the body.
+        // From 19 on, under a line that references a note of one line, which leaves room for
+        // five lines more. 19: eight paragraphs of one line, the fourth referencing a note
+        // of three lines, which cannot start under it: Word 2010 keeps that line and sends
+        // its note wholly to the next page. 20: one paragraph of eight lines without widow
+        // control, its fourth so: the line goes with its note in Word 2010 too, as it is not
+        // in its paragraph's first block. 21: two lines, then a paragraph of five lines with
+        // widow control, its second so: Word 2010 keeps the first two. 22: case 21 with the
+        // third line so, which is the second block. 23: one paragraph of eight lines without
+        // widow control, line 2 referencing a note of eight lines, which is cut after three,
+        // and line 3 one of two, which cannot start beside the other five: line 3, the first
+        // of page 2 but not in its paragraph's first block, goes on to page 3 with it, in
+        // Word 2010 too (a hypothesis until a Word render).
         let lay = |mode: CompatMode, case: usize, cell: bool| {
             let document = with_notes_in(
                 mode,
@@ -18016,6 +18653,8 @@ mod tests {
                         5 => 7,
                         6 | 11 | 14 | 16 | 17 | 18 => 4,
                         10 => 2,
+                        23 => 8,
+                        19.. => 3,
                         _ => 6,
                     };
                     let long = footnote(document, (style, mark), count, spacing(0.0, 0.0));
@@ -18026,7 +18665,6 @@ mod tests {
                     // One paragraph of `count` lines, with widow control where `widow`
                     // says so, `notes` giving the line of each note it references.
                     let lines_with = |count: usize, notes: &[(usize, NoteId)], widow: bool| {
-                        let widow = widow && (cell || mode == CompatMode::Word2013);
                         let mut inlines = Vec::new();
                         for at in 1..=count {
                             if at > 1 {
@@ -18085,10 +18723,22 @@ mod tests {
                         }
                         17 => vec![line(&[]), lines_with(3, &[(1, short), (2, long)], true)],
                         18 => vec![lines_with(3, &[(1, short), (2, long)], true)],
+                        19 => paragraphs(8, &[(4, &[long])], None),
+                        20 => vec![lines_of(8, &[(4, long)])],
+                        23 => vec![lines_of(8, &[(2, long), (3, pair)])],
+                        21 | 22 => {
+                            let mut blocks = paragraphs(2, &[], None);
+                            blocks.push(lines_with(5, &[(case - 19, long)], true));
+                            blocks
+                        }
                         _ => paragraphs(8, &[(3, &[long])], None),
                     };
+                    let mut above = Vec::new();
+                    if case >= 19 {
+                        above.push(line(&[short]));
+                    }
                     if cell {
-                        vec![
+                        above.push(
                             table_with(
                                 vec![
                                     Row::default()
@@ -18097,16 +18747,17 @@ mod tests {
                                 0.0,
                             )
                             .into(),
-                        ]
+                        );
                     } else {
-                        blocks
+                        above.extend(blocks);
                     }
+                    above
                 },
             );
             noted_pages(&document).0
         };
         for mode in [CompatMode::Word2013, CompatMode::Word2010] {
-            for case in 1..=18 {
+            for case in 1..=23 {
                 let body = lay(mode, case, false);
                 let cell = lay(mode, case, true);
                 assert_eq!(cell, body, "{mode:?}, case {case}");
@@ -18120,27 +18771,170 @@ mod tests {
                 .filter(|(text, _)| text.starts_with('A'))
                 .count()
         };
-        assert_eq!(lines(CompatMode::Word2013, 2, 0), 4);
-        assert_eq!(lines(CompatMode::Word2010, 2, 0), 5);
-        assert_eq!(lines(CompatMode::Word2010, 3, 0), 3);
-        assert_eq!(lines(CompatMode::Word2013, 4, 0), 3);
-        assert_eq!(lines(CompatMode::Word2013, 5, 0), 3);
-        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
-            assert_eq!(lines(mode, 6, 0), 3, "{mode:?}");
-        }
-        assert_eq!(lines(CompatMode::Word2013, 7, 1), 1);
-        assert_eq!(lines(CompatMode::Word2010, 8, 0), 7);
-        assert_eq!(lines(CompatMode::Word2010, 9, 0), 7);
-        assert_eq!(lines(CompatMode::Word2010, 10, 0), 6);
-        assert_eq!(lines(CompatMode::Word2013, 11, 0), 3);
-        assert_eq!(lines(CompatMode::Word2013, 12, 0), 3);
-        assert_eq!(lines(CompatMode::Word2010, 12, 0), 5);
-        assert_eq!(lines(CompatMode::Word2013, 13, 0), 1);
-        assert_eq!(lines(CompatMode::Word2013, 14, 0), 1);
         // The separator takes a line's room: beside a note of five lines the page has room
         // for two, beside one of four for three.
-        assert_eq!(lines(CompatMode::Word2010, 13, 0), 2);
-        assert_eq!(lines(CompatMode::Word2010, 14, 0), 3);
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
+            for (case, count) in [
+                (1, 3),
+                (2, 3),
+                (3, 3),
+                (4, 3),
+                (5, 3),
+                (6, 3),
+                (7, 6),
+                (8, 6),
+                (9, 6),
+                (10, 5),
+                (11, 3),
+                (12, 3),
+                (13, 3),
+                (14, 4),
+                (15, 2),
+                (16, 4),
+                (17, 4),
+                (18, 3),
+                (20, 4),
+                (22, 5),
+                (23, 3),
+            ] {
+                assert_eq!(lines(mode, case, 0), count, "{mode:?}, case {case}");
+            }
+            assert_eq!(lines(mode, 7, 1), 1, "{mode:?}");
+            assert_eq!(lines(mode, 23, 1), 0, "{mode:?}");
+        }
+        assert_eq!(lines(CompatMode::Word2013, 19, 0), 4);
+        assert_eq!(lines(CompatMode::Word2010, 19, 0), 5);
+        assert_eq!(lines(CompatMode::Word2013, 21, 0), 3);
+        assert_eq!(lines(CompatMode::Word2010, 21, 0), 5);
+    }
+
+    #[test]
+    fn a_paragraph_s_space_after_stays_above_the_notes_of_its_last_block() {
+        use crate::ir::NotePosition;
+        // Lines of 20 pt from 20, the notes' room ending at 180, a separator of 20 pt. A
+        // paragraph with `after` below it whose last line, or one of an earlier block,
+        // references a note of two lines (60 pt with the separator): under five lines, to
+        // 120, the note fits whole without space after, and with 10 pt after neither whole
+        // nor, by its widow control, cut, so that the last block goes to the next page (the
+        // Word sweep's family 5, #727). The note of an earlier block does not count it.
+        let lay = |after: f64, lines: (usize, usize), count: usize| {
+            let document = with_notes(
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let note = footnote(document, (style, mark), count, spacing(0.0, 0.0));
+                    vec![referencing(style, lines, &[note], spacing(0.0, after))]
+                },
+            );
+            let (pages, _) = noted_pages(&document);
+            (texts_and_notes(&pages, 0), texts_and_notes(&pages, 1))
+        };
+        assert_eq!(lay(0.0, (4, 0), 2), ((5, 2), (0, 0)));
+        assert_eq!(lay(10.0, (4, 0), 2), ((3, 0), (2, 2)));
+        assert_eq!(lay(10.0, (3, 1), 2), ((3, 0), (2, 2)));
+        assert_eq!(lay(10.0, (2, 2), 2), ((5, 2), (0, 0)));
+        // A note of six lines is cut under four lines, to 100, where it leaves room for three
+        // of them, and above that space for two.
+        assert_eq!(lay(0.0, (3, 0), 6), ((4, 3), (0, 3)));
+        assert_eq!(lay(10.0, (3, 0), 6), ((4, 2), (0, 4)));
+    }
+
+    #[test]
+    fn the_first_note_of_a_page_keeps_its_space_before_less_the_space_after_the_note_before() {
+        use crate::ir::NotePosition;
+        // A page whose line references a note of one line with 10 pt before it, alone in the
+        // document, or after a page whose note has `after` below it: the note of the next
+        // page is under its separator by what of its 10 pt that space does not cover (the
+        // Word sweep's family 5, #727). The separator's line is 6.25 pt above the bottom of
+        // its 20 pt, which are above that space.
+        let lay = |mode: CompatMode, after: Option<f64>| {
+            let document = with_notes_in(
+                mode,
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let mut blocks = Vec::new();
+                    if let Some(after) = after {
+                        let note = footnote(document, (style, mark), 1, spacing(0.0, after));
+                        blocks.push(referencing(style, (0, 5), &[note], spacing(0.0, 0.0)));
+                    }
+                    let note = footnote(document, (style, mark), 1, spacing(10.0, 0.0));
+                    let props = spacing(0.0, 0.0).with_page_break_before(after.is_some());
+                    blocks.push(referencing(style, (0, 0), &[note], props));
+                    blocks
+                },
+            );
+            noted_pages(&document).0.pop().expect("a page").0
+        };
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
+            for (after, separator) in [
+                (None, 143.75),
+                (Some(0.0), 143.75),
+                (Some(4.0), 147.75),
+                (Some(20.0), 153.75),
+            ] {
+                assert_eq!(lay(mode, after), [separator], "{mode:?}, {after:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_sent_on_keeps_its_space_before_less_the_space_after_the_note_before_it() {
+        use crate::ir::NotePosition;
+        // A line referencing a note of one line with 4 pt after, three lines, and one
+        // referencing a note of three lines with 10 pt before and 20 pt after, which cannot
+        // start under it. In Word 2010 the line stays, and the note goes to the next page
+        // whole: 6 pt under the continuation separator, whose line is 6.25 pt above the
+        // bottom of its 20 pt. 60 pt of lines and 20 pt after them end at 180.
+        let document = with_notes_in(
+            CompatMode::Word2010,
+            setup(),
+            NotePosition::PageBottom,
+            Inline::separator,
+            |document, style, mark| {
+                let before = footnote(document, (style, mark), 1, spacing(0.0, 4.0));
+                let note = footnote(document, (style, mark), 3, spacing(10.0, 20.0));
+                vec![
+                    referencing(style, (0, 0), &[before], spacing(0.0, 0.0)),
+                    lines(style, 3, spacing(0.0, 0.0)),
+                    referencing(style, (0, 0), &[note], spacing(0.0, 0.0)),
+                ]
+            },
+        );
+        let (pages, _) = noted_pages(&document);
+        assert_eq!(texts_and_notes(&pages, 0), (5, 1), "{pages:?}");
+        assert_eq!(texts_and_notes(&pages, 1), (0, 3), "{pages:?}");
+        assert_eq!(pages[1].0, [180.0 - 20.0 - 60.0 - 6.0 - 6.25]);
+    }
+
+    #[test]
+    fn the_space_after_the_separator_and_that_before_the_first_note_do_not_add_up() {
+        use crate::ir::{NoteKind, NotePosition, NoteSeparators};
+        // A separator with 8 pt after it above a note with 4 or 12 pt before: the larger is
+        // between them, as between two paragraphs.
+        let lay = |before: f64| {
+            let document = with_notes(
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let separator = Paragraph::new(style)
+                        .with_props(spacing(0.0, 8.0))
+                        .with_inlines([Inline::separator(style)]);
+                    document.set_note_separators(
+                        NoteKind::Footnote,
+                        NoteSeparators::default().with_separator([separator.into()]),
+                    );
+                    let note = footnote(document, (style, mark), 1, spacing(before, 0.0));
+                    vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+                },
+            );
+            noted_pages(&document).0[0].0.clone()
+        };
+        assert_eq!(lay(4.0), [160.0 - 8.0 - 6.25]);
+        assert_eq!(lay(12.0), [160.0 - 12.0 - 6.25]);
     }
 
     #[test]
@@ -18220,9 +19014,8 @@ mod tests {
         // margins of 6 pt, of a paragraph of `count` lines without widow control, the
         // first referencing a note of four lines (re-check of #577). Under that line, with
         // the margins and the borders, 96 pt are left, under the note's 100 pt whole: the
-        // note is cut after two lines, under a piece of two lines of a row cut, or under a
-        // row of two lines whole. Without one margin or border, the note would fit whole
-        // there, and the row would end above it.
+        // note is cut after two lines, under a piece of one line. Without one margin or
+        // border, the note would fit whole there.
         let lay = |count: usize| {
             let document = with_notes(
                 setup(),
@@ -18258,8 +19051,8 @@ mod tests {
             };
             (texts('A'), texts('N'))
         };
-        assert_eq!(lay(8), (3, 2));
-        assert_eq!(lay(2), (3, 2));
+        assert_eq!(lay(8), (2, 2));
+        assert_eq!(lay(2), (2, 2));
     }
 
     /// The lines starting with `A` and with `N` on page `page` of `pages`: the text and
@@ -18386,6 +19179,83 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_taller_than_its_room_takes_no_line_whose_note_was_not_weighed() {
+        use crate::ir::{NotePosition, RowHeight};
+        // A row of two cells at the top of the page: the first holds a nested table of one row,
+        // then a line; the second a paragraph of lines kept together, then one of two lines.
+        // With a nested row of 180 pt and nine lines kept together, both higher than the body,
+        // the page takes the nested table past its bottom and the first line of the second
+        // cell. A piece as high as the table has room for all nine lines, but the note of the
+        // second was not weighed, and went on no page (#971). Where the lines kept together
+        // fit, the page takes them with their notes, and the table goes to the next page: with
+        // one of 140 pt three lines, the second referencing a note of nine lines, four of which
+        // fit; with one of 100 pt three lines and the notes of the first two, of one line and
+        // of two.
+        let mut nine = [0; 9];
+        nine[1] = 9;
+        let cases = [
+            (180.0, nine.as_slice(), 0, (2, 0)),
+            (140.0, &[0, 9, 0], 0, (3, 4)),
+            (100.0, &[1, 2, 0], 2, (3, 3)),
+        ];
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
+            for (height, kept, fourth, first) in cases {
+                let document = with_notes_in(
+                    mode,
+                    setup(),
+                    NotePosition::PageBottom,
+                    Inline::separator,
+                    |document, style, mark| {
+                        // A paragraph whose lines reference a note of so many lines each, or
+                        // none.
+                        let mut paragraph = |notes: &[usize], props: ParagraphProps| -> Block {
+                            let mut inlines = Vec::new();
+                            for (at, &lines) in notes.iter().enumerate() {
+                                if at > 0 {
+                                    inlines.push(Inline::line_break(BreakClear::None, style));
+                                }
+                                inlines.push(Inline::text("A", style));
+                                if lines > 0 {
+                                    let props = spacing(0.0, 0.0);
+                                    let note = footnote(document, (style, mark), lines, props);
+                                    inlines.push(Inline::note_reference(note, false, style));
+                                }
+                            }
+                            Paragraph::new(style)
+                                .with_props(props)
+                                .with_inlines(inlines)
+                                .into()
+                        };
+                        let free = || spacing(0.0, 0.0).with_widow_control(false);
+                        let nested = Row::default()
+                            .with_height(RowHeight::AtLeast(Pt(height)))
+                            .with_cells([Cell::default().with_blocks([paragraph(&[0], free())])]);
+                        let nested = table_with(vec![nested], 0.0).into();
+                        let row = Row::default().with_cells([
+                            Cell::default().with_blocks([nested, paragraph(&[0], free())]),
+                            Cell::default().with_blocks([
+                                paragraph(kept, spacing(0.0, 0.0).with_keep_lines(true)),
+                                paragraph(&[fourth, 0], free()),
+                            ]),
+                        ]);
+                        vec![table_with(vec![row], 0.0).into()]
+                    },
+                );
+                let (pages, _) = noted_pages(&document);
+                assert_eq!(texts_and_notes(&pages, 0), first, "{mode:?}: {pages:?}");
+                let shown = (0..pages.len()).map(|page| texts_and_notes(&pages, page));
+                let shown = shown.fold((0, 0), |all, page| (all.0 + page.0, all.1 + page.1));
+                let notes = kept.iter().sum::<usize>() + fourth;
+                assert_eq!(
+                    shown,
+                    (kept.len() + 4, notes),
+                    "{height}, {mode:?}: {pages:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_note_is_weighed_against_no_note_of_a_line_widow_control_keeps_off_the_piece() {
         use crate::ir::NotePosition;
         // A row of two cells at the top of the page (re-check of #577): the first of three
@@ -18394,10 +19264,8 @@ mod tests {
         // kept together) lets no page end inside its three lines, so a piece ending under
         // the second cell's line 2 takes nothing of it, and leaves the second note room to
         // fit whole: page 1 takes the second cell's lines 1 and 2 and the second note
-        // whole, page 2 the rest and the first note. So with widow control in both cells.
-        // Before Word 2013's mode only lines kept together hold a cell's lines: with widow
-        // control page 1 takes four lines of each cell, the first note and two lines of the
-        // second, as in the test below.
+        // whole, page 2 the rest and the first note. So with widow control in both cells,
+        // which a paragraph that references a footnote follows in a cell in every mode.
         let off = || spacing(0.0, 0.0).with_widow_control(false);
         let cases = [
             ("widow control", spacing(0.0, 0.0), off()),
@@ -18437,14 +19305,8 @@ mod tests {
                 );
                 let (pages, _) = noted_pages(&document);
                 assert_eq!(pages.len(), 2, "{case}, {mode:?}: {pages:?}");
-                let held = mode == CompatMode::Word2013 || first.keep_lines();
                 let taken = [texts_and_notes(&pages, 0), texts_and_notes(&pages, 1)];
-                let expected = if held {
-                    [(2, 5), (6, 1)]
-                } else {
-                    [(7, 3), (1, 3)]
-                };
-                assert_eq!(taken, expected, "{case}, {mode:?}: {pages:?}");
+                assert_eq!(taken, [(2, 5), (6, 1)], "{case}, {mode:?}: {pages:?}");
             }
         }
     }
@@ -18455,8 +19317,8 @@ mod tests {
         // A row of two cells of five lines without widow control, at the top of the page,
         // the lines of both lining up: line 2 of the first references a note of one line,
         // line 2 of the second one of five (re-check of #577). Under line 2, the second note
-        // does not fit whole after the first, so it is cut: page 1 takes four lines of each
-        // cell, the first note and two lines of the second.
+        // does not fit whole after the first, so it is cut: page 1 takes two lines of each
+        // cell, the first note and three lines of the second.
         for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             let document = with_notes_in(
                 mode,
@@ -18481,8 +19343,8 @@ mod tests {
             );
             let (pages, _) = noted_pages(&document);
             assert_eq!(pages.len(), 2, "{mode:?}: {pages:?}");
-            assert_eq!(texts_and_notes(&pages, 0), (8, 3), "{mode:?}: {pages:?}");
-            assert_eq!(texts_and_notes(&pages, 1), (2, 3), "{mode:?}: {pages:?}");
+            assert_eq!(texts_and_notes(&pages, 0), (4, 4), "{mode:?}: {pages:?}");
+            assert_eq!(texts_and_notes(&pages, 1), (6, 2), "{mode:?}: {pages:?}");
         }
     }
 
@@ -18637,12 +19499,13 @@ mod tests {
         // Bands no page cuts under a line, whose note is cut where it does not fit under
         // the band (re-check of #577). A line, then a row of an exact 80 pt of four lines,
         // the first referencing a note of five lines: page 1 takes the row whole and two
-        // lines of the note, page 2 the rest of the note. Before Word 2013, under three
-        // lines the note cannot start under the row: the row stays, its note goes wholly
-        // to page 2. And a line, then two rows tied by a merged cell, the first's other
+        // lines of the note, page 2 the rest of the note. Under three lines the note cannot
+        // start under the row, which goes to page 2 with it; before Word 2013, under a line
+        // that references a note of one line, the row stays, its note going wholly to page
+        // 2. And a line, then two rows tied by a merged cell, the first's other
         // cell referencing a note of four lines, the second's holding two lines: page 1
         // takes the band whole and two lines of the note.
-        let exact = |mode: CompatMode, above: usize| {
+        let exact = |mode: CompatMode, above: usize, held: bool| {
             with_notes_in(
                 mode,
                 setup(),
@@ -18658,19 +19521,24 @@ mod tests {
                             &[note],
                             spacing(0.0, 0.0),
                         )])]);
+                    let before = footnote(document, (style, mark), 1, spacing(0.0, 0.0));
+                    let before: &[_] = if held { &[before] } else { &[] };
                     vec![
-                        lines(style, above, spacing(0.0, 0.0)),
+                        referencing(style, (0, above - 1), before, spacing(0.0, 0.0)),
                         table_with(vec![row], 0.0).into(),
                     ]
                 },
             )
         };
-        let (pages, _) = noted_pages(&exact(CompatMode::Word2013, 1));
+        let (pages, _) = noted_pages(&exact(CompatMode::Word2013, 1, false));
         assert_eq!(pages.len(), 2, "{pages:?}");
         assert_eq!(texts_and_notes(&pages, 0), (5, 2), "{pages:?}");
-        let (pages, _) = noted_pages(&exact(CompatMode::Word2010, 3));
+        let (pages, _) = noted_pages(&exact(CompatMode::Word2010, 3, false));
+        assert_eq!(texts_and_notes(&pages, 0), (3, 0), "{pages:?}");
+        assert_eq!(texts_and_notes(&pages, 1), (4, 3), "{pages:?}");
+        let (pages, _) = noted_pages(&exact(CompatMode::Word2010, 1, true));
         assert_eq!(pages.len(), 2, "{pages:?}");
-        assert_eq!(texts_and_notes(&pages, 0), (7, 0), "{pages:?}");
+        assert_eq!(texts_and_notes(&pages, 0), (5, 1), "{pages:?}");
         assert_eq!(texts_and_notes(&pages, 1), (0, 5), "{pages:?}");
         let document = with_notes(
             setup(),
@@ -18712,21 +19580,23 @@ mod tests {
     #[test]
     fn before_word_2013_a_row_takes_nothing_of_a_deferred_note_s_cell_after_its_line() {
         use crate::ir::NotePosition;
-        // A row of two cells: the first holds a line, the second eight paragraphs of one
-        // line, the seventh referencing a note of six lines, which cannot start under it
-        // (re-check of #577). In Word 2010 the line stays, its note going wholly to the
-        // next page, and the row takes nothing of that cell after it: page 1 takes the
-        // first cell's line and seven paragraphs of the second.
+        // A line referencing a note of one line, then a row of two cells: the first holds a
+        // line, the second eight paragraphs of one line, the fourth referencing a note of six
+        // lines, two of which do not fit under it (re-check of #577). In Word 2010 the line
+        // stays, its note going wholly to the next page, and the row takes nothing of that
+        // cell after it, though another line would fit above the first note: page 1 takes the
+        // first cell's line and four paragraphs of the second.
         let document = with_notes_in(
             CompatMode::Word2010,
             setup(),
             NotePosition::PageBottom,
             Inline::separator,
             |document, style, mark| {
+                let before = footnote(document, (style, mark), 1, spacing(0.0, 0.0));
                 let note = footnote(document, (style, mark), 6, spacing(0.0, 0.0));
                 let paragraphs: Vec<Block> = (1..=8)
                     .map(|at| {
-                        let notes: &[crate::ir::NoteId] = if at == 7 { &[note] } else { &[] };
+                        let notes: &[crate::ir::NoteId] = if at == 4 { &[note] } else { &[] };
                         referencing(style, (0, 0), notes, spacing(0.0, 0.0))
                     })
                     .collect();
@@ -18734,12 +19604,81 @@ mod tests {
                     Cell::default().with_blocks([lines(style, 1, spacing(0.0, 0.0))]),
                     Cell::default().with_blocks(paragraphs),
                 ]);
-                vec![table_with(vec![row], 0.0).into()]
+                vec![
+                    referencing(style, (0, 0), &[before], spacing(0.0, 0.0)),
+                    table_with(vec![row], 0.0).into(),
+                ]
             },
         );
         let (pages, _) = noted_pages(&document);
-        assert_eq!(texts_and_notes(&pages, 0), (8, 0), "{pages:?}");
+        assert_eq!(texts_and_notes(&pages, 0), (6, 1), "{pages:?}");
         assert_eq!(texts_and_notes(&pages, 1), (1, 6), "{pages:?}");
+    }
+
+    #[test]
+    fn a_line_goes_on_with_its_note_where_only_that_of_the_line_beside_it_cannot_start() {
+        use crate::ir::NotePosition;
+        // A line referencing a note of one line, then a row of two cells of four lines, each
+        // a paragraph, the third of the first cell referencing a note of one line, which fits
+        // under it, and the third of the second one of three lines, which then cannot start.
+        // The row is cut above both lines in every mode: a hypothesis until a Word render.
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
+            let document = with_notes_in(
+                mode,
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let mut note =
+                        |count| footnote(document, (style, mark), count, spacing(0.0, 0.0));
+                    let (before, short, long) = (note(1), note(1), note(3));
+                    let cell = |note| {
+                        Cell::default().with_blocks(lines_noted(style, 4, &[(3, note)], false))
+                    };
+                    let row = Row::default().with_cells([cell(short), cell(long)]);
+                    vec![
+                        referencing(style, (0, 0), &[before], spacing(0.0, 0.0)),
+                        table_with(vec![row], 0.0).into(),
+                    ]
+                },
+            );
+            let (pages, _) = noted_pages(&document);
+            assert_eq!(texts_and_notes(&pages, 0), (5, 1), "{mode:?}: {pages:?}");
+            assert_eq!(texts_and_notes(&pages, 1), (4, 4), "{mode:?}: {pages:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_note_keeps_a_lower_line_of_another_cell_that_references_a_note_off_the_page() {
+        use crate::ir::NotePosition;
+        // A row of two cells: a line referencing a note of nine lines, which is cut under it
+        // wherever the row ends, and three lines, each a paragraph, the third referencing a
+        // note of one line where `noted`. That note would come after the one cut, so its line
+        // goes to the next page with it; without a note the line stays.
+        let lay = |mode: CompatMode, noted: bool| {
+            let document = with_notes_in(
+                mode,
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let long = footnote(document, (style, mark), 9, spacing(0.0, 0.0));
+                    let short = footnote(document, (style, mark), 1, spacing(0.0, 0.0));
+                    let notes: &[_] = if noted { &[(3, short)] } else { &[] };
+                    let row = Row::default().with_cells([
+                        Cell::default().with_blocks(lines_noted(style, 1, &[(1, long)], false)),
+                        Cell::default().with_blocks(lines_noted(style, 3, notes, false)),
+                    ]);
+                    vec![table_with(vec![row], 0.0).into()]
+                },
+            );
+            let (pages, _) = noted_pages(&document);
+            (texts_and_notes(&pages, 0), texts_and_notes(&pages, 1))
+        };
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
+            assert_eq!(lay(mode, true), ((3, 5), (1, 5)), "{mode:?}");
+            assert_eq!(lay(mode, false), ((4, 4), (0, 5)), "{mode:?}");
+        }
     }
 
     #[test]
@@ -18748,10 +19687,10 @@ mod tests {
         // A line of text, then a row of two cells (re-check of #577): the first holds a
         // line referencing a note of eight lines and two more lines, without widow
         // control; the second a line referencing a note of one line. The second cell's
-        // line is beside the first line of the first cell, not below it: in Word 2013 and
-        // later it keeps its note as a line referencing both notes does, the second
-        // going wholly to the next page. Page 1 takes the whole row, under the line of
-        // text, and three lines of the first note.
+        // line is beside the first line of the first cell, not below it: it keeps its note as
+        // a line referencing both notes does, the second going wholly to the next page.
+        // Page 1 takes the first line of each cell, under the line of text, and five lines of
+        // the first note.
         let document = with_notes(
             setup(),
             NotePosition::PageBottom,
@@ -18777,9 +19716,9 @@ mod tests {
                 .filter(|(text, _)| text.starts_with(start))
                 .count()
         };
-        // `A`, then `A1` and `A2` side by side, then two lines of the first cell.
-        assert_eq!(count(&pages[0], 'A'), 5, "{pages:?}");
-        assert_eq!(count(&pages[0], 'N'), 3, "{pages:?}");
+        // `A`, then `A1` and `A2` side by side.
+        assert_eq!(count(&pages[0], 'A'), 3, "{pages:?}");
+        assert_eq!(count(&pages[0], 'N'), 5, "{pages:?}");
         assert_eq!(
             pages[0].1.iter().filter(|(_, y)| *y == 56.0).count(),
             2,
@@ -19592,7 +20531,7 @@ mod tests {
     #[test]
     fn a_paragraph_s_bar_tab_stops_above_the_notes_of_its_lines() {
         use crate::ir::{NotePosition, TabKind, TabStop};
-        // Five lines with a bar tab and 30 pt after, the last referencing a note: the bar
+        // Five lines with a bar tab and 30 pt after, the first referencing a note: the bar
         // runs from 20 through the space after only down to the note's room (140), under
         // which the separator is drawn; with 15 pt after the note, down to 125, where the
         // notes' room starts with that space.
@@ -19611,7 +20550,7 @@ mod tests {
                     let note = footnote(document, (style, mark), 1, spacing(0.0, after));
                     vec![referencing(
                         style,
-                        (4, 0),
+                        (0, 4),
                         &[note],
                         spacing(0.0, 30.0).with_tabs([bar]),
                     )]

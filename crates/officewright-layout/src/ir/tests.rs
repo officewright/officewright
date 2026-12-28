@@ -279,6 +279,15 @@ fn a_run_style_of_another_document_is_rejected() {
     );
     assert!(document.run_style(foreign).is_none());
 
+    let document = document_with(|style| {
+        let tab = Inline::position_tab(PositionTab::default(), foreign);
+        vec![Paragraph::new(style).with_inlines([tab]).into()]
+    });
+    assert_eq!(
+        invalid(&document),
+        "sections[0].blocks[0].inlines[0].style: the run style id is of another document"
+    );
+
     let document = document_with(|_| vec![Paragraph::new(foreign).into()]);
     assert_eq!(
         invalid(&document),
@@ -1398,7 +1407,7 @@ fn a_table_with_every_property_validates_and_needs_no_clamp() {
                     .with_top(BorderSide::Line(border))
                     .with_inside_horizontal(BorderSide::Line(border)),
             )
-            .with_floating(true);
+            .with_position(Some(TablePosition::default()));
         vec![
             Table::default()
                 .with_props(props)
@@ -2080,6 +2089,52 @@ fn drawing_lengths_are_finite_and_sizes_not_negative() {
 }
 
 #[test]
+fn a_floating_table_s_place_is_finite_and_its_distances_are_not_negative() {
+    let floating = |position: TablePosition| {
+        let mut document = Document::default();
+        let style = document.add_run_style(RunStyle::default());
+        document.add_section(
+            Section::new(PageSetup::default()).with_blocks([Table::default()
+                .with_props(TableProps::default().with_position(Some(position)))
+                .with_rows([Row::default()
+                    .with_cells([Cell::default().with_blocks([Paragraph::new(style).into()])])])
+                .into()]),
+        );
+        document
+    };
+    let place = TablePosition::default();
+    let across = |x| HorizontalAnchor::default().with_placement(HorizontalPlacement::Offset(Pt(x)));
+    let down = |y| VerticalAnchor::default().with_placement(VerticalPlacement::Offset(Pt(y)));
+    for (position, problem) in [
+        (
+            place.with_horizontal(across(f64::NAN)),
+            "horizontal.placement: NaN is not a finite length",
+        ),
+        (
+            place.with_vertical(down(f64::INFINITY)),
+            "vertical.placement: inf is not a finite length",
+        ),
+        (
+            place.with_distances(Insets::default().with_top(Pt(-1.0))),
+            "distances.top: -1 pt is negative",
+        ),
+    ] {
+        assert_eq!(
+            invalid(&floating(position)),
+            format!("sections[0].blocks[0].props.position.{problem}")
+        );
+    }
+    // Left of its reference, or above it.
+    let position = place
+        .with_horizontal(across(-30.0))
+        .with_vertical(down(-30.0));
+    assert_eq!(
+        floating(position).validate().map_err(|e| e.to_string()),
+        Ok(())
+    );
+}
+
+#[test]
 fn note_defaults_are_what_a_document_means_when_it_says_nothing() {
     let section = Section::new(PageSetup::default());
     assert_eq!(section.footnotes(), &NoteProps::footnotes());
@@ -2324,7 +2379,7 @@ fn table_and_list_defaults_are_what_a_document_means_when_it_says_nothing() {
     assert_eq!(props.indent(), Pt(0.0));
     assert_eq!(props.alignment(), TableAlignment::Start);
     assert_eq!(props.cell_spacing(), Pt(0.0));
-    assert!(!props.floating());
+    assert_eq!(props.position(), None);
     assert!(!props.bidi_visual());
     // Word's "Normal Table" style: 0 at the top and bottom, 108 twips at the sides.
     let margins = props.cell_margins();

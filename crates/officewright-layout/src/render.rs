@@ -2118,6 +2118,7 @@ mod tests {
             width: Pt(0.5),
             style,
             color: Color::BLACK,
+            of_text: false,
         }
     }
 
@@ -2744,25 +2745,30 @@ mod tests {
 
     #[test]
     fn what_metafiles_leave_out_is_reported_however_often_the_document_is_laid_out() {
-        // A picture with a text and a box, one of a text alone, and one that cannot be read.
+        // A picture with a gradient and a box, one of a gradient alone, one with a text and a
+        // box, and one that cannot be read.
+        let gradient: (u32, &[i32]) = (118, &[]);
+        let square: (u32, &[i32]) = (43, &[0, 0, 50, 50]);
         let text = [0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 76, 0, 0, 0, 0, 0, 0, 65];
         let text: (u32, &[i32]) = (84, &text);
         let files = [
-            crate::testing::emf(100, 100, &[text, (43, &[0, 0, 50, 50])]),
-            crate::testing::emf(100, 100, &[text]),
+            crate::testing::emf(100, 100, &[gradient, square]),
+            crate::testing::emf(100, 100, &[gradient]),
+            crate::testing::emf(100, 100, &[text, square]),
             b"no picture".to_vec(),
         ];
         let book = crate::testing::book(vec![crate::testing::minimal()]);
         for (number, starts) in [
-            (0, &["text in EMF and WMF pictures is not drawn"][..]),
+            (0, &["colour gradients in EMF and WMF pictures"][..]),
             (
                 1,
                 &[
-                    "text in EMF and WMF pictures is not drawn",
+                    "colour gradients in EMF and WMF pictures",
                     "EMF and WMF pictures that hold only what is not drawn",
                 ],
             ),
-            (2, &["EMF and WMF pictures that cannot be read"]),
+            (2, &["EMF and WMF pictures that hold text"]),
+            (3, &["EMF and WMF pictures that cannot be read"]),
         ] {
             for field in [false, true] {
                 let document = metafiles_on_three_pages(&files[number..=number], field);
@@ -3780,6 +3786,7 @@ mod tests {
             width: Pt(0.5),
             style: LineStyle::Solid,
             color: Color::BLACK,
+            of_text: false,
         };
         let off = LineItem {
             from: Point {
@@ -3896,6 +3903,8 @@ mod tests {
             frame_items: 0,
             floats: Vec::new(),
             exclusions: Vec::new(),
+            tables: Vec::new(),
+            frame_tables: Vec::new(),
             items: vec![DisplayItem::Rect {
                 at: Point {
                     x: Pt(0.0),
@@ -3908,6 +3917,7 @@ mod tests {
             blank: false,
             footer_top: Pt(2.0),
             under_separator: None,
+            notice_bottom: None,
         };
         painter.page(&page).expect("the page");
         let pdf = String::from_utf8_lossy(&painter.pdf.to_bytes().expect("the PDF")).into_owned();

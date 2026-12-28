@@ -18,8 +18,8 @@ use crate::report::{Location, ReportKind};
 /// is held at once. This much takes up to about 100 MB and 3 seconds.
 const MAX_COST: usize = 1 << 20;
 
-/// What a path costs besides its segments: its settings and its place among what a page draws
-/// take about as much memory and time as this many of them.
+/// What a path costs besides its segments, and a text besides its characters: its settings and
+/// its place among what a page draws take about as much memory and time as this many of them.
 const PATH_COST: usize = 8;
 
 /// The miter limit of every line in a PDF, which officewright-pdf leaves at the default.
@@ -77,7 +77,7 @@ impl Metafiles {
 
     /// What picture `id`, the file `data`, draws in the box `whole`, of which only `visible`
     /// shows; `None`, noted, for a picture to draw as a grey box: one that cannot be read, that
-    /// holds only what is not drawn yet, or one more than a document may draw.
+    /// holds text or only what is not drawn yet, or one more than a document may draw.
     pub(super) fn draw(
         &mut self,
         id: ImageId,
@@ -118,8 +118,8 @@ impl Metafiles {
 fn too_many() -> String {
     format!(
         "EMF and WMF pictures past the first {MAX_COST} units of drawing in a document (one \
-         for each line and dash, three for each curve, and {PATH_COST} more for each path) are \
-         drawn as grey boxes"
+         for each line, dash and character, three for each curve, and {PATH_COST} more for each \
+         path and text) are drawn as grey boxes"
     )
 }
 
@@ -132,7 +132,8 @@ fn unsupported(notes: &mut Notes, message: String) {
 }
 
 /// What drawing `step` costs, in points of paths: most of the time goes into writing them and
-/// compressing what is written. A curve has three.
+/// compressing what is written. A curve has three. A text costs its characters, though only
+/// texts that show nothing are gone through: a picture may hold a million of them.
 fn cost(step: &Step) -> usize {
     let points = |segment: &Segment| match segment {
         Segment::Curve(..) => 3,
@@ -142,6 +143,7 @@ fn cost(step: &Step) -> usize {
         Step::Fill { path, .. } => (path, 0),
         Step::Stroke { path, pen, .. } => (path, pen.dashes.len()),
         Step::PushClip { path, .. } => (&**path, 0),
+        Step::Text(text) => return PATH_COST + text.text.chars().count(),
         _ => return 0,
     };
     PATH_COST + dashes + path.segments().iter().map(points).sum::<usize>()
@@ -171,6 +173,15 @@ impl Picture {
                 return grey_box(0, vec![message]);
             }
         };
+        // A chart without its numbers and a diagram without its labels look complete and tell
+        // something else; a grey box shows that something is missing.
+        if metafile.steps().iter().any(shows_text)
+            || metafile
+                .omissions()
+                .any(|left_out| left_out == Omission::Text)
+        {
+            return grey_box(0, vec![left_out_of_it(Omission::Text)]);
+        }
         let mut messages: Vec<String> = metafile.omissions().map(left_out_of_it).collect();
         let draws = |step: &Step| matches!(step, Step::Fill { .. } | Step::Stroke { .. });
         // A grey box shows that there is a picture, which an empty frame would not.
@@ -189,10 +200,25 @@ impl Picture {
     }
 }
 
+/// Whether `step` is a text that one would see: more than spaces, or spaces on a box of their
+/// own or with a line under or through them.
+fn shows_text(step: &Step) -> bool {
+    let Step::Text(text) = step else {
+        return false;
+    };
+    let font = &text.font;
+    // The space of a symbol font is at U+F020.
+    let blank = |ch: char| ch.is_whitespace() || ch == '\u{F020}';
+    !text.text.chars().all(blank)
+        || text.background.is_some()
+        || font.underline
+        || font.strikethrough
+}
+
 /// What the report says of something a picture holds and its steps leave out.
 fn left_out_of_it(omission: Omission) -> String {
     let what = match omission {
-        Omission::Text => "text in EMF and WMF pictures is not drawn",
+        Omission::Text => "EMF and WMF pictures that hold text are drawn as grey boxes",
         Omission::Clips => {
             "some clips in EMF and WMF pictures, such as those joined out of several areas, cut \
              off nothing"
@@ -486,11 +512,10 @@ mod tests {
     const SAVE: (u32, &[i32]) = (33, &[]);
     const RESTORE: (u32, &[i32]) = (34, &[-1]);
     const CLIP: u32 = 30;
-    /// Text of one character.
-    const TEXT: (u32, &[i32]) = (
-        84,
-        &[0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 76, 0, 0, 0, 0, 0, 0, 65],
-    );
+    const FONT: u32 = 82;
+    const TEXT: u32 = 84;
+    /// A colour gradient, which is not drawn.
+    const GRADIENT: (u32, &[i32]) = (118, &[]);
 
     fn ids<const N: usize>() -> [ImageId; N] {
         let mut document = Document::default();
@@ -904,16 +929,17 @@ mod tests {
 
     #[test]
     fn what_is_not_drawn_is_named_and_a_picture_of_nothing_else_is_a_grey_box() {
-        let (lines, notes) = inside(&[TEXT, (RECTANGLE, &[0, 0, 10, 10])]);
+        let (lines, notes) = inside(&[GRADIENT, (RECTANGLE, &[0, 0, 10, 10])]);
         assert_eq!(lines.len(), 2);
-        assert_eq!(notes, ["text in EMF and WMF pictures is not drawn"]);
+        let gradients = "colour gradients in EMF and WMF pictures are not drawn";
+        assert_eq!(notes, [gradients]);
 
-        let (lines, notes) = in_frame(&emf(100, 100, &[TEXT]));
+        let (lines, notes) = in_frame(&emf(100, 100, &[GRADIENT]));
         assert_eq!(lines, None);
         assert_eq!(
             notes,
             [
-                "text in EMF and WMF pictures is not drawn",
+                gradients,
                 "EMF and WMF pictures that hold only what is not drawn are drawn as grey boxes",
             ]
         );
@@ -930,6 +956,58 @@ mod tests {
         assert!(notes.concat().contains("cannot be read"), "{notes:?}");
         let again = drawn(&mut metafiles, id, &emf(1, 1, &[]), frame, frame);
         assert_eq!(again, (None, notes));
+    }
+
+    #[test]
+    fn a_picture_with_text_is_a_grey_box_whatever_else_it_holds() {
+        const BOX: (u32, &[i32]) = (RECTANGLE, &[0, 0, 10, 10]);
+        // The text's own background is left out, unless a picture says otherwise.
+        const CLEAR: (u32, &[i32]) = (18, &[1]);
+        const OPAQUE: (u32, &[i32]) = (18, &[2]);
+        // One character, by the start of its text and its place in the record.
+        let text = |ch: char| {
+            [
+                0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 76, 0, 0, 0, 0, 0, 0, ch as i32,
+            ]
+        };
+        let (letter, space) = (text('A'), text(' '));
+        let (letter, space) = ((TEXT, &letter[..]), (TEXT, &space[..]));
+        // A font of 10 units, underlined or struck out, selected.
+        let font = |lines: i32| {
+            let mut font = [0; 24];
+            (font[0], font[1], font[5], font[6]) = (1, -10, 400, lines);
+            font
+        };
+        let (under, through) = (font(1 << 8), font(1 << 16));
+        let (under, through) = ((FONT, &under[..]), (FONT, &through[..]));
+        let select = (SELECT, &[1][..]);
+        // A path around the text, which its letters would be a part of.
+        let (begin, end) = ((59, &[][..]), (60, &[][..]));
+
+        let grey_box = (
+            None,
+            vec!["EMF and WMF pictures that hold text are drawn as grey boxes".to_owned()],
+        );
+        for records in [
+            &[CLEAR, BOX, letter][..],
+            &[CLEAR, letter, GRADIENT, BOX],
+            &[CLEAR, letter],
+            &[CLEAR, BOX, begin, letter, end],
+            &[OPAQUE, BOX, space],
+            &[CLEAR, BOX, under, select, space],
+            &[CLEAR, BOX, through, select, space],
+        ] {
+            assert_eq!(in_frame(&emf(100, 100, records)), grey_box, "{records:?}");
+        }
+        // Spaces that show nothing take nothing away, those of a symbol font neither.
+        let symbol = font(2 << 24);
+        for records in [
+            &[CLEAR, BOX, space][..],
+            &[CLEAR, BOX, (FONT, &symbol), select, space],
+        ] {
+            let (lines, notes) = inside(records);
+            assert_eq!((lines.len(), notes.len()), (2, 0), "{lines:?} {notes:?}");
+        }
     }
 
     #[test]
@@ -959,11 +1037,16 @@ mod tests {
     const COST: usize = 10 + 2 * PATH_COST;
 
     #[test]
-    fn paths_cost_their_points_their_dashes_and_their_settings() {
+    fn paths_and_texts_cost_what_drawing_them_takes() {
         let frame = bounds(0.0, 0.0, 10.0, 10.0);
         let pen = pen(0x1_0007, 5, &[10, 5, 20, 5]);
         let dashed = [(PEN, &pen[..]), (SELECT, &[1]), LINE];
         let clipped = [&[(CLIP, &[10, 10, 90, 90][..])], &BOXES[..]].concat();
+        // Two spaces that show nothing, on no background.
+        let spaces = [
+            0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 76, 0, 0, 0, 0, 0, 0, 0x20_0020,
+        ];
+        let spaces = [&[(18, &[1][..]), (TEXT, &spaces[..])], &BOXES[..]].concat();
         // A line of one curve from the corner, with 16-bit points.
         let curve: [(u32, &[i32]); 1] = [(85, &[0, 0, 99, 99, 4, 0, 50, 50 << 16, 50 << 16 | 50])];
         for (records, cost) in [
@@ -971,6 +1054,7 @@ mod tests {
             (&dashed, 2 + 4 + PATH_COST),
             (&curve, 1 + 3 + PATH_COST),
             (&clipped, 5 + PATH_COST + COST),
+            (&spaces, 2 + PATH_COST + COST),
         ] {
             let mut metafiles = Metafiles::default();
             let [id] = ids();

@@ -45,9 +45,15 @@
 //! and reported, where it does not fit; endnotes whose first lines do not fit beside the rest
 //! of a footnote go to the next page with their separator; a page break that ends the text's
 //! last paragraph sends the notes to the next page, and a last paragraph kept with the next
-//! is kept with the separator; the text goes around floating objects anchored in the notes as
-//! around its own; the list numbers of each note count from their start, as those of a
-//! footnote do; and a note whose only references are hidden is left out with them.
+//! is kept with the separator; floating pictures and text boxes of the notes are placed as
+//! the body's, their text and the separator go around them and around the floating objects
+//! and tables of the text above, but the continuation separator and notice do not, which is
+//! reported, and a separator longer than any room they leave it is as long as the widest;
+//! the list numbers of each note count from their start, as those of a footnote do; and a
+//! note whose only references are hidden is left out with them.
+//!
+//! A table of a note does not float, whatever its position: it is laid out in the text,
+//! since Word ignores the position (MS-OI29500 §17.4.57(b)).
 
 use std::collections::HashSet;
 
@@ -68,6 +74,7 @@ use crate::itemize::{FieldValues, computed, hidden};
 use crate::lines::Line;
 use crate::lists::Counters;
 use crate::report::{Location, ReportKind, Step};
+use crate::wrap::Exclusion;
 
 /// What of the endnotes a paragraph or table of the flow is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +210,8 @@ impl Endnotes {
             .blocks(blocks)?;
             for flowed in out.iter_mut().skip(start) {
                 flowed.endnote = Some(endnote);
+                // Word reads no position of a table in a note (MS-OI29500 §17.4.57(b)).
+                flowed.floats = false;
             }
             report_list_formats(&counters, fonts);
             Ok(())
@@ -332,7 +341,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 
     /// Whether the endnotes under the separator before part `from` of `flow` end within
-    /// `room`, from part `index` on, and of a paragraph from the line given on.
+    /// `room`, from part `index` on, and of a paragraph from the line given on. They are
+    /// measured as if their text went around nothing: where going around an object takes the
+    /// rest to the next page after all, the notice finds no room, and is left out and
+    /// reported.
     fn rest_fits(
         &mut self,
         flow: &[Flowed<'d>],
@@ -403,7 +415,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
             return Ok(());
         }
-        self.put_continuation(&notice, (top, space));
+        if self.put_continuation(&notice, (top, space)) {
+            if let Some(page) = self.pages.last_mut() {
+                page.notice_bottom = Some(Pt(top + notice.height));
+            }
+        }
         Ok(())
     }
 
@@ -427,7 +443,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
 
     /// Draws `laid`, a continuation separator or notice, on the current page with its top at
     /// `y`, `space` below what is above it, and returns whether it does: not where it is left
-    /// out for what it costs.
+    /// out for what it costs. It goes around no object of the page, nor a table of its header
+    /// or footer, which is reported; an object that comes to a separator later, `put` reports.
     fn put_continuation(&mut self, laid: &NoteLayout<'d>, (y, space): (f64, f64)) -> bool {
         let Some(page) = self.pages.last() else {
             return false;
@@ -452,6 +469,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let Some((items, floats)) = self.painted(laid, span, origin, page_box) else {
             return false;
         };
+        let meets = |band: &Exclusion| band.meets(y, y + laid.height);
+        let over = self.pages.last().is_some_and(|page| {
+            page.exclusions.iter().any(meets)
+                || page.frame_tables.iter().any(|table| meets(&table.band))
+        });
+        if let Some(first) = laid.first().filter(|_| over) {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &first.location,
+                "the continuation separator and notice of endnotes do not go around floating \
+                 objects and tables yet: they run over or under them"
+                    .to_owned(),
+            );
+        }
         if let Some(page) = self.pages.last_mut() {
             page.items.extend(items);
             page.floats.extend(floats);

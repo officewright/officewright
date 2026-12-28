@@ -22,6 +22,16 @@ impl<'a> Fields<'a> {
         Some(head)
     }
 
+    /// The next `N` bytes, zeros for those past the end.
+    pub(crate) fn padded<const N: usize>(&mut self) -> [u8; N] {
+        let mut all = [0; N];
+        let given = self.take(self.left().min(N)).unwrap_or_default();
+        for (byte, &given) in all.iter_mut().zip(given) {
+            *byte = given;
+        }
+        all
+    }
+
     fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
         let (head, rest) = self.data.split_first_chunk::<N>()?;
         self.data = rest;

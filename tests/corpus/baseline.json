@@ -1032,11 +1032,11 @@
       "text_score": 1.0
     },
     "tests/corpus/business/contract-hhs-sow-usability-testing.docx": {
-      "line_agreement": 0.9378,
-      "page_break_agreement": 0.0,
-      "ssim_mean": 0.5113,
-      "ssim_min": 0.4456,
-      "text_score": 0.6136
+      "line_agreement": 1.0,
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.8738,
+      "ssim_min": 0.7147,
+      "text_score": 1.0
     },
     "tests/corpus/business/contract-hhs-teaming-agreement.docx": {
       "line_agreement": 0.9864,
@@ -1075,9 +1075,9 @@
     },
     "tests/corpus/business/form-ec-state-aid-notification-de.docx": {
       "line_agreement": 0.9919,
-      "page_break_agreement": 0.9474,
-      "ssim_mean": 0.9304,
-      "ssim_min": 0.6728,
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.9448,
+      "ssim_min": 0.8094,
       "text_score": 0.9912
     },
     "tests/corpus/business/form-ec-state-aid-notification-el.docx": {
@@ -1104,7 +1104,7 @@
     "tests/corpus/business/form-gsa-reseller-form.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.841,
+      "ssim_mean": 0.8638,
       "ssim_min": 0.7234,
       "text_score": 1.0
     },
@@ -1157,15 +1157,15 @@
     "tests/corpus/business/report-hhs-usability-test-plan.docx": {
       "line_agreement": 0.2715,
       "page_break_agreement": 0.2222,
-      "ssim_mean": 0.5041,
+      "ssim_mean": 0.6065,
       "ssim_min": 0.0,
-      "text_score": 0.4971
+      "text_score": 0.4713
     },
     "tests/corpus/business/report-hhs-usability-test-report.docx": {
-      "line_agreement": 0.9408,
+      "line_agreement": 0.9756,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.751,
-      "ssim_min": 0.5945,
+      "ssim_mean": 0.9677,
+      "ssim_min": 0.9134,
       "text_score": 0.9915
     },
     "tests/corpus/business/report-usds-tech-challenge-playbook.docx": {
@@ -1967,11 +1967,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-cut-lines-14.docx": {
-      "line_agreement": 0.8333,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9782,
-      "ssim_min": 0.9692,
-      "text_score": 0.8015
+      "ssim_mean": 0.9937,
+      "ssim_min": 0.9906,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-cut-lines.docx": {
       "line_agreement": 1.0,
@@ -2016,10 +2016,10 @@
     },
     "tests/corpus/word-rules/E-footnote-no-room-14.docx": {
       "line_agreement": 1.0,
-      "page_break_agreement": 0.7778,
-      "ssim_mean": 0.9946,
-      "ssim_min": 0.9816,
-      "text_score": 0.85
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.9983,
+      "ssim_min": 0.9958,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-no-room-after-note.docx": {
       "line_agreement": 1.0,
@@ -2827,11 +2827,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-ptab.docx": {
-      "line_agreement": 0.3704,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9073,
-      "ssim_min": 0.8234,
-      "text_score": 0.8709
+      "ssim_mean": 0.9867,
+      "ssim_min": 0.9769,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-raised-below-picture-12.docx": {
       "line_agreement": 1.0,
@@ -3298,52 +3298,52 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-float-align.docx": {
-      "line_agreement": 0.8077,
+      "line_agreement": 0.5,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8982,
-      "ssim_min": 0.8796,
-      "text_score": 0.9746
+      "ssim_mean": 0.9415,
+      "ssim_min": 0.9034,
+      "text_score": 0.9952
     },
     "tests/corpus/word-rules/E-table-float-center-margins.docx": {
-      "line_agreement": 0.6154,
-      "ssim_mean": 0.8989,
-      "ssim_min": 0.8989,
-      "text_score": 0.8319
+      "line_agreement": 1.0,
+      "ssim_mean": 0.986,
+      "ssim_min": 0.986,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-float-many.docx": {
-      "line_agreement": 0.1626,
+      "line_agreement": 0.5285,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8399,
-      "ssim_min": 0.802,
-      "text_score": 0.9163
+      "ssim_mean": 0.9417,
+      "ssim_min": 0.8776,
+      "text_score": 0.9504
     },
     "tests/corpus/word-rules/E-table-float-pages-14.docx": {
-      "line_agreement": 0.82,
+      "line_agreement": 0.86,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.8698,
       "ssim_min": 0.0,
-      "text_score": 0.5953
+      "text_score": 0.6154
     },
     "tests/corpus/word-rules/E-table-float-pages.docx": {
-      "line_agreement": 0.845,
+      "line_agreement": 0.815,
       "page_break_agreement": 0.7,
       "ssim_mean": 0.7999,
       "ssim_min": 0.0,
       "text_score": 0.469
     },
     "tests/corpus/word-rules/E-table-float-text-14.docx": {
-      "line_agreement": 0.3941,
+      "line_agreement": 0.9706,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8609,
-      "ssim_min": 0.7808,
-      "text_score": 0.9795
+      "ssim_mean": 0.9774,
+      "ssim_min": 0.9533,
+      "text_score": 0.9945
     },
     "tests/corpus/word-rules/E-table-float-text.docx": {
-      "line_agreement": 0.3941,
+      "line_agreement": 0.9706,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8608,
-      "ssim_min": 0.7799,
-      "text_score": 0.9795
+      "ssim_mean": 0.9792,
+      "ssim_min": 0.9523,
+      "text_score": 0.9941
     },
     "tests/corpus/word-rules/E-table-header-repeat-limit.docx": {
       "line_agreement": 1.0,
