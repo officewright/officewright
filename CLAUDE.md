@@ -68,14 +68,15 @@ crates/
                         repeated, and a PAGE field in repeated header rows or in a row cut over
                         pages shows the number of one page only),
                         and draws the part of a picture its crop leaves over its whole frame, as Word
-                        does, the PDF holding only the pixels left of a PNG image, as long as
-                        cutting a document's images takes no more than `ImageAllowance` of
+                        does, the PDF holding only the pixels left of a PNG or JPEG image, as long
+                        as cutting a document's images takes no more than `ImageAllowance` of
                         officewright-pdf allows; past that the rest of a picture stays in the
                         PDF, hidden, and is reported (not yet: what a crop cuts off a JPEG image
-                        stays in the PDF, hidden, and is reported, and turned and mirrored
-                        pictures are drawn upright), EMF and WMF pictures as the vector
-                        graphics officewright-metafile reads in them (a grey box for one that cannot
-                        be read or holds only what is not drawn, both reported),
+                        that is damaged or of a rare kind stays in the PDF, hidden, and is
+                        reported, and turned and mirrored pictures are drawn upright), EMF and
+                        WMF pictures as the vector graphics officewright-metafile reads in them (a
+                        grey box for one that cannot be read, holds only what is not drawn, or is
+                        past what such pictures may cost a document, each reported),
                         and floating pictures where they are anchored (stacked behind or in
                         front of the text, the body's lines from the anchor paragraph on going
                         around those of the body that wrap text: square around the frame,
@@ -466,8 +467,9 @@ PDF output of officewright text-to-pdf (tests/pdf-output): qpdf --check without 
   the example images' page: pdfimages lists every JPEG and PNG as passed through, with a soft mask where its alpha
   needs one, or with its colours and alpha taken apart or decoded, pdftoppm
   shows their colours and transparency, a PNG with every filter type renders the same decoded by officewright as
-  unfiltered by poppler, a part cut out of a PNG taken back out of the PDF with pdfimages holds the part's pixels and
-  no others, the committed fuzz seeds equal images.py's output; the example synthetic's page: qpdf --check,
+  unfiltered by poppler, pdfimages takes parts cut out of the PNG and JPEG files back out of the PDF, whose pixels are
+  those of the part and, before a JPEG part's edge, repeat it, the committed fuzz seeds equal images.py's output; the
+  example synthetic's page: qpdf --check,
   pdftotext reads every line, pdftoppm shows synthetic italic slanted by a third and synthetic bold bolder; the example
   links' file: qpdf --check, each page's link annotations, the one action the annotations of each target share, and
   the name tree of the named destinations as qpdf --json gives them, every destination pdfinfo -dests lists, with its

@@ -72,6 +72,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "jpeg_part"
+path = "fuzz_targets/jpeg_part.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "layout_shape"
 path = "fuzz_targets/layout_shape.rs"
 test = false

@@ -44,6 +44,7 @@ mod font;
 mod glyphs;
 mod helvetica;
 mod image;
+mod jpeg;
 mod link;
 mod numbered;
 mod parts;
