@@ -45,6 +45,11 @@ crates/
                         system font index and font substitution with a report
   officewright-opc      ZIP, XML, OPC packages and Markup Compatibility (ECMA-376 Parts 2 and 3) shared
                         by the OOXML readers; ZIP and XML are our own code, DEFLATE is miniz_oxide
+  officewright-metafile  EMF and WMF pictures ([MS-EMF], [MS-WMF]) as steps to draw: paths filled and stroked
+                        inside clips, in the picture's own units, with what a picture holds and the
+                        steps leave out named (not yet: text, bitmaps, hatched and patterned fills,
+                        gradients, clips joined out of several areas, EMF+; the layout engine does
+                        not draw the steps yet)
   officewright-layout   page layout engine (shaping, text flow, line breaking, tables) — the core of DOCX→PDF;
                         its input is the layout IR (module `ir`), which the format crates build: public,
                         but exempt from semver until 1.0 and hidden in the docs unless feature `unstable-ir`;
@@ -422,7 +427,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 cargo test --workspace --all-features
 cargo fmt --check and cargo clippy -D warnings on the fuzz/ workspace (Linux/macOS; cargo-fuzz does not run on Windows)
 cargo deny check && cargo machete
-cargo package --list -p officewright-pdf, -font, -layout, -cli: no third-party data in the published crates
+cargo package --list -p officewright-pdf, -font, -layout, -metafile, -cli: no third-party data in the published crates
 & typos; taplo fmt --check; shellcheck scripts/*.sh .githooks/pre-commit; actionlint
 & scripts/check-corpus-size.py: every file of tests/corpus at most 1 MB, tests/corpus at most 100 MB
 & scripts/check-added-files.sh: no tracked Python bytecode, no file naming a home directory
