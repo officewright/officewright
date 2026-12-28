@@ -2076,10 +2076,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 }
                 // A tab gives its line no height of its own, whatever its font and size, with a
                 // leader or without one, and a line of tabs alone is as tall as an empty line
-                // (`E-tab-line-height.docx`, cases 01 to 15; #687, #801). The dots of a leader
-                // still count for how far down the line draws. A tab of the list label keeps
-                // the label's height, which has the same font: a hypothesis until a Word
-                // render.
+                // (`E-tab-line-height.docx`, cases 01 to 15, in mode 15; #687, #801; the same
+                // in the other modes is a hypothesis until a Word render). The dots of a
+                // leader still count for how far down the line draws. A tab of the list label
+                // keeps the label's height, which has the same font: a hypothesis until a
+                // Word render.
                 PieceKind::Tab { item, leader } => {
                     let style = item_style(self.itemized, *item)
                         .filter(|&style| !self.style_is_symbol(style));
