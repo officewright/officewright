@@ -282,8 +282,9 @@ impl Run {
         &self.text
     }
 
-    /// The text the PDF gives for the run: the document's, but for lower-case letters drawn
-    /// as small capitals, which stand for those capitals.
+    /// The text the PDF gives for the run: the document's, but for the characters drawn as
+    /// capitals, which stand for those capitals, and those of a symbol font, which stand for
+    /// their codes.
     pub fn source(&self) -> &str {
         &self.source
     }

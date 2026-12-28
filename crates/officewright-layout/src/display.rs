@@ -1216,21 +1216,15 @@ impl Painting<'_, '_, '_> {
         };
         // Each glyph stands for the leader's character, as in Word's PDF text, which reads
         // the dots of a dot leader (E-tab-leader's reference); the tab itself has no text.
-        // In a symbol font that is installed and has the character's code U+F000 above it,
-        // the glyphs stand for that code, as text in such a font does: Word's PDF reads the
-        // leaders of a tab in Officewright Test Symbol as U+F05F, U+F02E, U+F02D and
-        // U+F0B7 (E-tab-leader-no-underscore, cases 01 to 05), whatever font draws them.
-        let code = char::from_u32(0xF000 | u32::from(character))
-            .filter(|_| choice.installed)
-            .filter(|&code| {
-                choice.face.is_some_and(|id| {
-                    self.fonts.has_glyph(id, code)
-                        && self
-                            .fonts
-                            .face(id)
-                            .is_some_and(|face| face.face().is_symbol())
-                })
-            });
+        // In a symbol font that has the character's code U+F000 above it, or that is not
+        // installed, the glyphs stand for that code, as text in such a font does: Word's PDF
+        // reads the leaders of a tab in Officewright Test Symbol as U+F05F, U+F02E, U+F02D
+        // and U+F0B7 (E-tab-leader-no-underscore, cases 01 to 05), whatever font draws them.
+        let symbol = self.fonts.is_symbol(look.family, choice);
+        let code = char::from_u32(0xF000 | u32::from(character)).filter(|&code| {
+            let drawn = |id| self.fonts.has_glyph(id, code);
+            symbol && (!choice.installed || choice.face.is_some_and(drawn))
+        });
         let text = code.unwrap_or(character).to_string();
         let choice = match choice.face {
             Some(id) if self.fonts.has_glyph(id, character) => choice,
@@ -1720,9 +1714,7 @@ fn half_point(points: f64) -> f64 {
 }
 
 /// The glyphs `placed` of `piece` in clusters, each with the text it stands for: the
-/// source characters of its drawn characters, each source character with the cluster
-/// that draws the first character drawn for it (`SS`, the capitals of `ß`, go with the
-/// first `S`). A cluster's text runs to the next cluster's start in the text, whichever
+/// source characters of its drawn characters. A cluster's text runs to the next cluster's start in the text, whichever
 /// order the glyphs are in (right-to-left text has them backwards). Soft hyphens and
 /// zero-width spaces stand for no text, and a cluster of nothing else is left out. `tables`
 /// are the run's when its characters correspond one to one.
@@ -1783,27 +1775,15 @@ fn clusters(
 }
 
 /// The source text of the drawn bytes `drawn` of `run`, whose drawn characters do not
-/// correspond one to one to its source characters: the source of every drawn character
-/// in `drawn` that is the first drawn for its source character.
+/// correspond one to one to its source characters.
 fn expanded_source(itemized: &Itemized, run: &TextRun, drawn: Range<usize>) -> String {
     let first = run.sources.partition_point(|(at, _)| *at < drawn.start);
-    let mut previous = first
-        .checked_sub(1)
-        .and_then(|index| run.sources.get(index))
-        .map(|(_, source)| source);
-    let mut text = String::new();
-    for (_, source) in run
-        .sources
+    run.sources
         .iter()
         .skip(first)
         .take_while(|(at, _)| *at < drawn.end)
-    {
-        if previous != Some(source) {
-            text.push_str(itemized.source.get(source.clone()).unwrap_or(""));
-        }
-        previous = Some(source);
-    }
-    text
+        .filter_map(|(_, source)| itemized.source.get(source.clone()))
+        .collect()
 }
 
 /// The spans of `placed` that are words, leaving out spaces, where the glyphs are. The
@@ -3138,9 +3118,11 @@ mod tests {
         // case 04). Symb is a symbol font with a glyph at U+F02D, and none for `-`: the
         // leader is drawn from Dash, which has `-`, and stands for U+F02D. In the test font
         // and in Rais, no symbol fonts, the latter with a glyph at U+F02D, the same leader
-        // stands for `-`; a dot leader in Symb, which has no glyph at U+F02E, for `.`; and a
-        // hyphen leader in Wingdings, which is not installed, for `-`, though the font that
-        // stands in, a copy of Symb named Arial, is a symbol font.
+        // stands for `-`; a dot leader in Symb, which has no glyph at U+F02E, for `.`; a
+        // hyphen leader in Wingdings and in Wingdings 2, which are not installed, for U+F02D,
+        // as text in them does; and one in Verdana, which is not installed either and no
+        // symbol font, for `-`, though the font that stands in for all three, a copy of
+        // Symb named Arial, is a symbol font.
         let sym = renamed(
             crate::testing::with_symbol_hyphen(minimal()),
             "Officewright Symb",
@@ -3158,7 +3140,9 @@ mod tests {
             ("Officewright Test", TabLeader::Hyphen, "-"),
             ("Officewright Rais", TabLeader::Hyphen, "-"),
             ("Officewright Symb", TabLeader::Dot, "."),
-            ("Wingdings", TabLeader::Hyphen, "-"),
+            ("Wingdings", TabLeader::Hyphen, "\u{F02D}"),
+            ("Wingdings 2", TabLeader::Hyphen, "\u{F02D}"),
+            ("Verdana", TabLeader::Hyphen, "-"),
         ] {
             let fonts = vec![
                 minimal(),

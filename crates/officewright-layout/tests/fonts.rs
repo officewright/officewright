@@ -442,9 +442,11 @@ fn a_symbol_00ad_of_a_font_that_is_no_symbol_font_is_a_hyphen_in_that_font() -> 
     // cases 06 and 07; #734): a non-breaking hyphen at the advance of Noto Sans's soft
     // hyphen, whose text is a hyphen-minus. Its symbol F0AD is U+F0AD, which it has no
     // glyph for, in a run of its own, as Word draws it (#509). Carlito has no soft hyphen:
-    // its symbol 00AD is U+F0AD. It is a run of its own: Carlito asked for by name is
-    // another PDF font than Carlito drawn for Calibri, which gives Calibri's typographic
-    // ascent (#649), as Word draws the text and the symbol in two fonts.
+    // its symbol 00AD is a hyphen all the same. It is a run of its own: Carlito asked for by
+    // name is another PDF font than Carlito drawn for Calibri, which gives Calibri's
+    // typographic ascent (#649), as Word draws the text and the symbol in two fonts. In
+    // Calibri itself, which is not installed, the hyphen is part of the word, and in Arial it
+    // is Liberation Sans's.
     let book = book()?;
     let mut document = Document::default();
     let id = document.add_run_style(
@@ -501,10 +503,78 @@ fn a_symbol_00ad_of_a_font_that_is_no_symbol_font_is_a_hyphen_in_that_font() -> 
         runs("Carlito", 0x00AD)?,
         [
             run("ab", "Carlito"),
-            run("\u{F0AD}", "Carlito"),
+            run("\u{2011}", "Carlito"),
             run("cd", "Carlito")
         ]
     );
+    assert_eq!(runs("Calibri", 0x00AD)?, [run("ab\u{2011}cd", "Carlito")]);
+    assert_eq!(
+        runs("Arial", 0x00AD)?,
+        [
+            run("ab", "Carlito"),
+            run("\u{2011}", "Liberation Sans"),
+            run("cd", "Carlito")
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_symbol_of_a_text_font_that_is_not_installed_is_the_character_in_the_font_drawn_for_it()
+-> TestResult {
+    // Word reads symbols 0041 and 00E9 of Noto Sans as `A` and `é`, as written
+    // (`E-sym-plain-font`, cases 04 and 05). A font that is not installed draws them so with
+    // the font that stands in for it, or one that has the character; a code at U+F0xx, which
+    // that font need not have the same glyph for, is drawn with its missing-glyph shape and
+    // reported.
+    let book = book()?;
+    let mut document = Document::default();
+    let id = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Calibri"))
+            .with_size(Pt(11.0)),
+    );
+    for (font, code, text, face, missing) in [
+        ("Arial", 0x00A7, "\u{A7}", "Liberation Sans", false),
+        ("Arial", 0x00A0, "\u{A0}", "Liberation Sans", false),
+        (
+            "Times New Roman",
+            0x00B0,
+            "\u{B0}",
+            "Liberation Serif",
+            false,
+        ),
+        (
+            "Times New Roman",
+            0x00B7,
+            "\u{B7}",
+            "Liberation Serif",
+            false,
+        ),
+        ("Calibri", 0x0041, "A", "Carlito", false),
+        ("Garamond", 0x00E9, "\u{E9}", "Liberation Serif", false),
+        ("Arial", 0xF0A7, "\u{F0A7}", "Liberation Sans", true),
+    ] {
+        let paragraph = fuzzing::paragraph(&book, &document, &[Inline::symbol(font, code, id)]);
+        let runs: Vec<(&str, &str, Option<&str>)> = paragraph
+            .runs()
+            .iter()
+            .map(|run| (run.text(), run.source(), run.face()))
+            .collect();
+        assert_eq!(runs, [(text, text, Some(face))], "{font} {code:04X}");
+        let reported = paragraph
+            .report()
+            .iter()
+            .any(|entry| entry.message().contains("cannot be drawn"));
+        assert_eq!(reported, missing, "{font} {code:04X}");
+    }
+    // A control character is no tab or break of the line: it is drawn with a missing-glyph
+    // shape too.
+    for (code, drawn) in [(0x0009, "\u{F009}"), (0x0085, "\u{F085}")] {
+        let paragraph = fuzzing::paragraph(&book, &document, &[Inline::symbol("Arial", code, id)]);
+        let texts: Vec<&str> = paragraph.runs().iter().map(|run| run.text()).collect();
+        assert_eq!(texts, [drawn], "{code:04X}");
+    }
     Ok(())
 }
 

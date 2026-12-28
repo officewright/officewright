@@ -16,7 +16,7 @@ use unicode_script::UnicodeScript;
 use crate::ir::{Document, FontDescription, FontDesign};
 use crate::report::{LayoutReport, Location, ReportKind};
 use crate::shape::ShapingFace;
-use crate::symbol::SymbolFont;
+use crate::symbol::{SymbolFont, is_symbol_family};
 
 /// The face a family and style resolve to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +30,9 @@ pub(crate) struct Choice {
     /// The face is the family itself (or the font Windows takes for its name), not a
     /// substitute or a fallback.
     pub(crate) installed: bool,
+    /// The family has a free font of the same widths (Liberation Sans for Arial), installed
+    /// or not: it is a font for text, whatever a document says of it.
+    pub(crate) has_twin: bool,
     /// The face stands in for a font whose PDF Word writes with its typographic ascent
     /// (Carlito for Calibri), so its text is drawn with a PDF font that gives the face's
     /// own typographic ascent
@@ -142,6 +145,26 @@ impl<'a> Fonts<'a> {
         }
     }
 
+    /// Whether `family`, whose font is `choice`, is a symbol font, whose characters are
+    /// codes: the installed font is one, or the one that is not installed is known to be
+    /// one, by its name or by the character set the document's font table gives
+    /// ([`FontDesign::Symbol`]), as it gives it for Wingdings 2 in
+    /// `letter-dol-cobra-election-notice`. Some tables give it for a common font too, such
+    /// as Times New Roman, which that does not make one.
+    pub(crate) fn is_symbol(&mut self, family: &str, choice: Choice) -> bool {
+        match choice.face.filter(|_| choice.installed) {
+            Some(face) => self
+                .face(face)
+                .is_some_and(|shaping| shaping.face().is_symbol()),
+            None => {
+                let described = self.described.get(&family.trim().to_lowercase());
+                is_symbol_family(family)
+                    || (!choice.has_twin
+                        && described.is_some_and(|font| font.design() == FontDesign::Symbol))
+            }
+        }
+    }
+
     fn resolve(&mut self, family: &str, bold: bool, italic: bool) -> Choice {
         let request = self.request(family, bold, italic);
         let resolution = self.resolver.resolve(&request);
@@ -155,6 +178,8 @@ impl<'a> Fonts<'a> {
                 resolution.kind(),
                 ResolutionKind::Exact | ResolutionKind::Alias
             ),
+            has_twin: resolution.kind() == ResolutionKind::MetricCompatible
+                || resolution.uninstalled_substitute().is_some(),
             typographic_ascent: resolution.typographic_ascent(),
         }
     }
@@ -293,6 +318,7 @@ impl<'a> Fonts<'a> {
             synthetic_bold: bold && weight < 600,
             synthetic_italic: italic && !is_italic,
             installed: false,
+            has_twin: false,
             typographic_ascent: false,
         })
     }

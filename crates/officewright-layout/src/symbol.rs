@@ -221,6 +221,24 @@ const WINGDINGS: [(u8, char); 10] = [
     (0xFC, '\u{2713}'), // check mark
 ];
 
+/// Other symbol fonts that come with Windows and Office, in lower case: their characters
+/// are codes of pictures, which no table here gives Unicode characters.
+const OTHERS: [&str; 5] = [
+    "marlett",
+    "mt extra",
+    "webdings",
+    "wingdings 2",
+    "wingdings 3",
+];
+
+/// Whether `family` is known by its name to be a symbol font.
+pub(crate) fn is_symbol_family(family: &str) -> bool {
+    SymbolFont::of(family).is_some()
+        || OTHERS
+            .iter()
+            .any(|name| family.trim().eq_ignore_ascii_case(name))
+}
+
 /// A symbol font whose codes have Unicode characters here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SymbolFont {

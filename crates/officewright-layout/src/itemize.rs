@@ -49,8 +49,10 @@ pub(crate) struct Itemized {
     pub(crate) text: String,
     /// The text the PDF gives for copying and searching: the document's, but for the
     /// characters drawn as capitals (`w:caps`, and lower-case letters in small capitals),
-    /// which stand for the capitals drawn, as in Word's PDF (E-greek-caps's and
-    /// E-smallcaps-15's references).
+    /// which stand for the capitals drawn (E-greek-caps's and E-smallcaps-15's
+    /// references), those of a symbol font, which stand for their codes
+    /// ([`read_as_symbol`]), and symbol 00AD of another font, which stands for the hyphen
+    /// drawn, all as in Word's PDF.
     pub(crate) source: String,
     pub(crate) items: Vec<Item>,
     /// The bytes of the drawn text that each `PAGE` field the layout computes shows.
@@ -122,8 +124,8 @@ pub(crate) struct TextRun {
     /// Its bytes of [`Itemized::source`].
     pub(crate) source: Range<usize>,
     /// Where its drawn characters do not correspond one to one to its source characters,
-    /// as capitals for `ß` (`SS`) and a symbol whose code is no character: the bytes of
-    /// the source of every drawn character, by the drawn character's first byte. Empty
+    /// as a symbol whose code is no character has none: the bytes of the source of every
+    /// drawn character, by the drawn character's first byte. Empty
     /// when they correspond one to one.
     pub(crate) sources: Vec<(usize, Range<usize>)>,
     pub(crate) style: RunStyleId,
@@ -583,15 +585,14 @@ impl Builder<'_, '_, '_> {
         // letter drawn as a capital in Greek: a combining tonos after it is left out, as
         // one composed with it is, and a combining dialytika with a tonos keeps the
         // dialytika. Hypothesis until a Word render: no case of `E-greek-caps` has a
-        // combining tonos in Greek; in English Word keeps it (cases 03 and 04). The source
-        // of what capitals draw is what they draw (below), so the source leaves the tonos
-        // out too.
+        // combining tonos in Greek; in English Word keeps it (cases 03 and 04) after a
+        // letter without a dialytika. That it keeps it after one with a dialytika too, where
+        // it draws the composed ΐ without (case 01), is a hypothesis. The source of what
+        // capitals draw is what they draw (below), so the source leaves the tonos out too.
         let mut raised_greek = false;
         for ch in text.chars() {
             if raised_greek && ch == '\u{344}' {
-                let source_start = self.out.source.len();
-                self.out.source.push('\u{308}');
-                let source = source_start..self.out.source.len();
+                let source = self.push_source(Some('\u{308}'));
                 self.character('\u{308}', source, id, style, false);
                 continue;
             }
@@ -622,33 +623,26 @@ impl Builder<'_, '_, '_> {
             // ΆΛΛΕΣ (case 05), Μάιος in `w:caps` and `w:smallCaps` ΜΑΙΟΣ in Greek and
             // ΜΆΙΟΣ in English, as drawn (cases 06, 07, 09 and 10), and ἄ, left small,
             // ἄ (case 12); in `E-smallcaps-15` hamburg in small capitals reads HAMBURG.
-            // That Latin and Cyrillic in `w:caps` read so too is a hypothesis: no
-            // reference has lower case typed in `w:caps` in them (#768).
-            let source_start = self.out.source.len();
-            if upper {
-                self.out.source.extend(&drawn);
-            } else {
-                self.out.source.push(ch);
-            }
-            let source = source_start..self.out.source.len();
-            // The characters drawn for one character of the source (ŉ in capitals is ʼN)
-            // stay together, in the look and script of the first, and with its source,
-            // which the first may have made read otherwise (a symbol font's).
+            // A list label "a." in `w:caps` reads "A." (`E-list-label-mark-style`, case 04).
+            // That Latin and Cyrillic typed in lower case in `w:caps` read so too is a
+            // hypothesis (#768), and so is that Word draws the capitals Unicode gives for a
+            // letter without one of its own (ß, ŉ, ﬁ) or with one in another script (µ): no
+            // reference shows either.
             let mut drawn = drawn.into_iter();
             if let Some(first) = drawn.next() {
-                self.character(first, source.clone(), id, style, small);
+                let source = self.push_source(Some(first));
+                self.character(first, source, id, style, small);
             }
+            // Capitals of several characters (ŉ is ʼN) have the look and script of the
+            // first, and each stands for itself.
             for ch in drawn {
+                let source = self.push_source(Some(ch));
                 match self.pending.last() {
                     Some(previous) => {
-                        let (look, script, source) = (
-                            previous.look.clone(),
-                            previous.script,
-                            previous.source.clone(),
-                        );
+                        let (look, script) = (previous.look.clone(), previous.script);
                         self.push_as(ch, source, look, script);
                     }
-                    None => self.character(ch, source.clone(), id, style, small),
+                    None => self.character(ch, source, id, style, small),
                 }
             }
         }
@@ -671,26 +665,38 @@ impl Builder<'_, '_, '_> {
         let choice = self.fonts.choose(font, bold, italic);
         let written = char::from_u32(code);
         let table = SymbolFont::of(font);
+        let symbol = self.fonts.is_symbol(font, choice);
+        let low = code & 0xFF;
+        let size = drawn_size(&style, style.size(), false);
+        // Symbol 00AD of a font that is no symbol font is no soft hyphen: Word draws it as a
+        // hyphen in mid-line, in the symbol's font and size, ends no line at it and cuts the
+        // word it is in where the word overflows ("Hamburgefontsiv-Hamburgefont" / "siv"),
+        // and its PDF's text has a hyphen-minus there (`E-sym-plain-font`, cases 06 and 07,
+        // Noto Sans between Calibri; #734). It is drawn as a non-breaking hyphen, which no
+        // line ends before or after, and which the shaper draws with the font's glyph for
+        // it, or its hyphen-minus where it has none (#719): Noto Sans's soft hyphen,
+        // non-breaking hyphen and hyphen-minus have one advance. That other fonts are drawn
+        // so, those without a soft hyphen included, is a hypothesis.
+        if code == 0xAD && !symbol {
+            let source = self.push_source(Some('-'));
+            let face = self.face_for(NON_BREAKING_HYPHEN, choice, &style, bold, italic, font);
+            let look = self.look(id, &style, face, size, style.size(), Slot::Ascii);
+            self.push(NON_BREAKING_HYPHEN, source, look);
+            return;
+        }
         // The font itself. A symbol font maps its codes at U+F020 to U+F0FF, or at U+0020
         // to U+00FF, and a code of either range stands for the same symbol. Another font
         // draws the code as it is written: Word draws symbol F0AD of Noto Sans with its
         // missing-glyph shape, not as U+00AD, a soft hyphen, and breaks no line at it
         // (`E-soft-hyphen-font`, cases 03 and 04; #509). That it draws its other codes so
         // too is a hypothesis.
-        let low = code & 0xFF;
         // What is drawn where the font has no glyph for the code: the code as written in a
         // font that is no symbol font, with its missing-glyph shape, but for a control
         // character, a space and a character that attaches to the one before, whose part in
         // the line (a break, a tab, a soft hyphen) it would take; else the code U+F000 above
         // the low byte, which has none.
         let mut missing = 0xF000 | low;
-        let installed = choice.face.filter(|_| choice.installed);
-        let symbol = installed.is_some_and(|face| {
-            self.fonts
-                .face(face)
-                .is_some_and(|shaping| shaping.face().is_symbol())
-        });
-        if let Some(face) = installed {
+        if let Some(face) = choice.face.filter(|_| choice.installed) {
             let codes = if symbol {
                 [Some(0xF000 | low), Some(low)]
             } else {
@@ -702,23 +708,6 @@ impl Builder<'_, '_, '_> {
             };
             for ch in codes.into_iter().flatten().filter_map(char::from_u32) {
                 if self.fonts.has_glyph(face, ch) {
-                    let size = drawn_size(&style, style.size(), false);
-                    // Symbol 00AD of a font that is no symbol font is no soft hyphen: Word
-                    // draws it as a hyphen in mid-line, in the symbol's font and size, ends
-                    // no line at it and cuts the word it is in where the word overflows
-                    // ("Hamburgefontsiv-Hamburgefont" / "siv"), and its PDF's text has a
-                    // hyphen-minus there (`E-sym-plain-font`, cases 06 and 07, Noto Sans
-                    // between Calibri; #734). It is drawn as a non-breaking hyphen, which
-                    // no line ends before or after, and which the shaper draws with the
-                    // font's glyph for it, or its hyphen-minus where it has none (#719):
-                    // Noto Sans's soft hyphen, non-breaking hyphen and hyphen-minus have
-                    // one advance. That other fonts are drawn so is a hypothesis.
-                    if ch == '\u{AD}' && !symbol {
-                        let source = self.push_source(Some('-'));
-                        let look = self.look(id, &style, choice, size, style.size(), Slot::Ascii);
-                        self.push(NON_BREAKING_HYPHEN, source, look);
-                        return;
-                    }
                     // In the PDF's text, a symbol font's symbol is the code it is drawn
                     // with ([`symbol_text`]); another font's, the code as written.
                     let text = if symbol {
@@ -738,15 +727,29 @@ impl Builder<'_, '_, '_> {
                 }
             }
         }
-        // In the PDF's text, the symbol of a font that is not installed, which Word draws
-        // from the font itself, is the code a symbol font is drawn with, U+F000 above its
-        // low byte: Word's PDF reads symbol 00A3 of Wingdings 2 as U+F0A3
+        // The font that stands in for one that is no symbol font draws the code as it draws
+        // text, but for a code at U+F000 to U+F0FF, which it need not have the same glyph
+        // for as the font itself.
+        if let Some(ch) =
+            written.filter(|ch| !symbol && !choice.installed && code <= 0xFF && !ch.is_control())
+        {
+            let source = self.push_source(written);
+            let face = self.face_for(ch, choice, &style, bold, italic, font);
+            let look = self.look(id, &style, face, size, style.size(), Slot::Ascii);
+            self.push(ch, source, look);
+            return;
+        }
+        // In the PDF's text, the symbol of a symbol font that is not installed, which Word
+        // draws from the font itself, is the code it is drawn with, U+F000 above its low
+        // byte: Word's PDF reads symbol 00A3 of Wingdings 2 as U+F0A3
         // (`letter-dol-cobra-election-notice`). So is the symbol of a symbol font that has
-        // no glyph for it. Another font's is the code as written.
-        let text = if installed.is_some() && !symbol {
-            written
-        } else {
+        // no glyph for it. Another font's is the code as written, installed or not: Word
+        // reads symbols 0041 and 00E9 of Noto Sans as `A` and `é` (`E-sym-plain-font`,
+        // cases 04 and 05).
+        let text = if symbol {
             char::from_u32(0xF000 | low).map(|drawn| symbol_text(code, drawn, table))
+        } else {
+            written
         };
         let source = self.push_source(text);
         // A symbol font that is not installed: its code as the Unicode character it
@@ -766,7 +769,6 @@ impl Builder<'_, '_, '_> {
                 );
                 // No symbol stands for a character that attaches (the tables' tests).
                 let face = self.face_for(ch, choice, &style, bold, italic, font);
-                let size = drawn_size(&style, style.size(), false);
                 let look = self.look(id, &style, face, size, style.size(), Slot::Ascii);
                 self.push(ch, source, look);
             }
@@ -790,7 +792,6 @@ impl Builder<'_, '_, '_> {
                         format!("symbol {code:04X} of \"{font}\" cannot be drawn: {why}"),
                     );
                 }
-                let size = drawn_size(&style, style.size(), false);
                 let look = self.look(id, &style, choice, size, style.size(), Slot::Ascii);
                 self.push(ch, source, look);
             }
@@ -836,15 +837,26 @@ impl Builder<'_, '_, '_> {
     }
 
     /// Whether `ch` of a run in `style` is a code of a symbol font: a character of U+0020 to
-    /// U+00FF whose font, by Word's rule, is an installed symbol font, which maps its codes
-    /// there or at U+F020 to U+F0FF, or one of the symbol fonts Word has ([`SymbolFont`])
-    /// where it is not installed. No reference has Symbol in capitals: that Word draws it as
-    /// typed, as it does Officewright Test Symbol, is a hypothesis, and so is that a
-    /// character outside that range is no code, and is capitalized.
+    /// U+00FF whose font, by Word's rule, is one ([`Fonts::is_symbol`]), which maps its codes
+    /// there or at U+F020 to U+F0FF; but not a soft hyphen, which no symbol font draws. No
+    /// reference has Symbol or Wingdings in capitals: that Word draws them as typed, as it
+    /// does Officewright Test Symbol, is a hypothesis, and so is that a character outside
+    /// that range is no code, and is capitalized.
     fn symbol_code(&mut self, ch: char, style: &RunStyle) -> bool {
-        if !('\u{20}'..='\u{FF}').contains(&ch) {
+        if !('\u{20}'..='\u{FF}').contains(&ch) || ch == '\u{AD}' {
             return false;
         }
+        let (_, _, family, choice) = self.font_of(ch, style);
+        self.fonts.is_symbol(family, choice)
+    }
+
+    /// The font of `ch` in a run of `style` by Word's rule: its slot, whether it is bold and
+    /// italic there, the family and the face chosen for it.
+    fn font_of<'s>(
+        &mut self,
+        ch: char,
+        style: &'s RunStyle,
+    ) -> (Slot, (bool, bool), &'s str, Choice) {
         let slot = slot(ch, style);
         let (bold, italic) = if slot == Slot::ComplexScript {
             (style.bold_complex_script(), style.italic_complex_script())
@@ -853,13 +865,7 @@ impl Builder<'_, '_, '_> {
         };
         let family = slot.family(style.fonts());
         let choice = self.fonts.choose(family, bold, italic);
-        match choice.face.filter(|_| choice.installed) {
-            Some(face) => self
-                .fonts
-                .face(face)
-                .is_some_and(|shaping| shaping.face().is_symbol()),
-            None => SymbolFont::of(family).is_some(),
-        }
+        (slot, (bold, italic), family, choice)
     }
 
     /// Adds `ch`, chosen a face by Word's rule, falling back to faces that have it.
@@ -882,22 +888,14 @@ impl Builder<'_, '_, '_> {
         if !own_run && self.attach(ch, &source) {
             return;
         }
-        let slot = slot(ch, style);
-        let complex = slot == Slot::ComplexScript;
-        let (bold, italic) = if complex {
-            (style.bold_complex_script(), style.italic_complex_script())
-        } else {
-            (style.bold(), style.italic())
-        };
-        let formatted_size = if complex {
+        let (slot, (bold, italic), family, choice) = self.font_of(ch, style);
+        let formatted_size = if slot == Slot::ComplexScript {
             style.size_complex_script()
         } else {
             style.size()
         };
         let size = drawn_size(style, formatted_size, small);
-        let family = slot.family(style.fonts()).to_owned();
-        let choice = self.fonts.choose(&family, bold, italic);
-        let table = SymbolFont::of(&family);
+        let table = SymbolFont::of(family);
         // A symbol font that is not installed: its codes stand for Unicode characters,
         // drawn from a font that has them.
         let symbol = table.filter(|_| !choice.installed);
@@ -921,12 +919,10 @@ impl Builder<'_, '_, '_> {
         // (`w:sym`, #509). Word's reference of `E-symbol-font.docx` keeps such a run whole
         // on its line (cases 01 and 07, #720). A soft hyphen stays one, a place to end a
         // line with a hyphen, as no reference shows one in a symbol font.
-        let installed = choice.face.filter(|_| choice.installed).filter(|&face| {
-            self.fonts
-                .face(face)
-                .is_some_and(|shaping| shaping.face().is_symbol())
-        });
-        let code = installed
+        let is_symbol = self.fonts.is_symbol(family, choice);
+        let code = choice
+            .face
+            .filter(|_| choice.installed && is_symbol)
             .filter(|_| ('\u{20}'..='\u{FF}').contains(&ch) && ch != '\u{AD}')
             .and_then(|face| {
                 char::from_u32(0xF000 | u32::from(ch))
@@ -935,14 +931,14 @@ impl Builder<'_, '_, '_> {
         // In the PDF's text, the characters of a symbol font read as Word's PDF reads them
         // ([`read_as_symbol`]): those it draws as codes, and all of a symbol font that is
         // not installed, which Word draws from the font itself.
-        let source = if symbol.is_some() || installed.is_some() {
-            let as_code = symbol.is_some() || code.is_some();
+        let source = if is_symbol {
+            let as_code = !choice.installed || code.is_some();
             self.read_source_as(source, |typed| read_as_symbol(typed, table, as_code))
         } else {
             source
         };
         let ch = code.unwrap_or(ch);
-        let face = self.face_for(ch, choice, style, bold, italic, &family);
+        let face = self.face_for(ch, choice, style, bold, italic, family);
         let look = self.look(id, style, face, size, formatted_size, slot);
         self.push(ch, source, look);
     }
@@ -1175,8 +1171,7 @@ impl Builder<'_, '_, '_> {
             // A run cut for its length ends where a cluster starts, as HarfRust forms
             // clusters in the run's face: a mark, a joiner or the rest of an Indic
             // syllable stays with its base, which the next run would otherwise draw after
-            // a dotted circle. Nor is it cut between the characters drawn for one
-            // character of the document (SS for ß). It ends after its last space that is
+            // a dotted circle. It ends after its last space that is
             // followed by such a start, else at the last such start. In a face HarfRust
             // cannot read, only marks and joiners stay with their base.
             if too_long {
@@ -1190,14 +1185,12 @@ impl Builder<'_, '_, '_> {
                 };
                 let starts_cluster = |i: usize| {
                     let joins = text_at(i).is_some_and(attaches);
-                    let same_source =
-                        pending.get(i).map(|p| &p.source) == pending.get(i - 1).map(|p| &p.source);
                     let shaped = clusters.as_ref().is_none_or(|starts| {
                         pending
                             .get(i)
                             .is_some_and(|placed| starts.binary_search(&placed.text.start).is_ok())
                     });
-                    !joins && !same_source && shaped
+                    !joins && shaped
                 };
                 let after_space = (start + 1..=end).rev().find(|&i| {
                     text_at(i - 1).is_some_and(char::is_whitespace) && starts_cluster(i)
@@ -1212,18 +1205,8 @@ impl Builder<'_, '_, '_> {
             };
             let script = scripts.get(start).copied().unwrap_or(Script::Common);
             let placed = pending.get(start..end).unwrap_or(&[]);
-            // Drawn characters that share a source character, or have none (a symbol
-            // whose code is no character), or stand for several (each of the capitals
-            // `SS` drawn for `ß` stands for both).
-            let source = &self.out.source;
-            let expanded = placed.iter().any(|placed| {
-                placed.source.is_empty()
-                    || source
-                        .get(placed.source.clone())
-                        .is_some_and(|text| text.chars().nth(1).is_some())
-            }) || placed
-                .windows(2)
-                .any(|pair| matches!(pair, [a, b] if a.source == b.source));
+            // A symbol whose code is no character has no source.
+            let expanded = placed.iter().any(|placed| placed.source.is_empty());
             let sources = if expanded {
                 placed
                     .iter()
@@ -1828,6 +1811,12 @@ mod tests {
         // small capitals the polytonic letters as smaller lower case (E-greek-caps, cases
         // 12 and 13).
         let mut setup = Setup::new(vec![minimal()]);
+        // The first and last letters of their block that have capitals are left so too.
+        for ch in ['\u{1F00}', '\u{1FF7}'] {
+            let caps = setup.style(plain(TEST).with_caps(true));
+            let (itemized, _, _) = setup.run(&[Inline::text(ch.to_string(), caps)]);
+            assert_eq!(itemized.text, ch.to_string());
+        }
         let typed = "\u{1F04} \u{1FC6} \u{1F66} \u{1F04}\u{3BB}\u{3BB}\u{3BF}\u{3C2}";
         let drawn = "\u{1F04} \u{1FC6} \u{1F66} \u{1F04}\u{39B}\u{39B}\u{39F}\u{3A3}";
         for language in ["en-US", "el-GR"] {
@@ -2376,8 +2365,8 @@ mod tests {
             assert!(text.len() <= MAX_RUN_BYTES);
             assert!(!text.starts_with('\u{301}'));
         }
-        // ß drawn as SS in capitals: both S stay in one run, and the runs' source does not
-        // overlap.
+        // ß drawn as SS in capitals: each S stands for itself, so a run may end between
+        // them, and the runs' source does not overlap.
         let caps = setup.style(plain(TEST).with_caps(true));
         // An A first, so that the limit falls between the two S of one ß.
         let text = format!("A{}", "\u{DF}".repeat(3000));
@@ -2387,8 +2376,8 @@ mod tests {
             let Item::Text(run) = item else { continue };
             assert_eq!(run.source.start, end, "{run:?}");
             end = run.source.end;
-            // Each S of one ß stands for both: a run cut between them would not match.
             assert_eq!(run.range.len(), run.source.len());
+            assert!(run.sources.is_empty(), "{run:?}");
         }
         assert_eq!(end, itemized.source.len());
     }
@@ -2437,13 +2426,13 @@ mod tests {
     #[test]
     fn a_symbol_00ad_of_a_font_that_is_no_symbol_font_is_a_hyphen_no_line_ends_at() {
         use crate::breaks::{BreakMap, Opportunity};
-        use crate::testing::with_low_symbol_cmap;
+        use crate::testing::{with_hyphen, with_low_symbol_cmap};
         // #734: Word draws symbol 00AD of Noto Sans between Calibri as a hyphen in Noto
         // Sans, ends no line at it, and its PDF's text has a hyphen-minus there
-        // (`E-sym-plain-font`, cases 06 and 07). Hyph is no symbol font and has a soft
-        // hyphen: its symbol 00AD is a non-breaking hyphen in its own run, font and size,
-        // whose text is a hyphen-minus.
-        let hyph = renamed(with_soft_hyphen(minimal()), "Officewright Hyph");
+        // (`E-sym-plain-font`, cases 06 and 07). Hyph is no symbol font and has a
+        // hyphen-minus: its symbol 00AD is a non-breaking hyphen, which the shaper draws with
+        // that, in its own run, font and size, whose text is a hyphen-minus.
+        let hyph = renamed(with_hyphen(minimal()), "Officewright Hyph");
         let mut setup = Setup::new(vec![minimal(), hyph]);
         let style = setup.style(plain(TEST));
         let other = setup.style(plain(TEST).with_size(Pt(20.0)));
@@ -2616,6 +2605,84 @@ mod tests {
     }
 
     #[test]
+    fn a_font_that_is_not_installed_is_a_symbol_font_where_it_is_known_to_be_one() {
+        use crate::ir::{FontDescription, FontDesign};
+        // Text in capitals in a symbol font Word has and the book does not is not
+        // capitalized, and reads as its codes: Word's PDF reads symbol 00A3 of Wingdings 2
+        // as U+F0A3 (`letter-dol-cobra-election-notice`), and "abc" in capitals in a symbol
+        // font as U+F061 to U+F063 (`E-symbol-font`, case 13). So is text in a font the
+        // document's font table calls a symbol font (`w:charset` 02); but not in Arial or
+        // Times New Roman, whatever the table says, with their free substitute installed or
+        // not, nor in a font nothing is known of.
+        let serif = crate::testing::with_family(minimal(), "Liberation Serif");
+        let sans = crate::testing::with_family(minimal(), "DejaVu Sans");
+        let mut setup = Setup::new(vec![minimal(), serif, sans]);
+        for (name, design) in [
+            ("Company Pictures", FontDesign::Symbol),
+            ("Arial", FontDesign::Symbol),
+            ("Times New Roman", FontDesign::Symbol),
+            ("Company Text", FontDesign::Serif),
+        ] {
+            let font = FontDescription::new(name).with_design(design);
+            setup.document.add_font(font);
+        }
+        for (family, symbol) in [
+            ("Wingdings 2", true),
+            ("wingdings 3", true),
+            ("Webdings", true),
+            ("MT Extra", true),
+            ("Marlett", true),
+            ("company pictures", true),
+            ("Arial", false),
+            ("Times New Roman", false),
+            ("Company Text", false),
+            ("Elsewhere", false),
+        ] {
+            let caps = setup.style(plain(family).with_caps(true));
+            let style = setup.style(plain(TEST));
+            let mut fonts = Fonts::for_document(&setup.book, &setup.document);
+            let inlines = [
+                Inline::text("abc", caps),
+                Inline::symbol(family, 0x0041, style),
+                Inline::symbol(family, 0x00A7, style),
+            ];
+            let itemized = itemize(&setup.document, &inlines, &mut fonts, &Location::default());
+            let expected = if symbol {
+                (
+                    "abc\u{F041}\u{F0A7}",
+                    "\u{F061}\u{F062}\u{F063}\u{F041}\u{F0A7}",
+                )
+            } else {
+                ("ABCA\u{A7}", "ABCA\u{A7}")
+            };
+            assert_eq!((&*itemized.text, &*itemized.source), expected, "{family}");
+        }
+    }
+
+    #[test]
+    fn capitals_look_at_the_font_of_each_character() {
+        // `w:ascii` Symbol and `w:hAnsi` another font: é is of the latter, so no code, and
+        // is capitalized between the codes of Symbol. The other way round, only é is a code.
+        let mut setup = Setup::new(vec![minimal()]);
+        for (ascii, high_ansi, text) in [
+            ("Symbol", TEST, "\u{F061}\u{C9}\u{F062}"),
+            (TEST, "Symbol", "A\u{F0E9}B"),
+        ] {
+            let fonts = RunFonts::new(ascii).with_high_ansi(high_ansi);
+            let style = setup.style(RunStyle::default().with_fonts(fonts).with_caps(true));
+            let (itemized, _, _) = setup.run(&[Inline::text("a\u{E9}b", style)]);
+            assert_eq!(itemized.source, text, "{ascii}");
+        }
+        // A soft hyphen in capitals goes with the letter before it, so no font is chosen
+        // for it, nor is one reported that is not installed.
+        let fonts = RunFonts::new(TEST).with_high_ansi("Garamond");
+        let style = setup.style(RunStyle::default().with_fonts(fonts).with_caps(true));
+        let (itemized, report, _) = setup.run(&[Inline::text("a\u{AD}a", style)]);
+        assert_eq!(itemized.text, "A\u{AD}A");
+        assert!(report.is_empty(), "{report:?}");
+    }
+
+    #[test]
     fn text_in_a_symbol_font_reads_as_word_s_pdf_reads_it() {
         use crate::testing::{with_symbol_cmap, with_symbol_small_a};
         // #774: Word's PDF reads text in an installed symbol font as the codes it draws,
@@ -2670,8 +2737,8 @@ mod tests {
         let (itemized, _, _) = setup.run(&[Inline::text("\u{DF}", caps)]);
         assert_eq!(itemized.text.chars().count(), 1, "{:?}", itemized.text);
         assert_eq!(itemized.source, "\u{F0DF}");
-        // `ﬁ`, no code of it, is capitalized to two characters, which share their source,
-        // read as codes, and cover it whole.
+        // `ﬁ`, no code of it, is capitalized to two characters: the first reads as the code
+        // it is of Symbol, and the second, which has the font of the first, as it is drawn.
         let (itemized, _, _) = setup.run(&[Inline::text("\u{FB01}", caps)]);
         assert_eq!(itemized.text.chars().count(), 2, "{:?}", itemized.text);
         let sources: Vec<&str> = itemized
@@ -2682,7 +2749,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(sources, ["\u{F046}\u{F049}"]);
+        assert_eq!(sources, ["\u{F046}I"]);
 
         // Symbol installed, as Word has it: a code written at U+F0xx reads as the table's
         // character, in text and as a symbol, and a letter as the code it is drawn with.
@@ -2826,10 +2893,10 @@ mod tests {
             [(itemized.text.len(), crate::breaks::Opportunity::Mandatory)]
         );
         assert_eq!(messages(&report).len(), 1, "{report:?}");
-        // Its symbols 00AD, a soft hyphen, 0081 and 0085, control characters, and 00A0, a space,
-        // which it has no glyphs for either, are drawn U+F000 above, in a run of their own,
-        // so that they take no part in the line; each is reported.
-        for code in [0x00AD, 0x0081, 0x0085, 0x00A0] {
+        // Its symbols 0081 and 0085, control characters, and 00A0, a space, which it has no
+        // glyphs for either, are drawn U+F000 above, in a run of their own, so that they
+        // take no part in the line; each is reported.
+        for code in [0x0081, 0x0085, 0x00A0] {
             let (itemized, report, _) = setup.run(&[
                 Inline::text("A", style),
                 Inline::symbol("Officewright Rais", code, style),
