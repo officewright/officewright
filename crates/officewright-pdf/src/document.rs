@@ -275,8 +275,8 @@ impl Document {
 
     /// Sets how the file stores page content, embedded fonts, and the samples and soft
     /// masks of images decoded from PNG files or made of pixels: [`Compression::Flate`]
-    /// unless set otherwise. JPEG files, and PNG files that go into the PDF as they are,
-    /// keep their own compression either way.
+    /// unless set otherwise. JPEG files, and the rows of PNG files that go into the PDF as
+    /// they are, are compressed either way.
     ///
     /// ```
     /// use officewright_pdf::{Compression, Font, PageSize, Pt, StandardFont, text_to_pdf};
