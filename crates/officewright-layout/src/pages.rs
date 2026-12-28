@@ -15578,7 +15578,7 @@ mod tests {
         use crate::ir::{
             AnchorVerticalAlign, AnchoredObject, HorizontalAnchor, InlineObject, LinkTarget,
             ObjectContent, Size, TextBox, TextBoxFit, VerticalAnchor, VerticalPlacement,
-            VerticalReference, Wrap,
+            VerticalReference, Wrap, WrapPoint,
         };
         // Text of `count` lines of 20 pt with 4 pt before and 6 after, in insets of 5 pt:
         // the frame is 20 pt taller than the lines.
@@ -15607,7 +15607,7 @@ mod tests {
             let content = ObjectContent::text_box(text_box);
             vec![Inline::Object(InlineObject::new(content, sized(height)))]
         };
-        let places: [(&str, Place<'_>); 7] = [
+        let places: [(&str, Place<'_>); 8] = [
             ("on its line", on_its_line),
             // Its frame reaches above the page, which is reported.
             ("on a line of exact height", on_its_line),
@@ -15626,6 +15626,14 @@ mod tests {
             ("wrapped top and bottom", &|text_box, height| {
                 let object = floating(text_box, height, VerticalAnchor::default());
                 vec![Inline::anchored(object.with_wrap(Wrap::TopAndBottom))]
+            }),
+            // Its outline is a triangle over the frame, whose slope follows the frame's height.
+            ("wrapped tight", &|text_box, height| {
+                let object = floating(text_box, height, VerticalAnchor::default());
+                let corners = [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+                let outline = corners.map(|(x, y)| WrapPoint::default().with_x(x).with_y(y));
+                let object = object.with_wrap(Wrap::Tight).with_wrap_polygon(outline);
+                vec![Inline::anchored(object)]
             }),
             ("in a link", &|text_box, height| {
                 let object = floating(text_box, height, VerticalAnchor::default());
