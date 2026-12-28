@@ -4980,7 +4980,7 @@ class Packages(unittest.TestCase):
                     self.assertRegex(words[0], r"^ \S", f"{doc.name}: {i}")
                     for word in words[1:]:
                         self.assertNotRegex(word, r"^\s", f"{doc.name}: {i}")
-        self.assertEqual(documents_with_notes, 50)
+        self.assertEqual(documents_with_notes, 53)
 
     def test_settings_follow_the_schema_order(self):
         # CT_Settings 17.15.1.78 is a sequence (here the elements the script writes), and so
@@ -18251,6 +18251,200 @@ class TextTallerThanItsBox(unittest.TestCase):
             # Written less or more than the text and the insets of 3.6 pt take.
             self.assertGreater(abs(float(tall) - 20 * int(count) - 7.2), 60)
             self.assertLess(carlito_width(said[0], 11, LIBERATION_SANS), 311)
+
+
+def field_values(paragraph):
+    """A paragraph's lines, with {instruction} for each simple field."""
+    out = [""]
+    for e in paragraph.iter():
+        if e.tag == f"{W}br":
+            out.append("")
+        elif e.tag == f"{W}fldSimple":
+            out[-1] += "{" + e.get(f"{W}instr").strip() + "}"
+        elif e.tag == f"{W}t" and not any(
+                e in list(f.iter()) for f in paragraph.iter(f"{W}fldSimple")):
+            out[-1] += e.text or ""
+    return out
+
+
+class PageFieldContinued(ColumnsAndFloats, unittest.TestCase):
+    """PAGE fields where a paragraph, a row or a note goes on to another page."""
+
+    NAME = "E-page-field-continued"
+
+    def sections(self):
+        found, blocks = [], []
+        for block in self.body(self.NAME):
+            sect = (block if block.tag == f"{W}sectPr"
+                    else block.find(f"{W}pPr/{W}sectPr") if block.tag == f"{W}p" else None)
+            if block.tag != f"{W}sectPr":
+                blocks.append(block)
+            if sect is not None:
+                found.append((sect, blocks))
+                blocks = []
+        return found
+
+    def test_every_case_is_a_section_numbered_from_99(self):
+        self.check_twins(self.NAME)
+        cases = self.sections()
+        self.assertEqual(len(cases), 11)
+        for n, (sect, blocks) in enumerate(cases, 1):
+            self.assertEqual(sect.find(f"{W}pgNumType").get(f"{W}start"), "99")
+            self.assertIsNone(sect.find(f"{W}type"))
+            label = b14_text(blocks[0])
+            self.assertTrue(label.startswith(f"Case {n:02d}: "), label)
+            self.assertLess(carlito_width(label, 11, LIBERATION_SERIF) + 12, TEXT_PT)
+        styles = self.xml(self.NAME, "word/styles.xml")
+        fonts = styles.find(f"{W}docDefaults/{W}rPrDefault/{W}rPr/{W}rFonts")
+        self.assertEqual(set(fonts.attrib.values()), {"Liberation Serif"})
+
+    def test_only_ninety_nine_fits_at_the_edge(self):
+        def fits(value, room, before=""):
+            return carlito_width(before + value, 11, LIBERATION_SERIF) < room
+
+        notes = self.xml(self.NAME, "word/footnotes.xml")
+        paragraphs = [p for tree in (self.body(self.NAME), notes) for p in tree.iter(f"{W}p")
+                      if p.find(f"{W}pPr/{W}ind") is not None]
+        self.assertEqual(len(paragraphs), 2)
+        seen = []
+        for p in paragraphs:
+            room = TEXT_PT - int(p.find(f"{W}pPr/{W}ind").get(f"{W}right")) / 20
+            for line in field_values(p):
+                before, _, instr = line.partition("{")
+                self.assertTrue(fits("", room, before))
+                if instr:
+                    self.assertEqual(instr, "PAGE \\* CardText}")
+                    seen.append(before.split(" ends")[0].strip())
+                    self.assertTrue(fits("ninety-nine", room - 2, before))
+                    self.assertFalse(fits("one hundred", room + 2, before))
+        self.assertEqual(seen, ["C02 line 05", "C02 line 13", "C10 line 10", "C10 line 40",
+                                "C10 line 68"])
+        (table,) = self.sections()[6][1][2:3]
+        cell_width = int(table.find(f"{W}tblGrid/{W}gridCol").get(f"{W}w")) / 20 - 2 * 5.4
+        self.assertTrue(fits("ninety-nine", cell_width - 2))
+        self.assertFalse(fits("one hundred", cell_width + 2))
+        self.assertTrue(fits("C07 row 46", cell_width))
+
+    def test_fields_stand_on_both_sides_of_the_page_ends(self):
+        # With lines of 20 pt and room for so many of them, the last line of each page.
+        def numbered(lines_):
+            return [int(re.search(r"line (\d\d)", v)[1]) for v in lines_ if "{" in v]
+
+        cases = self.sections()
+
+        def room(n):
+            spacing_ = cases[n - 1][1][1].find(f"{W}pPr/{W}spacing")
+            self.assertEqual(spacing_.get(f"{W}lineRule"), "exact")
+            return 697.9 - 20 - int(spacing_.get(f"{W}line")) / 20
+
+        for n, last in ((1, 10), (3, 10)):
+            self.assertEqual(int(room(n) // 20), last)
+            self.assertTrue({last, last + 1} <= set(numbered(field_values(cases[n - 1][1][2]))))
+        self.assertIn(10 + 34, numbered(field_values(cases[2][1][2])))
+        first, second, third = cases[3][1][2].iter(f"{W}tc")
+        self.assertEqual(int((room(4) - 1) // 20), 10)
+        self.assertEqual(numbered(field_values(first.find(f"{W}p"))), [3, 10, 11, 14])
+        self.assertEqual([len(field_values(p)) for p in second.findall(f"{W}p")], [10, 4])
+        self.assertEqual([len(numbered(field_values(p))) for p in second.findall(f"{W}p")], [2, 2])
+        self.assertEqual(numbered(field_values(third.find(f"{W}p"))), [1])
+        # The inner table: a line of 20 pt above it, rows of 20.5 pt.
+        rows = list(cases[4][1][2].iter(f"{W}tbl"))[1].findall(f"{W}tr")
+        self.assertEqual(len(rows), 14)
+        self.assertEqual({v.split(", ")[1] for r in rows
+                          for v in field_values(r.find(f"{W}tc/{W}p"))}, {"page {PAGE}"})
+        self.assertEqual(int((room(5) - 20 - 1) // 20.5), 9)
+        # Rows of 21 pt under header rows of one, two and three lines: every page has more
+        # than 4 pt to spare and less than a row's height.
+        for n, heads in ((6, 1), (7, 1), (8, 2)):
+            table = cases[n - 1][1][2]
+            trs = table.findall(f"{W}tr")
+            header = [r for r in trs if r.find(f"{W}trPr/{W}tblHeader") is not None]
+            self.assertEqual((len(header), len(trs) - len(header)), (heads, 46))
+            for lines_, height in ((1, room(n)), (1, 697.9), (2, 697.9), (3, 697.9)):
+                left = (height - 20.5 * heads - 20 * (lines_ - 1)) % 21
+                self.assertTrue(4 < left < 17, (n, lines_, left))
+        # The notes: a separator of one line of Liberation Serif 11 pt, about 12.7 pt.
+        for kind, k, first_page, later in (("footnote", 1, 31, 33), ("endnote", 1, 8, None)):
+            n = 9 if kind == "footnote" else 11
+            self.assertEqual(int((room(n) - 20 - 12.7) // 20), first_page)
+            (entry,) = [e for e in self.xml(self.NAME, f"word/{kind}s.xml")
+                        if e.get(f"{W}id") == str(k)]
+            found = numbered(field_values(entry.find(f"{W}p")))
+            self.assertTrue({1, first_page, first_page + 1} <= set(found))
+            if later:
+                self.assertEqual(int((697.9 - 20 - 12.7) // 20), later)
+                self.assertIn(first_page + later, found)
+
+
+class TableHeaderRepeatAfter(ColumnsAndFloats, unittest.TestCase):
+    NAME = "E-table-header-repeat-after"
+
+    def test_tables_are_what_the_labels_say(self):
+        self.check_twins(self.NAME)
+        found = []
+        for n, (label, _, blocks) in enumerate(self.cases(self.NAME), 1):
+            tables = [b for b in blocks if b.tag == f"{W}tbl"]
+            rows = [(len(r.find(f"{W}tc").findall(f"{W}p")),
+                     r.find(f"{W}trPr/{W}tblHeader") is not None,
+                     r.find(f"{W}trPr/{W}cantSplit") is not None)
+                    for r in tables[0].findall(f"{W}tr")]
+            above, after = blocks.index(tables[0]), blocks[blocks.index(tables[-1]) + 1:]
+            self.assertEqual([b14_text(p) for p in after],
+                             [""] * (n == 5) + [f"Case {n:02d} the paragraph after the table"])
+            (h1, h2, first, second, *more) = rows
+            self.assertEqual((h1, first), (h2, (1, False, False)))
+            self.assertTrue(h1[1])
+            found.append((above, h1[0], second[0], second[2], len(more), len(tables)))
+            if "may" in label:
+                self.assertEqual("may split" in label, not second[2])
+        self.assertEqual(found, [(0, 22, 10, True, 0, 1), (2, 22, 3, True, 0, 1),
+                                 (0, 22, 10, False, 0, 1), (0, 22, 10, True, 2, 1),
+                                 (0, 22, 10, True, 0, 1), (0, 22, 10, True, 0, 2),
+                                 (0, 15, 10, True, 0, 1)])
+        # Lines of Calibri 11 pt and lines of 6 pt around the rows.
+        line = carlito_line_height(11)
+
+        def left(above, head, *rows_):
+            return 697.9 - (1 + above) * line - 6 - sum(
+                k * line + 6 for k in (head, head, 1, *rows_))
+
+        for above, head, tall, *_ in found[:2]:
+            self.assertLess(left(above, head, tall), -10)
+            self.assertGreater(left(above, head), 10)
+        # Under the header rows of a second page: no room for ten lines, room for three.
+        second_page = 697.9 - 6 - 2 * (22 * line + 6)
+        self.assertLess(second_page, 10 * line + 6 - 10)
+        self.assertGreater(second_page, 3 * line + 6 + line + 10)
+        self.assertGreater(left(0, 15, 10), 2 * line)
+
+
+class NoteNumberStart(unittest.TestCase):
+    def test_sections_start_where_the_labels_say(self):
+        doc = doc_named("E-note-number-start")
+        body, _ = b19_paragraphs(doc)
+        labels = [b14_text(p) for p in body.iter(f"{W}p") if "notes before" in b14_text(p)]
+        props = [{e.tag.removeprefix(W): e.get(f"{W}val") for e in s.find(f"{W}footnotePr")}
+                 for s in body.iter(f"{W}sectPr")]
+        references = [int(r.get(f"{W}id")) for r in body.iter(f"{W}footnoteReference")]
+        self.assertEqual(references, list(range(1, 50)))
+        for n, (label, own) in enumerate(zip(labels, props, strict=True), 1):
+            said = own["numFmt"] + ", " + (f'w:numStart {own["numStart"]}' if "numStart" in own
+                                           else "no w:numStart")
+            said += f', w:numRestart {own["numRestart"]}' if "numRestart" in own else ""
+            self.assertEqual(label, f"Case {n:02d}: {said}, notes before: {n - 1}")
+            self.assertLess(carlito_width(label, 11, LIBERATION_SERIF), 347)
+        # Every number of E-number-formats-chinese in its three formats: 0 in one of them, the
+        # others in all, reached with the notes before added; then as the number to start at.
+        formats = set(rules.CHINESE_FORMATS)
+        added = {(p["numFmt"], int(p["numStart"]) + n) for n, p in enumerate(props[:22])}
+        numbers = {(f, v) for f in formats for v in (0, 10, 11, 20, 105, 110, 1010, 10000)}
+        self.assertEqual(added, {(f, v) for f, v in numbers if v}
+                         | {("chineseCounting", 0)})
+        self.assertEqual({(p["numFmt"], int(p["numStart"])) for p in props[25:]}, numbers)
+        self.assertEqual(props[22:25], [
+            {"numFmt": "decimal", "numStart": "5"},
+            {"numFmt": "decimal", "numStart": "30", "numRestart": "continuous"},
+            {"numFmt": "decimal"}])
 
 
 if __name__ == "__main__":

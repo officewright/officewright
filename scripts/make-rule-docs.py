@@ -15179,6 +15179,11 @@ def documents() -> list[Doc]:
         textbox_overflow_vml(),
         vml_picture_text(),
         textbox_autofit_floating(),
+        page_field_continued(15),
+        page_field_continued(14),
+        table_header_repeat_after(15),
+        table_header_repeat_after(14),
+        note_number_start(),
     ]
 
 
@@ -16597,6 +16602,232 @@ def textbox_autofit_floating() -> Doc:
         "36 pt below the top margin, at the bottom margin and in the middle, wrapped square "
         "and top and bottom, on A5 pages; and in a header",
         body, headers=tuple(headers), last_section=properties,
+    )
+
+
+# The PAGE field where a paragraph, a table row or a note goes on to another page. Every case is
+# a section numbered from 99, so that its pages are 99, 100 and 101, "ninety-nine", "one hundred"
+# and "one hundred one": in Liberation Serif 11 pt 50.1, 54.7 and 73.3 pt wide. Lines of exactly
+# 20 pt; the header gives the number of each page.
+SERIF_FONTS = LIBERATION_FONTS.replace("Sans", "Serif")
+PAGE_START = 99
+IN_WORDS = "PAGE \\* CardText"
+# "Cnn line kk" and these words take 276.0 pt; the right indent leaves the field 52.4 pt, room
+# for "ninety-nine" but not for "one hundred".
+AT_THE_EDGE = " ends at the edge with the page's number in words: "
+EDGE_INDENT = 2458
+# The width of a cell with as much room for its text, and its margins of 5.4 pt.
+WORDS_CELL = 1264
+SEPARATOR_SERIF = 12.7
+
+
+def field_lines(prefix: str, count: int, fields: dict[int, str], lead: str = "") -> str:
+    """The runs of count lines <prefix> line 01 ... of one paragraph, parted by line breaks, the
+    first after lead; the lines that fields names end with a PAGE field of its instruction."""
+    said = {"PAGE": ", page ", IN_WORDS: AT_THE_EDGE}
+    return line_break_run().join(
+        run((lead if k == 1 else "") + f"{prefix} line {k:02d}" + said.get(fields.get(k, ""), ""))
+        + (field(fields[k]) if k in fields else "") for k in range(1, count + 1))
+
+
+def room_below(label: str, room: float) -> str:
+    """The case's label and an empty paragraph that leaves room points of the page."""
+    return para(run(label)) + spacer(round(20 * (BODY_HEIGHT - 20 - room)) / 20)
+
+
+def page_field_continued(mode: int = 15) -> Doc:
+    page, words = "PAGE", IN_WORDS
+    edge = {"ind": {"right": EDGE_INDENT}}
+
+    def paragraph(n: int, room: int, count: int, fields: dict[int, str], **props) -> str:
+        # Room for that many lines, and 10 pt more.
+        return room_below(labels[n], 20 * room + 10) + para(
+            field_lines(f"C{n:02d}", count, fields), **props)
+
+    def table(n: int, room: float, rows: list, grid: list[int]) -> str:
+        return room_below(labels[n], room) + rule_table(rows, grid, tbl_w=(sum(grid), "dxa"),
+                                                        fixed=True)
+
+    def split_row(n: int, first: str) -> str:
+        texts = [first, para(field_lines(f"C{n:02d} b", 10, {2: page, 10: page}))
+                 + para(field_lines(f"C{n:02d} b2", 4, {1: page, 4: page})),
+                 para(field_lines(f"C{n:02d} c", 2, {1: page}))]
+        return table(n, 212, [[cell(t) for t in texts]], EVEN_GRID)
+
+    def header_table(n: int, headers: list[list[str]], grid: list[int]) -> str:
+        # Eight body rows of exactly 21 pt on the first page, under headers of one line each.
+        rows = [([cell(content) for content in row], "<w:tblHeader/>") for row in headers]
+        rows += [(row_cells([f"C{n:02d} row {k:02d}", f"row {k:02d} b", f"row {k:02d} c"]),
+                  '<w:trHeight w:val="420" w:hRule="exact"/>') for k in range(1, 47)]
+        return table(n, 20.5 * len(headers) + 21 * 8 + 10, rows, grid)
+
+    def said(value: str, instr: str | None = None) -> str:
+        return para(run(value) + (field(instr) if instr else ""))
+
+    def noted(n: int, room: int, reference: str, pages: int = 1) -> str:
+        # Room for the separator, that many lines of the note and 10 pt more; a line of text on
+        # each later page, so that the note goes on in the pages of its own section.
+        return (room_below(labels[n], 20 + SEPARATOR_SERIF + 20 * room + 10)
+                + para(run(f"C{n:02d} the line that holds the reference") + reference)
+                + "".join(para(run(f"C{n:02d} the text of page {k}"), page_break_before=True)
+                          for k in range(2, pages + 1)))
+
+    def note_text(n: int, count: int, fields: dict[int, str], kind: str = "footnote",
+                  **props) -> str:
+        return note(field_lines(f"C{n:02d}", count, fields, lead=" "), kind=kind,
+                    space=EXACT_20, widow_control=False, **props)
+
+    labels = {n: f"Case {n:02d}: {label}" for n, label in enumerate((
+        "a paragraph on two pages, PAGE in lines 1, 10, 11 and 16",
+        "a paragraph on two pages, PAGE \\* CardText at the right edge of lines 5 and 13",
+        "a paragraph on three pages, PAGE in lines 2, 10, 11, 30, 44, 45 and 48",
+        "a table row on two pages, PAGE in its three cells",
+        "a table row on two pages with a table in it, PAGE in each row of that table",
+        "a table on three pages, PAGE, NUMPAGES and SECTIONPAGES in its header row",
+        "a table on three pages, PAGE \\* CardText in a narrow cell of its header row",
+        "a table on three pages with two header rows, PAGE in the second",
+        "a footnote of 70 lines, PAGE in lines 1, 31, 32, 64, 65 and 70",
+        "a footnote of 70 lines, PAGE \\* CardText at the right edge of lines 10, 40 and 68",
+        "an endnote of 16 lines on two pages, PAGE in lines 1, 8, 9 and 16"), 1)}
+    inner = rule_table([[cell(said(f"C05 inner row {k:02d}, page ", page))]
+                        for k in range(1, 15)], [3600], tbl_w=(3600, "dxa"), fixed=True)
+    narrow = [WORDS_CELL, 3881, 3881]
+    contents = [
+        paragraph(1, 10, 16, {1: page, 10: page, 11: page, 16: page}),
+        paragraph(2, 10, 18, {5: words, 13: words}, **edge),
+        paragraph(3, 10, 48, dict.fromkeys((2, 10, 11, 30, 44, 45, 48), page)),
+        split_row(4, para(field_lines("C04 a", 16, {3: page, 10: page, 11: page, 14: page}))),
+        table(5, 217, [[cell(said("C05 above the inner table") + inner
+                             + said("C05 below it, page ", page)),
+                        cell(said("C05 b, page ", page))]], HALF_GRID),
+        header_table(6, [[said("C06 page ", page), said("C06 pages ", "NUMPAGES"),
+                          said("C06 section pages ", "SECTIONPAGES")]], EVEN_GRID),
+        header_table(7, [[said("", words), said("C07 header b"), said("C07 header c")]], narrow),
+        header_table(8, [[said(f"C08 header 1 {c}") for c in "abc"],
+                         [said("C08 header 2, page ", page), said("C08 header 2 b"),
+                          said("C08 header 2 c")]], EVEN_GRID),
+        noted(9, 31, note_reference(1), pages=3),
+        noted(10, 31, note_reference(2), pages=3),
+        noted(11, 8, end_ref(1)),
+    ]
+    own = section(refs=HEADER_REFS[:1], page_start=PAGE_START)
+    # A table ends its section in an empty paragraph.
+    body = "".join(content + para(sect=own) if content.endswith("</w:tbl>")
+                   else ending_section(content, own) for content in contents[:-1])
+    suffix = "" if mode == 15 else f"-{mode}"
+    doc = exact_20_doc(
+        f"E-page-field-continued{suffix}",
+        "Which number a PAGE field shows where its paragraph, table row, header row or note goes "
+        "on to another page, and whether lines and heights follow it: pages numbered from 99, "
+        "so that PAGE \\* CardText is \"ninety-nine\", which fits its line, and then \"one "
+        "hundred\", which does not; paragraphs on two and three pages, a row cut between "
+        "pages, a table in it, repeated header rows with PAGE, NUMPAGES and SECTIONPAGES, a "
+        f"footnote longer than a page and an endnote on two; in compatibility mode {mode}",
+        body + contents[-1],
+        mode=mode,
+        headers=(header_part("header1.xml", para(run("The header, page ") + field(page))),),
+        footnotes=(note_text(9, 70, dict.fromkeys((1, 31, 32, 64, 65, 70), page)),
+                   note_text(10, 70, dict.fromkeys((10, 40, 68), words), **edge)),
+        endnotes=(note_text(11, 16, dict.fromkeys((1, 8, 9, 16), page), kind="endnote"),),
+        last_section=own,
+    )
+    return dataclasses.replace(doc, run_default_fonts=SERIF_FONTS)
+
+
+def table_header_repeat_after(mode: int = 15) -> Doc:
+    # E-table-header-repeat-off, case 02: header rows of 22 lines each, then a row of 1 line and
+    # one of 10 lines that may not split, which does not fit under the header rows on the next
+    # page either. Word leaves them off there and starts the paragraph after the table on a
+    # page of its own (#718). Its page 1 has about 57 pt left below the row of 1 line; a row of
+    # 3 lines takes 46 pt, so the 2 lines above the table of case 02 send it to the next
+    # page, where the header rows leave it room.
+    cant_split = "<w:cantSplit/>"
+    cases = [
+        # (label, lines above, lines of each header row, lines of row 2, its w:trPr, rows after)
+        ("row 2 of 10 lines that may not split, then a paragraph", 0, 22, 10, cant_split, 0),
+        ("2 lines above; row 2 of 3 lines that may not split", 2, 22, 3, cant_split, 0),
+        ("row 2 of 10 lines that may split", 0, 22, 10, "", 0),
+        ("row 2 of 10 lines that may not split, then 2 rows", 0, 22, 10, cant_split, 2),
+        ("as case 01, an empty paragraph after the table", 0, 22, 10, cant_split, 0),
+        ("as case 01, at once a second table of 2 columns", 0, 22, 10, cant_split, 0),
+        ("header rows of 15 lines, so that all fits on one page", 0, 15, 10, cant_split, 0),
+    ]
+    body = ""
+    for n, (label, above, head, tall, tr_pr, after) in enumerate(cases, 1):
+        rows = [([cell(numbered_lines(f"Case {n:02d} head {r}", head)),
+                  cell(para(run(f"Case {n:02d} head {r}b"))),
+                  cell(para(run(f"Case {n:02d} head {r}c")))], "<w:tblHeader/>") for r in (1, 2)]
+        rows.append(row_cells([f"Case {n:02d} row 1", "row 1 b", "row 1 c"]))
+        rows.append(([cell(numbered_lines(f"Case {n:02d} row 2 line", tall)),
+                      cell(para(run("row 2 b"))), cell(para(run("row 2 c")))], tr_pr))
+        rows += [row_cells([f"Case {n:02d} row {r}", f"row {r} b", f"row {r} c"])
+                 for r in range(3, 3 + after)]
+        body += (para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1)
+                 + numbered_lines(f"Case {n:02d} above", above)
+                 + rule_table(rows, EVEN_GRID, tbl_w=(TEXT_W, "dxa"), fixed=True,
+                              border_eighths=48))
+        if n == 5:
+            body += para()
+        elif n == 6:
+            body += rule_table([row_cells([f"Case 06 second table, row {r}", f"row {r} b"])
+                                for r in range(1, 4)], HALF_GRID, tbl_w=(TEXT_W, "dxa"),
+                               fixed=True)
+        body += para(run(f"Case {n:02d} the paragraph after the table"))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-table-header-repeat-after{suffix}",
+        "When the paragraph after a table goes to a page of its own because the header rows "
+        "(w:tblHeader) are left off the table's last page: two header rows of 22 lines, a row "
+        "of 1 line and one of 10 lines that may not split, one of 3 lines, one that may split, "
+        "two more rows, an empty paragraph or a second table after it, and header rows of 15 "
+        f"lines that leave room for all; in compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+    )
+
+
+# The numbers of footnotes in sections that do not say where the numbers restart, so that they
+# are numbered on from section to section (ECMA-376 Part 1, §17.11.19), one footnote in each. In
+# E-footnote-numbering such a section without a w:numStart gives its first note, the sixth of
+# the document, the number 6. Whether the notes before are added to a w:numStart as well is the
+# question, so the first sections have the w:numStart that gives the number wanted if they are,
+# and the last ones have that number itself. The formats and the numbers are those of
+# E-number-formats-chinese, whose sections restart the numbers.
+def counted_starts() -> list[tuple[str, int, int]]:
+    """(format, w:numStart, the number if the notes before are added) of each first section."""
+    wanted = [(CHINESE_FORMATS[0], 0)]
+    wanted += [(fmt, value) for value in CHINESE_PAGES[1:] for fmt in CHINESE_FORMATS]
+    return [(fmt, value - before, value) for before, (fmt, value) in enumerate(wanted)]
+
+
+# (format, w:numStart, w:numRestart) of the sections after them.
+NOTE_STARTS = [
+    ("decimal", 5, None), ("decimal", 30, "continuous"), ("decimal", None, None),
+    *((fmt, value, None) for fmt in CHINESE_FORMATS for value in CHINESE_PAGES),
+]
+
+
+def note_number_start() -> Doc:
+    pages = []
+    sections = [(fmt, start, None) for fmt, start, _ in counted_starts()] + NOTE_STARTS
+    for n, (fmt, start, restart) in enumerate(sections, 1):
+        said = f"w:numStart {start}" if start is not None else "no w:numStart"
+        said += f", w:numRestart {restart}" if restart else ""
+        pages.append(([[run(f"Case {n:02d}: {fmt}, {said}, notes before: {n - 1}"),
+                        run(f"Case {n:02d} reference") + note_reference(n)]],
+                      section(size=A5, sides=(720, 720), notes=section_notes(
+                          note_props(fmt=fmt, start=start, restart=restart)))))
+    return han_document(
+        "E-note-number-start",
+        "Whether footnotes in a section without w:numRestart, where they are numbered on, start "
+        "at its w:numStart or at that and the notes before it, and the text of their numbers in "
+        "chineseCounting, chineseCountingThousand and chineseLegalSimplified: sections of one "
+        "footnote whose w:numStart gives 0, 10, 11, 20, 105, 110, 1010 and 10000 with the notes "
+        "before added; decimal from 5, from 30 with w:numRestart continuous written out and "
+        "in a section after it without a w:numStart; and those numbers as w:numStart",
+        note_pages(pages),
+        footnotes=tuple(note(run(f" Case {n:02d} footnote.")) for n in range(1, len(pages) + 1)),
+        last_section=pages[-1][1],
     )
 
 
