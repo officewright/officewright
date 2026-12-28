@@ -6,7 +6,9 @@
 use std::error::Error;
 
 use officewright_font::FontFace;
-use officewright_layout::fuzzing::{Settings, Shaped, check_shaping, shape, shape_in_pieces};
+use officewright_layout::fuzzing::{
+    Settings, Shaped, check_shaping, shape, shape_in_pieces, shapes_whole,
+};
 use officewright_layout::ir::Ligatures;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -263,6 +265,8 @@ fn a_long_run_in_pieces_comes_out_as_the_run_shaped_whole() -> TestResult {
         "e\u{301}n\u{303} ",
     ];
     for face in [carlito()?, liberation_sans()?, noto_sans()?] {
+        // Else both sides of the comparison are pieces, and it shows nothing.
+        assert!(shapes_whole(&face), "{:?}", face.names().full_name());
         for text in texts {
             for shift in 0..12 {
                 // 1,000 characters are four pieces.

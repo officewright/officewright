@@ -150,6 +150,12 @@ pub fn shape_in_pieces(face: &FontFace, text: &str, settings: &Settings) -> Shap
     shape_run(&ShapingFace::new(face.clone()).in_pieces(), text, settings)
 }
 
+/// Whether [`shape`] shapes a long text in `face` whole, not in pieces as
+/// [`shape_in_pieces`] does.
+pub fn shapes_whole(face: &FontFace) -> bool {
+    ShapingFace::new(face.clone()).shapes_whole()
+}
+
 fn shape_run(face: &ShapingFace, text: &str, settings: &Settings) -> Shaped {
     let run = Shaper::new().shape(face, text, &settings.request());
     Shaped {
@@ -191,15 +197,21 @@ pub fn shape_in_turn(faces: &[FontFace], requests: &[(usize, &str, Settings)]) -
 }
 
 /// Shapes each text in `face` with kerning, ligatures and contextual alternates off and
-/// on, and once more with a script and a language given, and checks what the layout
-/// relies on: every glyph is one the face has, and the clusters are character
-/// boundaries of the text that never go backwards.
+/// on, and once more with a script and a language given, and all of them as one long run in
+/// pieces, as in a face of many lookups, and checks what the layout relies on: every glyph is
+/// one the face has, and the clusters are character boundaries of the text that never go
+/// backwards.
 ///
 /// # Errors
 ///
 /// What was wrong, naming the text, the settings and the glyph.
 pub fn check_shaping(face: &FontFace, texts: &[&str]) -> Result<(), String> {
-    let shaping_face = ShapingFace::new(face.clone());
+    let whole = ShapingFace::new(face.clone());
+    // A face that a run refuses shapes no other run with HarfRust, so the long one has its own.
+    let in_pieces = ShapingFace::new(face.clone()).in_pieces();
+    let long: String = texts.concat().chars().cycle().take(600).collect();
+    let runs = texts.iter().map(|text| (&whole, *text));
+    let runs = runs.chain([(&in_pieces, long.as_str())]);
     let mut shaper = Shaper::new();
     let every = Ligatures::default()
         .with_standard(true)
@@ -221,9 +233,9 @@ pub fn check_shaping(face: &FontFace, texts: &[&str]) -> Result<(), String> {
     // own reach the script and language systems of the font's layout tables.
     settings.push(Settings::new().with_script("Latn").with_language("ro"));
     settings.push(Settings::new().with_script("Arab").with_language("ar"));
-    for text in texts {
+    for (shaping_face, text) in runs {
         for settings in &settings {
-            let run = shaper.shape(&shaping_face, text, &settings.request());
+            let run = shaper.shape(shaping_face, text, &settings.request());
             let mut previous = 0;
             for (index, glyph) in run.glyphs().iter().enumerate() {
                 let at = || format!("{text:?} with {settings:?}, glyph {index}");

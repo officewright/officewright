@@ -57,6 +57,11 @@ impl ShapingFace {
         }
     }
 
+    /// Whether a run is shaped at once however long it is, not in pieces.
+    pub(crate) fn shapes_whole(&self) -> bool {
+        self.lookups <= WHOLE_RUN_LOOKUPS
+    }
+
     /// The face.
     pub(crate) fn face(&self) -> &FontFace {
         &self.face
@@ -553,10 +558,10 @@ fn shape(
         .script
         .and_then(|code| Script::from_iso15924_tag(Tag::new(&code)))
         .filter(|script| *script != Script::UNKNOWN);
-    let parts = if face.lookups > WHOLE_RUN_LOOKUPS {
-        pieces(text)
-    } else {
+    let parts = if face.shapes_whole() {
         vec![Part::whole(text)]
+    } else {
+        pieces(text)
     };
     let long = parts.len() > 1;
     if long && script.is_none() {
@@ -1419,6 +1424,67 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_counts_with_its_margins_for_its_face_and_without_them_for_the_layout() {
+        // Issue #849: the first piece of 300 `A`s is 288 characters, of which it keeps 256.
+        let text = "A".repeat(300);
+        let shaped = |face: &ShapingFace, work: &mut Work| {
+            let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
+            let request = ShapeRequest::default();
+            let run = shape(face, &text, &request, &mut Plans::default(), work);
+            let calls = HARFRUST_CALLS.with(std::cell::Cell::get) - calls;
+            (run.nominal(), calls)
+        };
+        // In a face of 240 lookups a character over the allowance, 288 characters take more
+        // than the floor beyond it, though 256 would not, and HarfRust is not called.
+        let face = counted_face(1, WORK_PER_CHARACTER + 240);
+        const { assert!(256 * 240 < RUN_WORK_FLOOR && RUN_WORK_FLOOR < 288 * 240) };
+        let refused = shaped(&face, &mut Work::default());
+        assert_eq!(refused, (Some(Nominal::FaceWork), 0));
+        // The layout may take the work of 256 characters more, not of 288, which the
+        // margins, shaped twice, would add to it with every piece.
+        let face = counted_face(1, WHOLE_RUN_LOOKUPS + 1);
+        let least = 288 * face.lookups;
+        let mut work = Work {
+            done: allowance(256, DOCUMENT_WORK_FLOOR) - least + 1,
+            ..Work::default()
+        };
+        let refused = shaped(&face, &mut work);
+        assert_eq!(refused, (Some(Nominal::DocumentWork), 0));
+        let mut work = Work {
+            done: allowance(256, DOCUMENT_WORK_FLOOR) - least,
+            ..Work::default()
+        };
+        assert!(shaped(&face, &mut work).1 > 0);
+    }
+
+    #[test]
+    fn a_piece_of_too_many_glyphs_refuses_its_face_however_long_the_run_is() {
+        // Issue #849: `A` makes 33 glyphs, one more than the layout keeps for a character. A
+        // run of 288 of them and 3,808 spaces has 3 for each on average, but its first piece
+        // is over the bound, so nothing after it is given to HarfRust.
+        let face = |copies| {
+            let data = crate::testing::with_multiplied_a(crate::testing::minimal(), copies);
+            ShapingFace::new(FontFace::from_bytes(data, 0).expect("the test font")).in_pieces()
+        };
+        let shaped = |face: &ShapingFace, text: &str| {
+            let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
+            let run = Shaper::new().shape(face, text, &ShapeRequest::default());
+            (
+                run.nominal(),
+                HARFRUST_CALLS.with(std::cell::Cell::get) - calls,
+            )
+        };
+        let text = "A".repeat(288) + &" ".repeat(3808);
+        assert_eq!(shaped(&face(33), &text), (Some(Nominal::Tables), 1));
+        assert_eq!(shaped(&face(32), &text).0, None);
+        // One such `A` at the end of the third piece is too many for its cluster, which ends
+        // with the piece, and one of 32 glyphs is not.
+        let text = "é".repeat(600) + "A";
+        assert_eq!(shaped(&face(33), &text), (Some(Nominal::Tables), 3));
+        assert_eq!(shaped(&face(32), &text).0, None);
+    }
+
+    #[test]
     fn a_non_breaking_hyphen_a_face_lacks_takes_its_hyphen_minus() {
         // Issue #719: Word draws U+2011 of a font without it with the font's hyphen-minus.
         // The test font with its `A` (600 units) mapped from U+002D instead.
@@ -1504,7 +1570,7 @@ mod tests {
         request: &ShapeRequest,
     ) -> (ShapedRun, ShapedRun, usize) {
         let face = ShapingFace::new(FontFace::from_bytes(font, 0).expect("the test font"));
-        assert!(face.lookups <= WHOLE_RUN_LOOKUPS);
+        assert!(face.shapes_whole());
         let shaped = |face: &ShapingFace| {
             let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
             let mut work = Work::default();
@@ -1665,6 +1731,10 @@ mod tests {
         let before = glyphs_at((0..=250).chain(270..288), &[]);
         let after = glyphs_at([224].into_iter().chain(262..544), &[]);
         assert_eq!(across(&before, &after, 256, 0, 544), (250, 262));
+        // Both have a cluster at the cut, with other glyphs: the second piece's is drawn, and
+        // the one before it is shaped by itself.
+        let every = |other: &[usize]| glyphs_at(0..544, other);
+        assert_eq!(across(&every(&[256]), &every(&[]), 256, 0, 544), (255, 256));
         // All of the second piece is one cluster.
         assert_eq!(
             across(&before, &glyphs_at([224], &[]), 256, 0, 544),
