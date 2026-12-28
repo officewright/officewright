@@ -428,7 +428,9 @@ fn keeps_a_floating_table_apart_from_the_tables_beside_it() {
     let tables: Vec<Option<(bool, usize)>> = blocks(&translation)
         .iter()
         .map(|block| match block {
-            ir::Block::Table(table) => Some((table.props().floating(), table.rows().len())),
+            ir::Block::Table(table) => {
+                Some((table.props().position().is_some(), table.rows().len()))
+            }
             _ => None,
         })
         .collect();

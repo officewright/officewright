@@ -15,10 +15,11 @@ use officewright_font::{FaceId, FontFace, GlyphId};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Block, Border, BorderStyle,
-    ColorValue, CompatFlag, Crop, Document, HorizontalPlacement, HorizontalReference, Inline,
-    LineDash, LineSpacing, LinkTarget, ObjectContent, Paragraph, ParagraphProps, RunStyle, Shading,
-    ShadingPattern, Shape, ShapeGeometry, Size, TabKind, TabLeader, TextBox, TextBoxAnchor,
-    UnderlineKind, VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
+    ColorValue, CompatFlag, Crop, Document, HorizontalAnchor, HorizontalPlacement,
+    HorizontalReference, Inline, Insets, LineDash, LineSpacing, LinkTarget, ObjectContent,
+    Paragraph, ParagraphProps, RunStyle, Shading, ShadingPattern, Shape, ShapeGeometry, Size,
+    TabKind, TabLeader, TablePosition, TextBox, TextBoxAnchor, UnderlineKind, VerticalAnchor,
+    VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
 };
 use crate::itemize::{Item, Itemized, TextRun, drawn_size, script_offset};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
@@ -39,6 +40,11 @@ const DOT: f64 = 72.0 / 600.0;
 /// The width of the line a bar tab draws, as Word's reference of `E-bar-tab.docx` shows
 /// it (#309).
 const BAR_TAB_WIDTH: Pt = Pt(0.14);
+
+/// What is reported of a floating object or table of a header, footer or note that Word
+/// lays text around.
+pub(crate) const NOT_AROUND_FRAME_FLOATS: &str = "text does not wrap around the floating \
+    objects of headers, footers and notes yet: it runs over or under them";
 
 /// The most glyphs a tab leader is drawn with. A longer one, which only a tiny font in a
 /// wide tab makes, is drawn as a dotted, dashed or solid line instead, and reported.
@@ -281,6 +287,9 @@ pub(crate) struct LineItem {
     pub(crate) width: Pt,
     pub(crate) style: LineStyle,
     pub(crate) color: Color,
+    /// Whether it is an underline or a strikethrough: a line of the text, not of a border,
+    /// a bar or a shape.
+    pub(crate) of_text: bool,
 }
 
 /// How a line is drawn.
@@ -420,13 +429,25 @@ pub(crate) fn stack(items: Vec<DisplayItem>, mut floats: Vec<Float>) -> Vec<Disp
 pub(crate) fn float_position(
     object: &AnchoredObject,
     page: &PageBox,
+    anchor: (f64, (f64, f64), f64),
+) -> (f64, f64) {
+    position(
+        (object.horizontal(), object.vertical()),
+        (object.size(), object.effect_extent()),
+        page,
+        anchor,
+    )
+}
+
+/// Where a floating object or table of this size goes, as [`float_position`] says.
+fn position(
+    (horizontal, vertical): (HorizontalAnchor, VerticalAnchor),
+    (size, effects): (Size, Insets),
+    page: &PageBox,
     (x, (line_top, line_bottom), paragraph_top): (f64, (f64, f64), f64),
 ) -> (f64, f64) {
     let [left, top, right, bottom] = page.margins;
-    let (width, height) = (object.size().width().0, object.size().height().0);
-    // An alignment places the box the object's effects reach, an offset its frame.
-    let effects = object.effect_extent();
-    let horizontal = object.horizontal();
+    let (width, height) = (size.width().0, size.height().0);
     let (start, end) = match horizontal.relative_to() {
         HorizontalReference::Character => (x, x),
         HorizontalReference::Page => (0.0, page.width),
@@ -441,15 +462,8 @@ pub(crate) fn float_position(
     let across = match horizontal.placement() {
         HorizontalPlacement::Offset(offset) => start + offset.0,
         HorizontalPlacement::Align(align) => {
-            let align = match align {
-                AnchorHorizontalAlign::Inside if page.odd => AnchorHorizontalAlign::Left,
-                AnchorHorizontalAlign::Inside => AnchorHorizontalAlign::Right,
-                AnchorHorizontalAlign::Outside if page.odd => AnchorHorizontalAlign::Right,
-                AnchorHorizontalAlign::Outside => AnchorHorizontalAlign::Left,
-                other => other,
-            };
             let (before, after) = (effects.left().0, effects.right().0);
-            match align {
+            match on_page(align, page) {
                 AnchorHorizontalAlign::Center => {
                     (start + end - before - width - after) / 2.0 + before
                 }
@@ -460,7 +474,6 @@ pub(crate) fn float_position(
             }
         }
     };
-    let vertical = object.vertical();
     let (start, end) = match vertical.relative_to() {
         VerticalReference::Page => (0.0, page.height),
         VerticalReference::TopMargin => (0.0, top),
@@ -499,6 +512,74 @@ pub(crate) fn float_position(
         }
     };
     (across, down)
+}
+
+/// The side `align` names on `page`: the inner one is the left on odd pages.
+fn on_page(align: AnchorHorizontalAlign, page: &PageBox) -> AnchorHorizontalAlign {
+    match align {
+        AnchorHorizontalAlign::Inside if page.odd => AnchorHorizontalAlign::Left,
+        AnchorHorizontalAlign::Inside => AnchorHorizontalAlign::Right,
+        AnchorHorizontalAlign::Outside if page.odd => AnchorHorizontalAlign::Right,
+        AnchorHorizontalAlign::Outside => AnchorHorizontalAlign::Left,
+        other => other,
+    }
+}
+
+/// Where a floating table goes on `page`: how far right and down from where it is drawn
+/// from, its grid and borders reaching from `left` to `right` of there and `height` below
+/// it. `paragraph_top` is the top of the paragraph after it, its anchor.
+///
+/// A table measured from an edge has its text or its edge there, as a table in the text
+/// has it at its column's edge, whatever its alignment and indent there say (the latter a
+/// hypothesis: no reference has either): Word's renders of `form-gsa-reseller-form` (Word
+/// 2007's mode) start its floating table 5.4 pt, a cell margin, left of the margin, those
+/// of `form-gsa-pacs-series-form` and of `E-table-float-align` case 01 (Word 2013's mode)
+/// have the edge, or the outer edge of the border, on it. One that is centred has its
+/// middle between the edges of the page, the margins or the column
+/// (`E-table-float-center-margins`), and one at the right ends at the right edge: a
+/// hypothesis. Down, the outer edge of its top border, or of its bottom border where it is
+/// at the bottom, is at the position (`E-table-float-align`).
+///
+/// A table that would end below the page is moved up to end at the page's bottom, though
+/// not above its top: the footer tables of the documents `contract-hhs-sow-usability-testing`,
+/// `report-hhs-usability-test-plan` and `-report`, 45.95 pt tall and written 747.15 pt from
+/// the top of a page of 792 pt, stand 1.1 pt higher.
+pub(crate) fn table_position(
+    table: &TablePosition,
+    page: &PageBox,
+    (left, right, height): (f64, f64, f64),
+    paragraph_top: f64,
+) -> (f64, f64) {
+    let size = Size::new(Pt((right - left).max(0.0)), Pt(height));
+    let (x, y) = position(
+        (table.horizontal(), table.vertical()),
+        (size, Insets::default()),
+        page,
+        (
+            page.margins[0],
+            (paragraph_top, paragraph_top),
+            paragraph_top,
+        ),
+    );
+    let from_edge = match table.horizontal().placement() {
+        HorizontalPlacement::Offset(_) => true,
+        HorizontalPlacement::Align(align) => on_page(align, page) == AnchorHorizontalAlign::Left,
+    };
+    let x = if from_edge { x } else { x - left };
+    // A table that fits the page is kept on it, as Word keeps floating objects there (a
+    // hypothesis until a Word render of a table past an edge of its page); a taller one
+    // ends at the page's bottom at most.
+    let x = if right - left <= page.width {
+        x.min(page.width - right).max(-left)
+    } else {
+        x
+    };
+    let y = if height <= page.height {
+        y.min(page.height - height).max(0.0)
+    } else {
+        y.min(0.0)
+    };
+    (x, y)
 }
 
 /// Where the object anchored by piece `index` of `pieces`, the pieces of its line, is
@@ -1204,6 +1285,7 @@ impl Painting<'_, '_, '_> {
                         width: BAR_TAB_WIDTH,
                         style: LineStyle::Solid,
                         color,
+                        of_text: false,
                     }));
                 }
             }
@@ -1781,9 +1863,7 @@ impl Painting<'_, '_, '_> {
             (None, Some(_)) => self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
                 self.location,
-                "text does not wrap around the floating objects of headers, footers and notes \
-                 yet: it runs over or under them"
-                    .to_owned(),
+                NOT_AROUND_FRAME_FLOATS.to_owned(),
             ),
         }
         let mut items = Vec::new();
@@ -2032,6 +2112,7 @@ fn paint_shape(shape: &Shape, (at, size): (Point, Size), out: &mut Vec<DisplayIt
             width: line.width(),
             style: LineStyle::Shape(line.dash()),
             color: line.color(),
+            of_text: false,
         }));
     };
     match shape.geometry() {
@@ -2383,6 +2464,7 @@ fn push_lines(
             width: Pt(thickness * factor),
             style,
             color,
+            of_text: true,
         }));
     }
 }

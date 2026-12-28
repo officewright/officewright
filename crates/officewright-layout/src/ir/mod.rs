@@ -64,7 +64,8 @@ pub use style::{
 };
 pub use table::{
     BorderSide, Cell, CellBorders, CellMargins, CellVerticalAlign, PreferredWidth, Row, RowHeight,
-    Table, TableAlignment, TableBorders, TableLayout, TableProps, TextDirection, VerticalMerge,
+    Table, TableAlignment, TableBorders, TableLayout, TablePosition, TableProps, TextDirection,
+    VerticalMerge,
 };
 pub use walk::MAX_TABLE_DEPTH;
 
