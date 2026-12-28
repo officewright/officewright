@@ -2200,16 +2200,16 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // height too, the room it adds above the text: a picture of 8 or 20 pt in a run of
         // 28 pt beside 11 pt text makes lines of 64.4 pt at 2 lines, twice that run's empty
         // line of 32.2 pt, and one of 40 pt a line of 42.3 pt, the picture and the text's
-        // descent, and of 74.4 pt at 2 lines (the Word sweep, family 3, #795;
-        // E-line-multiple-mixed, cases 8, 22 and 36). In mode 14 the run adds nothing to such
+        // descent, and of 74.4 pt at 2 lines (family 3 of the Word sweep,
+        // tests/corpus/word-sweep/S3.json; E-line-multiple-mixed, cases 8, 22 and 36). In mode 14 the run adds nothing to such
         // a tall picture's line (E-line-multiple-mixed-14, cases 22 and 36); that it adds
         // nothing beside a low picture either, and nothing in modes 11 and 12, are hypotheses
         // until a Word render.
         //
         // In a line of at least a height no empty line counts: it is as tall as the taller of
         // the minimum and the picture, which stands at its bottom. A picture of 8 pt in a run
-        // of 11 pt makes lines of 8, 12 and 20 pt with minimums of 6, 12 and 20 pt (the Word
-        // sweep, family 3, #795, in mode 15; in mode 14 it has a minimum of 40 pt alone).
+        // of 11 pt makes lines of 8, 12 and 20 pt with minimums of 6, 12 and 20 pt (family 3
+        // of the Word sweep, in mode 15; in mode 14 it has a minimum of 40 pt alone).
         // Hypotheses until a Word render: that so it is in the older modes with a lower
         // minimum, beside text in a smaller font than the picture's run, and for a DrawingML
         // text box, and that a list label counts there as in a single line.
@@ -2227,8 +2227,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         //
         // Other objects do not. An inline VML text box stands at the line's top, whether it
         // ends between the ascent and the empty line (E-line-gap-object, cases 62 and 69) or
-        // above the ascent, such as a box of 16 pt in a run of 20 pt (the Word sweep, family
-        // 3, #795), and a line of 0 pt and a horizontal rule of 1.5 pt stand on the baseline
+        // above the ascent, such as a box of 16 pt in a run of 20 pt (S3-0892 of the Word
+        // sweep, a case held out, whose numbers S3.json leaves out), and a line of 0 pt and a horizontal rule of 1.5 pt stand on the baseline
         // of the empty line (E-cut-lines-shapes). Beside text every object stands on the
         // text's baseline.
         //
@@ -4215,8 +4215,8 @@ mod tests {
             // On the baseline: E-cut-lines-shapes, cases 1 and 3.
             ("a line", vec![shape(0.0)], 13.0, 10.5),
             ("a rule", vec![shape(1.5)], 13.0, 10.5),
-            // At the line's top: E-line-gap-object, case 62, and, lower than the ascent, the
-            // Word sweep, family 3 (#795): 16 pt in a run of 20 pt.
+            // At the line's top: E-line-gap-object, case 62, and, lower than the ascent, 16 pt
+            // in a run of 20 pt, S3-0892 of the Word sweep, a case held out.
             ("a VML text box", vec![vml_box(12.0)], 13.0, 12.0),
             ("a low VML text box", vec![vml_box(5.0)], 13.0, 5.0),
             // Hypotheses.
@@ -5383,7 +5383,7 @@ mod tests {
         let (old, new) = (CompatMode::Word2010, CompatMode::Word2013);
         let (single, double) = (LineSpacing::Multiple(1.0), LineSpacing::Multiple(2.0));
         // A picture of 5 pt beside the text: the line is its run's empty line, twice at 2 lines,
-        // the text's descent of 2.5 pt below the baseline (the Word sweep, family 3, #795:
+        // the text's descent of 2.5 pt below the baseline (family 3 of the Word sweep:
         // pictures of 8 and 20 pt in a run of 28 pt beside 11 pt text).
         assert_eq!(measure(new, true, false, 5.0, single), (23.0, 20.5, 0.0));
         assert_eq!(measure(new, true, false, 5.0, double), (46.0, 20.5, 23.0));
@@ -5469,6 +5469,50 @@ mod tests {
         assert_eq!(measure(vec![], -20.0, 0.5), (11.25, 0.0, 0.0));
         // Lowered by less than both, the part of them left above the baseline counts.
         assert_eq!(measure(vec![], -10.0, 1.0), (13.0, 0.5, 0.0));
+    }
+
+    #[test]
+    fn multiple_line_spacing_adds_the_font_s_line_to_a_line_without_text() {
+        use crate::ir::BreakClear;
+        use crate::testing::patched;
+        // As above: a line of 13 pt with ascent 9 pt, descent 2.5 pt, leading 1.5 pt. An empty
+        // paragraph and the lines of a tab and of a break alone get its 13 pt at 2 lines.
+        let book = book(vec![patched(minimal(), b"hhea", 8, &300i16.to_be_bytes())]);
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let broken = [
+            Inline::line_break(BreakClear::None, style),
+            Inline::text("A", style),
+        ];
+        for (what, inlines) in [
+            ("nothing", vec![]),
+            ("a tab", vec![Inline::tab(style)]),
+            ("a break", broken.to_vec()),
+        ] {
+            for (factor, expected) in [(1.0, (13.0, 10.5, 0.0)), (2.0, (26.0, 10.5, 13.0))] {
+                let spacing = Spacing::default().with_line(LineSpacing::Multiple(factor));
+                let layout = lay_out(
+                    &document,
+                    &Paragraph::new(style)
+                        .with_props(ParagraphProps::default().with_spacing(spacing))
+                        .with_inlines(inlines.clone()),
+                    Pt(200.0),
+                    &mut Fonts::new(&book),
+                    &mut Shaper::new(),
+                    &Location::default(),
+                );
+                let line = layout.lines.first().expect("a line");
+                assert_eq!(
+                    (line.height.0, line.baseline.0, line.below_text.0),
+                    expected,
+                    "{what}, {factor} lines"
+                );
+            }
+        }
     }
 
     #[test]

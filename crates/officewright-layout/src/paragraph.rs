@@ -928,8 +928,8 @@ mod tests {
                 .with_result([inline(height)]);
             Paragraph::new(big).with_inlines([Inline::Field(field)])
         };
-        // Beside text a low picture's run gives the line its empty line in mode 15 (the Word
-        // sweep, family 3, #795), and nothing in older modes (a hypothesis).
+        // Beside text a low picture's run gives the line its empty line in mode 15 (family
+        // 3 of the Word sweep), and nothing in older modes (a hypothesis).
         let low_beside = |height: f64| {
             let low = Inline::Object(object(height).with_style(Some(big)));
             Paragraph::new(big).with_inlines([Inline::text("A", small), low])
@@ -1217,65 +1217,69 @@ mod tests {
                 .with_fonts(RunFonts::new("Officewright Test"))
                 .with_size(Pt(size))
         };
-        let measure = |mode: CompatMode, text: bool, suffix: Suffix, factor: f64| {
-            let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
-            let (small, big) = (
-                document.add_run_style(style(10.0)),
-                document.add_run_style(style(20.0)),
-            );
-            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
-            let level = Level::default()
-                .with_text([LevelTextPart::Literal("A".into())])
-                .with_suffix(suffix);
-            let list = document.add_list(ListDefinition::default().with_levels([level]));
-            let instance = document.add_list_instance(ListInstance::new(list));
-            let content = if text {
-                Inline::text("A", small)
-            } else {
-                let picture = InlineObject::new(
+        let measure =
+            |mode: CompatMode, (text, picture): (bool, bool), suffix: Suffix, factor: f64| {
+                let mut document =
+                    Document::new(DocumentSettings::default().with_compat_mode(mode));
+                let (small, big) = (
+                    document.add_run_style(style(10.0)),
+                    document.add_run_style(style(20.0)),
+                );
+                let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+                let level = Level::default()
+                    .with_text([LevelTextPart::Literal("A".into())])
+                    .with_suffix(suffix);
+                let list = document.add_list(ListDefinition::default().with_levels([level]));
+                let instance = document.add_list_instance(ListInstance::new(list));
+                let object = InlineObject::new(
                     ObjectContent::Picture(Picture::new(image)),
                     Size::new(Pt(30.0), Pt(5.0)),
                 );
-                Inline::Object(picture.with_style(Some(small)))
+                let mut content = Vec::new();
+                content.extend(picture.then(|| Inline::Object(object.with_style(Some(small)))));
+                content.extend(text.then(|| Inline::text("A", small)));
+                let spacing = Spacing::default().with_line(LineSpacing::Multiple(factor));
+                let paragraph = Paragraph::new(small)
+                    .with_props(ParagraphProps::default().with_spacing(spacing))
+                    .with_list(Some(ListItem::new(instance, 0, big)))
+                    .with_inlines(content);
+                let location = Location::default();
+                let label = paragraph.list().and_then(|item| {
+                    crate::lists::Counters::default().label(&document, &item, &location)
+                });
+                let layout = lay_out_with(
+                    &document,
+                    (&paragraph, label.as_ref()),
+                    Pt(200.0),
+                    (&mut Fonts::new(&book), &mut Shaper::new()),
+                    &location,
+                    None,
+                );
+                let line = layout.lines.first().expect("a line");
+                (line.height.0, line.baseline.0, line.below_text.0)
             };
-            let spacing = Spacing::default().with_line(LineSpacing::Multiple(factor));
-            let paragraph = Paragraph::new(small)
-                .with_props(ParagraphProps::default().with_spacing(spacing))
-                .with_list(Some(ListItem::new(instance, 0, big)))
-                .with_inlines([content]);
-            let location = Location::default();
-            let label = paragraph.list().and_then(|item| {
-                crate::lists::Counters::default().label(&document, &item, &location)
-            });
-            let layout = lay_out_with(
-                &document,
-                (&paragraph, label.as_ref()),
-                Pt(200.0),
-                (&mut Fonts::new(&book), &mut Shaper::new()),
-                &location,
-                None,
-            );
-            let line = layout.lines.first().expect("a line");
-            (line.height.0, line.baseline.0, line.below_text.0)
-        };
+        // A picture of 5 pt between them changes nothing (a hypothesis).
         for mode in [CompatMode::Word2010, CompatMode::Word2013] {
             for suffix in [Suffix::Tab, Suffix::Nothing] {
-                assert_eq!(measure(mode, true, suffix, 1.0), (20.5, 18.0, 0.0));
-                assert_eq!(
-                    measure(mode, true, suffix, 2.0),
-                    (32.0, 18.0, 11.5),
-                    "{mode:?}, {suffix:?}"
-                );
+                for picture in [false, true] {
+                    let content = (true, picture);
+                    assert_eq!(measure(mode, content, suffix, 1.0), (20.5, 18.0, 0.0));
+                    assert_eq!(
+                        measure(mode, content, suffix, 2.0),
+                        (32.0, 18.0, 11.5),
+                        "{mode:?}, {suffix:?}, a picture {picture}"
+                    );
+                }
             }
         }
         // On a line of a picture alone the label counts, in mode 15 with its ascent and
         // before with its whole line (hypotheses).
         assert_eq!(
-            measure(CompatMode::Word2013, false, Suffix::Tab, 2.0),
+            measure(CompatMode::Word2013, (false, true), Suffix::Tab, 2.0),
             (36.0, 18.0, 18.0)
         );
         assert_eq!(
-            measure(CompatMode::Word2010, false, Suffix::Tab, 2.0),
+            measure(CompatMode::Word2010, (false, true), Suffix::Tab, 2.0),
             (46.0, 23.0, 23.0)
         );
     }
