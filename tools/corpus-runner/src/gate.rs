@@ -1994,9 +1994,8 @@ mod tests {
         }
     }
 
-    /// The `feature-unsupported` entries of the layout's report of a document whose body is
-    /// `body` and whose footnote 1 says "Note", rendered with the fonts of `tests/fonts`.
-    fn unsupported(body: &str) -> BTreeSet<String> {
+    /// A document whose body is `body` and whose footnote 1 says "Note".
+    fn noted_document(body: &str) -> Vec<u8> {
         let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         let main = "application/vnd.openxmlformats-officedocument.wordprocessingml";
         let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
@@ -2034,7 +2033,13 @@ mod tests {
             .iter()
             .map(|(name, data)| (*name, data.as_bytes()))
             .collect();
-        let document = officewright_doc::Document::from_bytes(content::tests::zip(&files)).unwrap();
+        content::tests::zip(&files)
+    }
+
+    /// The `feature-unsupported` entries of the layout's report of [`noted_document`] of
+    /// `body`, rendered with the fonts of `tests/fonts`.
+    fn unsupported(body: &str) -> BTreeSet<String> {
+        let document = officewright_doc::Document::from_bytes(noted_document(body)).unwrap();
         let options = officewright_doc::RenderOptions::new()
             .with_system_fonts(false)
             .with_font_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fonts"));
@@ -2080,6 +2085,61 @@ mod tests {
         // footnotes.
         for message in &in_cell {
             assert!(!content::names(message, words), "{message}");
+        }
+    }
+
+    /// Text in columns is laid out, and the layout says what it leaves out of them: row 11
+    /// finds the kind of content the scan names in the layout's own words, and nothing where
+    /// the layout has nothing to say; row 12 classes every entry as degrading no required
+    /// feature.
+    #[test]
+    fn what_stays_out_of_columns_is_found_named_and_classed() {
+        let ending = |properties: &str, run: &str| {
+            format!(
+                "<w:p><w:pPr><w:sectPr>{properties}</w:sectPr></w:pPr>\
+                 <w:r><w:t>A</w:t></w:r><w:r>{run}</w:r></w:p>"
+            )
+        };
+        let continuous = r#"<w:type w:val="continuous"/>"#;
+        let two = r#"<w:cols w:num="2" w:space="720"/>"#;
+        let own = r#"<w:cols w:num="2" w:equalWidth="0"><w:col w:w="2000" w:space="720"/><w:col w:w="4000"/></w:cols>"#;
+        let one = r#"<w:cols w:num="2" w:equalWidth="0"><w:col w:w="4000"/></w:cols>"#;
+        let page = r#"<w:br w:type="page"/>"#;
+        let cases = [
+            (ending(two, "") + &ending(continuous, ""), true),
+            (ending(own, "") + &ending(continuous, ""), true),
+            (
+                ending("", "") + &ending(&format!("{continuous}{two}"), ""),
+                true,
+            ),
+            (
+                ending(two, "") + &ending(&format!("{continuous}{two}"), ""),
+                true,
+            ),
+            (ending(two, "") + &ending("", ""), false),
+            (ending(two, page) + &ending(continuous, ""), false),
+            (ending(one, "") + &ending(continuous, ""), false),
+            (ending("", "") + &ending(continuous, ""), false),
+        ];
+        for (body, stays_out) in &cases {
+            let kinds = content::scan_bytes(noted_document(body)).unwrap().kinds;
+            let entries = unsupported(body);
+            assert_eq!(kinds.len(), usize::from(*stays_out), "{kinds:?} {body}");
+            assert_eq!(entries.is_empty(), !stays_out, "{entries:?} {body}");
+            for kind in &kinds {
+                let words = content::words(kind).unwrap();
+                assert!(
+                    entries.iter().any(|entry| content::names(entry, words)),
+                    "{kind}: {entries:?}"
+                );
+            }
+            for entry in &entries {
+                assert_eq!(
+                    features::classify("feature-unsupported", entry),
+                    features::Class::NotRequired,
+                    "{entry}"
+                );
+            }
         }
     }
 
@@ -2409,7 +2469,7 @@ mod tests {
         let doc = |content: &[&str]| rendered("c/a.docx", &["Carlito"], &["Carlito"], content, &[]);
         let main_report = Report::new(vec![doc(&["chart"])]);
         let main = measure(&main_report, false);
-        let branch_report = Report::new(vec![doc(&["columns"])]);
+        let branch_report = Report::new(vec![doc(&["equation"])]);
         let branch = measure_against(&branch_report, Some(&main_report), false);
         assert!(
             branch[10].text.ends_with("; 1 new against main"),

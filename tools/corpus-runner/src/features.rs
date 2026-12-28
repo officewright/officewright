@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 144] = [
+pub const MESSAGES: [(&str, Option<&str>); 147] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -48,6 +48,10 @@ pub const MESSAGES: [(&str, Option<&str>); 144] = [
     ),
     ("note references in headers and footers", Some("notes")),
     ("the rest of a footnote cut on a page", Some("notes")),
+    (
+        "a page number in a footnote that goes on to another page",
+        Some("notes"),
+    ),
     // Pictures: cropping and rotation (phase 2, required), PNG and JPEG anchored or inline
     // (phase 1), also in table cells.
     ("cropped, turned or mirrored pictures", Some("pictures")),
@@ -129,6 +133,14 @@ pub const MESSAGES: [(&str, Option<&str>); 144] = [
     ("mirrored margins are not laid out", None),
     ("a gutter at the top of the page", None),
     ("a continuous section with another page size", None),
+    (
+        "columns that a continuous section follows are not balanced",
+        None,
+    ),
+    (
+        "text in the columns before the one that anchors a floating object",
+        None,
+    ),
     ("the document grid", None),
     ("spacing in line units on a document grid", None),
     ("vertical text", None),
@@ -299,6 +311,26 @@ mod tests {
                 "footnotes referenced in tables nested in table cells are not laid out yet: \
                  their texts are left out",
                 Class::Required("notes"),
+            ),
+            (
+                "a page number in a footnote that goes on to another page shows the number of \
+                 one page only",
+                Class::Required("notes"),
+            ),
+            (
+                "a continuous section with another page size, other margins or several columns, \
+                 or after columns, starts on a new page",
+                Class::NotRequired,
+            ),
+            (
+                "columns that a continuous section follows are not balanced: each is filled \
+                 before the next",
+                Class::NotRequired,
+            ),
+            (
+                "text in the columns before the one that anchors a floating object does not \
+                 wrap around it yet: it runs over or under it",
+                Class::NotRequired,
             ),
             (
                 "cropped, turned or mirrored pictures are drawn whole and upright",
