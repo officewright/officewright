@@ -1842,10 +1842,13 @@ fn columns_that_a_continuous_section_break_joins_are_laid_out_in_one() {
         case((two(), page_break), below(one())),
         (vec![vec![120.0], vec![260.0]], nothing())
     );
-    assert_eq!(
-        case((one(), page_break), below(two())),
-        (vec![vec![260.0], vec![120.0]], nothing())
-    );
+    // From the last column, the only one here, a column break starts a page too.
+    for end in [Inline::page_break, Inline::column_break] {
+        assert_eq!(
+            case((one(), Some(end)), below(two())),
+            (vec![vec![260.0], vec![120.0]], nothing())
+        );
+    }
     // Columns on a page of their own, which other margins start.
     let narrower = setup().with_margins(setup().margins().with_left(Pt(40.0)));
     assert_eq!(

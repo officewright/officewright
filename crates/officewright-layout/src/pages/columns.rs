@@ -14,6 +14,9 @@
 //! (cases 02 and 03), and a picture that reaches into the next column keeps the text of
 //! that out too (case 04).
 //!
+//! Not laid out yet: the columns of a section that shares its page with another, or that Word
+//! balances, are laid out in one ([`laid_columns`]).
+//!
 //! Hypotheses until a Word render: columns that the spaces between them leave no room have
 //! no width; the space above a paragraph after a column break is as at the top of a page;
 //! the lines of a paragraph that goes on to a column of another width are fitted to that; a
