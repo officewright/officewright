@@ -10,6 +10,7 @@ use officewright_core::{PageSize, Pt};
 use super::columns_tests::{
     document, exact, lay_unchecked, paragraph, referencing, setup, texts, wide, words,
 };
+use super::float_column_tests::Numbers;
 use super::page_numbers::MAX_NUMBERED;
 use super::tests::{labelled, unseen};
 use super::{
@@ -20,9 +21,9 @@ use crate::fonts::Fonts;
 use crate::ir::{
     Alignment, AnchoredObject, Block, BreakClear, Cell, Columns, Document, Field, FieldKind,
     HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference, Inline, Ligatures,
-    Margins, Note, NoteKind, NumberFormat, ObjectContent, PageNumbering, PageSetup, Paragraph,
-    ParagraphProps, Row, RunFonts, RunStyle, RunStyleId, Section, Size, Table, TableLayout,
-    TableProps, TextBox, VerticalAnchor, VerticalPlacement, VerticalReference,
+    Margins, Note, NoteKind, NoteSeparators, NumberFormat, ObjectContent, PageNumbering, PageSetup,
+    Paragraph, ParagraphProps, Row, RunFonts, RunStyle, RunStyleId, Section, Size, Table,
+    TableLayout, TableProps, TextBox, VerticalAnchor, VerticalPlacement, VerticalReference,
 };
 use crate::itemize::{FieldValues, PageNumber};
 use crate::lines::{Line, PieceKind};
@@ -175,6 +176,170 @@ fn a_page_number_in_a_footnote_that_goes_on_is_that_of_the_page_it_stands_on() {
             );
         }
     }
+}
+
+/// Gives the footnotes of `document` separators and a continuation notice of `separator` and
+/// `notice` empty lines, or none for 0: less of a note stands on a page than its body holds.
+fn separate(document: &mut Document, style: RunStyleId, (separator, notice): (usize, usize)) {
+    let empty = |count| -> Vec<Block> {
+        (0..count)
+            .map(|_| paragraph(style, Vec::new(), exact()))
+            .collect()
+    };
+    document.set_note_separators(
+        NoteKind::Footnote,
+        NoteSeparators::default()
+            .with_separator(empty(separator))
+            .with_continuation_separator(empty(separator))
+            .with_continuation_notice(empty(notice)),
+    );
+}
+
+#[test]
+fn what_of_a_footnote_a_page_had_no_room_for_shows_the_number_of_the_one_it_goes_on_to() {
+    // A note of many paragraphs of a line, each with a number, and of paragraphs of several
+    // lines, under a separator and over a continuation notice, over one, two and three columns
+    // of each page. They leave the note less room than the body has, for which its numbers are
+    // laid out: what goes on to the next column shows the number of the page already, and
+    // keeps it where more of the note is laid out again below it; what goes on to the next
+    // page shows that of the page before, and is laid out again above more that does.
+    for columns in [1, 2, 3] {
+        for special in [(1, 0), (2, 0), (3, 0), (1, 1), (2, 2)] {
+            for each in [1, 5] {
+                const WORDS: usize = 150;
+                let document = document(|style, document| {
+                    separate(document, style, special);
+                    let blocks = (0..WORDS / each)
+                        .map(|n| paragraph(style, counted(style, n * each, each, 1), exact()))
+                        .collect::<Vec<_>>();
+                    let note = document.add_note(Note::new(NoteKind::Footnote, blocks));
+                    vec![
+                        Section::new(setup())
+                            .with_columns(
+                                Columns::default()
+                                    .with_count(columns)
+                                    .with_spacing(Pt(10.0)),
+                            )
+                            .with_blocks(vec![referencing(style, note)]),
+                    ]
+                });
+                let (laid, messages) = lay_unchecked(&document);
+                assert!(laid.pages.len() > 2, "{} pages", laid.pages.len());
+                check(&note_texts(&laid), (WORDS, 1), |page| page.to_string());
+                assert!(
+                    messages.iter().all(|m| !m.contains("number")),
+                    "{messages:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn every_page_number_in_random_footnotes_and_header_rows_is_that_of_its_page() {
+    // Sections in columns of one width and of several, each of lines that reference notes, and
+    // of tables whose header rows and rows reference some too, over many pages.
+    let mut numbers = Numbers(7);
+    let mut shown = (0, 0);
+    for case in 0..40 {
+        let (document, (words, of_notes)) = random(&mut numbers);
+        let (laid, messages) = lay_unchecked(&document);
+        let mut drawn = (0, 0);
+        for page in &laid.pages {
+            let text = text_of(page).replace(' ', "");
+            for (at, _) in text.match_indices('[') {
+                let number = text[at + 1..].split(']').next().expect("a number");
+                assert_eq!(number, page.number.to_string(), "case {case}: {text}");
+                if text[..at].ends_with('H') {
+                    drawn.1 += 1;
+                } else {
+                    drawn.0 += 1;
+                }
+            }
+        }
+        // Lines that end elsewhere at another width can come twice, which is reported.
+        let twice = messages.iter().any(|m| m.contains("another width"));
+        assert!(
+            drawn.0 == words || (twice && drawn.0 > words),
+            "case {case}: {} of {words}",
+            drawn.0
+        );
+        assert!(
+            messages.iter().all(|m| !m.starts_with(KEPT)),
+            "{messages:?}"
+        );
+        shown.0 += of_notes;
+        shown.1 += drawn.1;
+    }
+    // The documents hold what the test is about.
+    assert!(shown.0 > 1_000 && shown.1 > 100, "{shown:?}");
+}
+
+/// A document of random notes and tables with the number of their page in brackets, how many
+/// such numbers it shows besides those of header rows, which come after an `H`, and how many
+/// of them are in notes.
+fn random(numbers: &mut Numbers) -> (Document, (usize, usize)) {
+    let mut words = 0;
+    let mut of_notes = 0;
+    let document = document(|style, document| {
+        let special = (numbers.below(4), numbers.below(3));
+        separate(document, style, special);
+        let mut sections = Vec::new();
+        for section in 0..=numbers.below(2) {
+            let columns = match numbers.below(5) {
+                0 => Columns::default(),
+                1 => wide(&[100.0, 140.0]),
+                2 => Columns::default().with_count(3).with_spacing(Pt(10.0)),
+                _ => Columns::default().with_count(2).with_spacing(Pt(20.0)),
+            };
+            let mut blocks = Vec::new();
+            for _ in 0..1 + numbers.below(4) {
+                let mut reference = |numbers: &mut Numbers, most: usize| {
+                    let each = 1 + numbers.below(4);
+                    let count = 1 + numbers.below(most);
+                    let blocks = (0..count)
+                        .map(|n| paragraph(style, counted(style, n * each, each, 1), exact()))
+                        .collect::<Vec<_>>();
+                    of_notes += count * each;
+                    let note = document.add_note(Note::new(NoteKind::Footnote, blocks));
+                    referencing(style, note)
+                };
+                if numbers.below(2) == 0 {
+                    blocks.push(reference(numbers, 60));
+                    continue;
+                }
+                let row = |blocks| Row::default().with_cells([Cell::default().with_blocks(blocks)]);
+                let header = vec![Inline::text("H[", style), page_field(style)];
+                let header = [header, vec![Inline::text("]", style)]].concat();
+                let mut rows = vec![row(vec![paragraph(style, header, exact())]).with_header(true)];
+                for _ in 0..1 + numbers.below(40) {
+                    let mut cell = Vec::new();
+                    if numbers.below(8) == 0 {
+                        cell.push(reference(numbers, 20));
+                    } else {
+                        cell.push(paragraph(style, vec![Inline::text("r", style)], exact()));
+                    }
+                    rows.push(row(cell).with_cant_split(numbers.below(2) == 0));
+                }
+                let table = Table::default()
+                    .with_props(TableProps::default().with_layout(TableLayout::Fixed))
+                    .with_grid([Pt(60.0)])
+                    .with_rows(rows);
+                blocks.push(table.into());
+            }
+            blocks.push(paragraph(style, vec![Inline::text("A", style)], exact()));
+            let start = (section == 0).then(|| numbers.pick(&[1, 7, 95]));
+            sections.push(
+                Section::new(setup())
+                    .with_page_numbering(PageNumbering::default().with_start(start))
+                    .with_columns(columns)
+                    .with_blocks(blocks),
+            );
+        }
+        words = of_notes;
+        sections
+    });
+    (document, (words, of_notes))
 }
 
 #[test]
@@ -360,9 +525,15 @@ fn a_footnote_goes_on_from_its_cut_where_a_page_of_another_width_has_a_narrower_
 }
 
 /// `document` laid out, where footnotes may be laid out again for the numbers of their pages
-/// up to `max_numbered` besides their share: how many pages, what the report says, and how many paragraphs and tables of its
-/// footnotes were laid out again for the numbers of their pages.
+/// up to `max_numbered` besides their share: how many pages, what the report says, and how
+/// many paragraphs and tables of its footnotes were laid out again for those numbers.
 fn numbered(document: &Document, max_numbered: usize) -> (usize, Vec<String>, usize) {
+    let (laid, messages) = laid_within(document, max_numbered);
+    (laid.sink.len(), messages, laid.numbered)
+}
+
+/// `document` laid out as [`numbered`] says, and what the report says.
+fn laid_within(document: &Document, max_numbered: usize) -> (super::Laid<Vec<Page>>, Vec<String>) {
     let book = book(vec![minimal()]);
     let mut fonts = Fonts::new(&book);
     let mut shaper = Shaper::new();
@@ -380,14 +551,16 @@ fn numbered(document: &Document, max_numbered: usize) -> (usize, Vec<String>, us
     .expect("pages");
     let report = fonts.into_report();
     let messages = report.iter().map(|entry| entry.message().to_owned());
-    (laid.sink.len(), messages.collect(), laid.numbered)
+    let messages = messages.collect();
+    (laid, messages)
 }
 
 #[test]
 fn a_page_lays_out_again_only_what_of_a_footnote_stands_on_it() {
     // A note of `count` paragraphs of a line with the number of its page, seven on the
-    // first page and eight on each after, of which each is laid out again for its page once; and as many notes of
-    // such a line, all waiting for the pages after that of their references.
+    // first page and eight on each after, of which each is laid out again for its page once;
+    // and as many notes of such a line, all waiting for the pages after that of their
+    // references.
     for count in [140, 1400] {
         let line = |style| paragraph(style, vec![page_field(style)], exact());
         let one = noted((1, NumberFormat::Decimal), Columns::default(), |style| {
@@ -397,6 +570,8 @@ fn a_page_lays_out_again_only_what_of_a_footnote_stands_on_it() {
         assert!(pages >= count / 8, "{pages} pages");
         assert!(again <= count + pages, "{again} of {count}");
         assert!(messages.iter().all(|m| !m.starts_with(KEPT)));
+        // The layout for a page holds what is laid out again for it, not for those before.
+        assert_eq!(laid_within(&one, MAX_NUMBERED).0.numbered_held, 8);
         let many = document(|style, document| {
             let mut inlines = vec![Inline::text("A", style)];
             for _ in 0..count {
@@ -480,6 +655,34 @@ fn a_footnote_of_one_paragraph_over_many_pages_is_laid_out_again_up_to_a_bound()
     let (pages, messages, again) = numbered(&of(2_000), MAX_NUMBERED);
     assert!((20..=again + 1).contains(&pages), "{again} for {pages}");
     assert!(messages.iter().all(|m| !m.starts_with(KEPT)));
+}
+
+#[test]
+fn the_labels_of_what_of_a_footnote_is_laid_out_for_each_page_count() {
+    // A note of forty tables of a cell, each of the page's number under 100 empty items with
+    // labels of 31 characters that draw nothing: laying one out again holds 3,100 characters
+    // and more, where its content costs a hundred and a few.
+    let mut document = Document::default();
+    let style = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(10.0)),
+    );
+    let mut cell = labelled(&mut document, &unseen(), (100, 0.01));
+    cell.push(paragraph(style, vec![page_field(style)], exact()));
+    let table = Table::default()
+        .with_props(TableProps::default().with_layout(TableLayout::Fixed))
+        .with_grid([Pt(100.0)])
+        .with_rows([Row::default().with_cells([Cell::default().with_blocks(cell)])]);
+    let tables: Vec<Block> = (0..40).map(|_| table.clone().into()).collect();
+    let note = document.add_note(Note::new(NoteKind::Footnote, tables));
+    document.add_section(Section::new(setup()).with_blocks(vec![referencing(style, note)]));
+    let (_, messages, all) = numbered(&document, MAX_NUMBERED);
+    assert!(all > 30, "{all}");
+    assert!(!messages.iter().any(|m| m.starts_with(KEPT)));
+    let (_, messages, again) = numbered(&document, 0);
+    assert!((1..10).contains(&again), "{again} of {all}");
+    assert!(messages.iter().any(|m| m.starts_with(KEPT)), "{messages:?}");
 }
 
 #[test]
@@ -881,7 +1084,8 @@ fn numbered_from(
 }
 
 /// The pages of `laid`: the number of each, what it draws besides the rows `r<n>.`, by line
-/// down each of its columns, and how many rows. Checks that the rows `r0.` to `r<count>.` are each there once, in order.
+/// down each of its columns, and how many rows. Checks that the rows `r0.` to `r<count>.` are
+/// each there once, in order.
 fn headers_of(laid: &Paginated, count: usize) -> Vec<(u32, Vec<String>, usize)> {
     let mut rows = String::new();
     let pages = laid.pages.iter().map(|page| {

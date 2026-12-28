@@ -467,6 +467,9 @@ struct Laid<S> {
     /// page they go on to.
     #[cfg(test)]
     numbered: usize,
+    /// The most of them that the layout of a footnote for a page held.
+    #[cfg(test)]
+    numbered_held: usize,
 }
 
 /// Lays out the body of every section of `document` on pages, at most `max_pages` of
@@ -644,6 +647,8 @@ fn paginate_wrapping<S: PageSink>(
             note_layouts_held: 0,
             #[cfg(test)]
             numbered: 0,
+            #[cfg(test)]
+            numbered_held: 0,
             headers_copied: 0,
             cursor: 0.0,
             above: None,
@@ -724,6 +729,8 @@ fn paginate_wrapping<S: PageSink>(
                 note_layouts_held: pager.note_layouts_held,
                 #[cfg(test)]
                 numbered: pager.numbered,
+                #[cfg(test)]
+                numbered_held: pager.numbered_held,
                 headers_copied: pager.headers_copied,
             });
         }
@@ -1371,6 +1378,9 @@ struct Pager<'d, 'f, 'b, S> {
     /// page they go on to.
     #[cfg(test)]
     numbered: usize,
+    /// The most of them that the layout of a footnote for a page held.
+    #[cfg(test)]
+    numbered_held: usize,
     /// The top of what comes next on the current page: under the last line placed,
     /// without the space below it.
     cursor: f64,

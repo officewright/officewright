@@ -213,8 +213,11 @@ impl<'d> NoteLayout<'d> {
         self.width
     }
 
-    /// The layout for a page that what is from `from` on goes on to: the same, but for the
-    /// parts before that were laid out for the pages they stand on.
+    /// The layout for a page or column that what is from `from` on goes on to: the same, but
+    /// for the parts before that were laid out for the pages they stand on. Those after keep
+    /// their numbers: more of a note is laid out for a page than one of its columns shows, as
+    /// the separator and the continuation notice take room too, and the next column of the
+    /// page shows the rest as it is.
     pub(super) fn going_on(&self, from: At) -> Self {
         let mut next = Self {
             parts: Rc::clone(&self.parts),
@@ -222,16 +225,26 @@ impl<'d> NoteLayout<'d> {
             special: self.special,
             ..*self
         };
-        let cut = self.renumbered.iter().find(|other| other.part == from.part);
-        if let Some(cut) = cut {
-            next.replace(cut.part, Rc::clone(&cut.laid));
+        let before = self
+            .renumbered
+            .partition_point(|other| other.part < from.part);
+        for other in self.renumbered.iter().skip(before) {
+            next.replace(other.part, Rc::clone(&other.laid));
         }
         next
     }
 
-    /// Makes `laid` its part `index`, none after which is laid out again for the page.
+    /// How many of its parts are laid out again for a page.
+    #[cfg(test)]
+    pub(super) fn renumbered(&self) -> usize {
+        self.renumbered.len()
+    }
+
+    /// Makes `laid` its part `index`. The parts after are as they were laid out first: what of
+    /// them stands on the page is laid out for it after this one.
     pub(super) fn replace(&mut self, index: usize, laid: Rc<LaidPart>) {
-        self.renumbered.retain(|other| other.part < index);
+        let before = self.renumbered.partition_point(|other| other.part < index);
+        self.renumbered.truncate(before);
         let before = self.renumbered.last().map_or(0.0, |last| last.taller);
         let Some((_, base, _)) = self.parts.get(index) else {
             return;

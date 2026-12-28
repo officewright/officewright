@@ -267,6 +267,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             again = Some(next);
         }
         let layout = again.map_or(layout, Rc::new);
+        #[cfg(test)]
+        {
+            self.numbered_held = self.numbered_held.max(layout.renumbered());
+        }
         *room = left - layout.between(from, layout.end());
         layout
     }
