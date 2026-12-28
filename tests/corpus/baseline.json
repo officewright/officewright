@@ -851,6 +851,7 @@
     "tests/corpus/word-rules/E-row-break-numbers.docx": "opened",
     "tests/corpus/word-rules/E-row-break-revisions.docx": "opened",
     "tests/corpus/word-rules/E-row-exceptions.docx": "opened",
+    "tests/corpus/word-rules/E-row-hidden.docx": "opened",
     "tests/corpus/word-rules/E-row-own-borders.docx": "opened",
     "tests/corpus/word-rules/E-rule-attributes.docx": "opened",
     "tests/corpus/word-rules/E-rule-cell-modes-12.docx": "opened",

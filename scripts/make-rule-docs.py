@@ -15370,6 +15370,7 @@ def documents() -> list[Doc]:
         columns_balance_ends(),
         columns_notes_sections(),
         row_own_borders(),
+        row_hidden(),
         check_boxes(),
         rule_cell_narrow(12),
         rule_cell_narrow(14),
@@ -16969,6 +16970,116 @@ def row_own_borders() -> Doc:
         "it, and of the shorter one; and the borders at the edge of two joined tables of which "
         "one is wider",
         labelled_tables(cases, 5),
+    )
+
+
+# The rows of E-row-hidden: lines of the table that differ in width and colour, and the texts of
+# the three rows of a merged first column.
+HIDDEN_ROW_LINES = ("<w:tblBorders>" + borders_of("top", RED, 24) + borders_of("left", RED, 8)
+                    + borders_of("bottom", RED, 12) + borders_of("right", RED, 8)
+                    + borders_of(INSIDE) + "</w:tblBorders>")
+
+
+def row_hidden() -> Doc:
+    """Rows hidden whole (#1102) and rows deleted as a tracked change (#1103)."""
+    changes = itertools.count(1)
+    own_top = side_lines("tcBorders", "top", "00B050", 36)
+
+    def change() -> str:
+        return f'w:id="{next(changes)}" {REVISION}'
+
+    def gone(value: str, kind: str = "hidden", mark: bool = True) -> str:
+        """A paragraph whose text is hidden or deleted, and its mark too unless mark is false."""
+        if kind == "deleted":
+            return para(f'<w:del {change()}><w:r><w:delText xml:space="preserve">{value}'
+                        "</w:delText></w:r></w:del>", mark=f"<w:del {change()}/>")
+        return para(styled_run(value, VANISH), mark=VANISH if mark else None)
+
+    def nested(n: int) -> str:
+        """A table of two hidden rows and the hidden paragraph after it."""
+        rows = [Row((gone(f"C{n:02d} inner r{r}"),), "<w:hidden/>") for r in (1, 2)]
+        return (propertied_table(table_props(measure("tblW", 1200), SIX_LINES, FIXED), rows,
+                                 [1200]) + gone(f"C{n:02d} r2c2"))
+
+    def of(rows: tuple[int, ...], kind: str = "hidden", *own: str, props: str = "",
+           named: bool = True, marks: bool = True, merged: bool = False, tc_pr: str = "",
+           middle: Callable[[int], str] | None = None, count: int = 3) -> Callable[[int], str]:
+        """A table of count rows of three cells with these further w:tblPr children, the given
+        rows hidden or deleted: their text, with marks their paragraph marks, and with named the
+        row itself. Those rows have the w:trPr props and their cells tc_pr; middle writes the
+        content of their second cell. With merged the first column is one cell, of three lines
+        when its first row is there."""
+        def cell_of(n: int, r: int, c: int) -> tuple[str, str]:
+            value, lost = f"C{n:02d} r{r}c{c}", r in rows
+            merge = ""
+            if merged and c == 1:
+                merge = '<w:vMerge w:val="restart"/>' if r == 1 else "<w:vMerge/>"
+                if r == 1 and not lost:
+                    return "".join(para(run(f"C{n:02d} merged {k}")) for k in (1, 2, 3)), merge
+            if lost and c == 2 and middle:
+                return middle(n), merge + tc_pr
+            return (gone(value, kind, marks) if lost else para(run(value)),
+                    merge + (tc_pr if lost else ""))
+
+        def row_props(r: int) -> str:
+            if r not in rows:
+                return ""
+            return props + ("" if not named else "<w:hidden/>" if kind == "hidden"
+                            else f"<w:del {change()}/>")
+
+        return lambda n: propertied_table(
+            table_props(measure("tblW", 6000), HIDDEN_ROW_LINES, FIXED, *own),
+            [Row(tuple(cell_of(n, r, c) for c in (1, 2, 3)), row_props(r))
+             for r in range(1, count + 1)])
+
+    def picture(n: int) -> str:
+        return para(styled_run(f"C{n:02d} r2c2 ", VANISH) + picture_run(
+            inline_drawing(n, 72, 36, drawing_picture("image1.png", 72, 36)), VANISH),
+            mark=VANISH)
+
+    def height(rule: str) -> str:
+        return f'<w:trHeight w:val="720" w:hRule="{rule}"/>'
+
+    cases = [
+        ("no row hidden (to compare)", of(())),
+        ("row 2 hidden: its text, its paragraph marks and w:hidden", of((2,))),
+        ("row 2's text and marks hidden, no w:hidden", of((2,), named=False)),
+        ("row 2's text hidden and w:hidden, its marks not", of((2,), marks=False)),
+        ("row 2 hidden but for the text of its middle cell",
+         of((2,), middle=lambda n: para(run(f"C{n:02d} r2c2")))),
+        ("row 2 hidden but for its middle cell, empty with a visible mark",
+         of((2,), middle=lambda n: para())),
+        ("row 1 hidden", of((1,))),
+        ("row 3 hidden", of((3,))),
+        ("all three rows hidden", of((1, 2, 3))),
+        ("row 2 hidden, w:trHeight at least 36 pt", of((2,), props=height("atLeast"))),
+        ("row 2 hidden, w:trHeight exactly 36 pt", of((2,), props=height("exact"))),
+        ("row 1 hidden, a vertical merge starts in it", of((1,), merged=True)),
+        ("row 2 hidden, a vertical merge goes on in it", of((2,), merged=True)),
+        ("row 3 hidden, a vertical merge ends in it", of((3,), merged=True)),
+        ("row 2 hidden, with a hidden picture", of((2,), middle=picture)),
+        ("row 2 hidden, with a table whose rows are hidden", of((2,), middle=nested)),
+        ("row 2 hidden, w:tblCellSpacing 100", of((2,), "hidden", cell_space())),
+        ("row 2 hidden, the top borders of its cells 4.5 pt green", of((2,), tc_pr=own_top)),
+        ("row 2 deleted as a tracked change", of((2,), "deleted")),
+        ("row 1 deleted", of((1,), "deleted")),
+        ("row 3 deleted", of((3,), "deleted")),
+        ("all three rows deleted", of((1, 2, 3), "deleted")),
+        ("row 1 deleted, a vertical merge starts in it", of((1,), "deleted", merged=True)),
+        ("row 2 deleted, a vertical merge goes on in it", of((2,), "deleted", merged=True)),
+        ("row 3 deleted, a vertical merge ends in it", of((3,), "deleted", merged=True)),
+        ("row 1 a hidden header row (w:tblHeader), 40 rows after it",
+         of((1,), props="<w:tblHeader/>", count=41)),
+    ]
+    return exact_20_doc(
+        "E-row-hidden",
+        "Whether Word leaves out a table row that is hidden whole (w:vanish on its text and "
+        "paragraph marks, w:hidden in its w:trPr) or deleted as a tracked change, and which "
+        "borders the rows beside it and the table's edge get: the middle, the first, the last and "
+        "every row; hidden in part; with a written height, a vertical merge that starts, goes on "
+        "or ends in it, a hidden picture or table in it, space between the cells, a top border of "
+        "its own, and as the header row of a table that goes on over a page",
+        labelled_tables(cases, 5), media=(WRAP_PICTURE,),
     )
 
 

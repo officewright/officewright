@@ -21025,6 +21025,130 @@ class LastQuestionsSecond(ColumnCases, unittest.TestCase):
                              yellow)
             self.assertIsNone(styles[style_id].find(f"{W}{other}"))
 
+    def fate(self, element, kind):
+        """What a run, a paragraph's mark or a row is: hidden or deleted, or None."""
+        found = element.find({"r": f"{W}rPr", "p": f"{W}pPr/{W}rPr", "tr": f"{W}trPr"}[kind])
+        names = set() if found is None else {e.tag[len(W):] for e in found}
+        hidden = "hidden" if kind == "tr" else "vanish"
+        self.assertFalse({hidden, "del"} <= names)
+        return "hidden" if hidden in names else "deleted" if "del" in names else None
+
+    def fates(self, tc):
+        """The fates of a cell's runs, a run inside w:del being deleted, and of its marks,
+        those of a table inside it too."""
+        inside = {id(r) for d in tc.iter(f"{W}del") for r in d.iter(f"{W}r")}
+        runs = []
+        for r in tc.iter(f"{W}r"):
+            deleted = id(r) in inside
+            self.assertEqual(deleted, r.find(f"{W}delText") is not None)
+            runs.append("deleted" if deleted else self.fate(r, "r"))
+        return set(runs), {self.fate(p, "p") for p in tc.iter(f"{W}p")}
+
+    def test_hidden_and_deleted_rows(self):
+        name = "E-row-hidden"
+        self.check_defaults(name)
+        merges = [((1,), "row 1 {}, a vertical merge starts in it"),
+                  ((2,), "row 2 {}, a vertical merge goes on in it"),
+                  ((3,), "row 3 {}, a vertical merge ends in it")]
+        whole = [
+            ((), "no row hidden (to compare)"),
+            ((2,), "row 2 hidden: its text, its paragraph marks and w:hidden"),
+            ((2,), "row 2's text and marks hidden, no w:hidden"),
+            ((2,), "row 2's text hidden and w:hidden, its marks not"),
+            ((2,), "row 2 hidden but for the text of its middle cell"),
+            ((2,), "row 2 hidden but for its middle cell, empty with a visible mark"),
+            ((1,), "row 1 hidden"), ((3,), "row 3 hidden"),
+            ((1, 2, 3), "all three rows hidden"),
+            ((2,), "row 2 hidden, w:trHeight at least 36 pt"),
+            ((2,), "row 2 hidden, w:trHeight exactly 36 pt"),
+            *[(rows, label.format("hidden")) for rows, label in merges],
+            ((2,), "row 2 hidden, with a hidden picture"),
+            ((2,), "row 2 hidden, with a table whose rows are hidden"),
+            ((2,), "row 2 hidden, w:tblCellSpacing 100"),
+            ((2,), "row 2 hidden, the top borders of its cells 4.5 pt green"),
+            ((2,), "row 2 deleted as a tracked change"),
+            ((1,), "row 1 deleted"), ((3,), "row 3 deleted"),
+            ((1, 2, 3), "all three rows deleted"),
+            *[(rows, label.format("deleted")) for rows, label in merges],
+            ((1,), "row 1 a hidden header row (w:tblHeader), 40 rows after it"),
+        ]
+        cases = self.check_labels_and_pages(name, [label for _, label in whole],
+                                            (6, 11, 16, 21, 26))
+        lines = {"top": ("single", 24, "FF0000"), "left": ("single", 8, "FF0000"),
+                 "bottom": ("single", 12, "FF0000"), "right": ("single", 8, "FF0000"),
+                 "insideH": ("single", 4, "000000"), "insideV": ("single", 4, "000000")}
+        changes = []
+        for n, ((label, _, blocks), (gone, _)) in enumerate(zip(cases, whole), 1):
+            tbl, below, *_ = blocks
+            changes += [e for e in tbl.iter(f"{W}del")]
+            self.assertEqual(b14_text(below), f"C{n:02d} the line below the table")
+            self.assertEqual(self.fate(below, "p"), None)
+            self.assertEqual(self.sides(tbl.find(f"{W}tblPr/{W}tblBorders")), lines)
+            self.assertEqual((self.grid(tbl), self.fixed(tbl)), ([100] * 3, True))
+            space = tbl.find(f"{W}tblPr/{W}tblCellSpacing")
+            self.assertEqual(None if space is None else space.get(f"{W}w"),
+                             "100" if "w:tblCellSpacing 100" in label else None)
+            rows = tbl.findall(f"{W}tr")
+            self.assertEqual(len(rows), 41 if "40 rows after" in label else 3)
+            kind = "deleted" if "deleted" in label else "hidden"
+            merged = "vertical merge" in label
+            for r, tr in enumerate(rows, 1):
+                named = kind if r in gone and "no w:hidden" not in label else None
+                self.assertEqual(self.fate(tr, "tr"), named)
+                height = tr.find(f"{W}trPr/{W}trHeight")
+                self.assertEqual(
+                    None if height is None else [height.get(f"{W}{a}") for a in ("val", "hRule")],
+                    None if r not in gone or "trHeight" not in label else
+                    ["720", "exact" if "exactly" in label else "atLeast"])
+                self.assertEqual(tr.find(f"{W}trPr/{W}tblHeader") is not None,
+                                 r in gone and "header row" in label)
+                cells = tr.findall(f"{W}tc")
+                self.assertEqual(len(cells), 3)
+                for c, tc in enumerate(cells, 1):
+                    self.check_cell_of_hidden_row(n, label, r, c, tc,
+                                                  kind if r in gone else None, merged)
+        # Every change has an id of its own: each deleted row has one, and two for each cell.
+        ids = [e.get(f"{W}id") for e in changes]
+        self.assertEqual(len(set(ids)), len(ids))
+        self.assertEqual(len(ids), (1 + 1 + 1 + 3 + 3) * (1 + 2 * 3))
+        # Five cases stand on a page however Word lays the rows out, with 5 pt for each row's
+        # borders and spacing and 16 pt more for a written height, and the 40 rows do not.
+        taller = sum("w:trHeight" in label for _, label in whole)
+        self.assertLess(5 * (20 + 3 * 25 + 20 + 12) + taller * 16, self.A4_BODY)
+        self.assertGreater(20 + 40 * 20, self.A4_BODY)
+
+    def check_cell_of_hidden_row(self, n, label, r, c, tc, lost, merged):
+        """One cell of E-row-hidden: its text, what of it is lost, its merge and its borders."""
+        middle = c == 2 and lost is not None
+        runs, marks = self.fates(tc)
+        texts = [t.text for e in ("t", "delText") for t in tc.iter(f"{W}{e}")]
+        if middle and "empty with a visible mark" in label:
+            self.assertEqual((texts, runs, marks), ([], set(), {None}))
+        elif middle and "but for the text" in label:
+            self.assertEqual((runs, marks), ({None}, {None}))
+        else:
+            self.assertEqual(runs, {lost})
+            self.assertEqual(marks, {None if "its marks not" in label else lost})
+        merge = tc.find(f"{W}tcPr/{W}vMerge")
+        self.assertEqual(None if merge is None else merge.get(f"{W}val", "continue"),
+                         None if not merged or c > 1 else "restart" if r == 1 else "continue")
+        if merged and c == 1 and r == 1 and lost is None:
+            self.assertEqual(texts, [f"C{n:02d} merged {k}" for k in (1, 2, 3)])
+        elif middle and "whose rows are hidden" in label:
+            self.assertEqual(texts, [f"C{n:02d} inner r1", f"C{n:02d} inner r2",
+                                     f"C{n:02d} r2c2"])
+            self.assertEqual([self.fate(tr, "tr") for tr in tc.iter(f"{W}tr")], ["hidden"] * 2)
+        elif not (middle and "empty with" in label):
+            self.assertEqual("".join(texts).strip(), f"C{n:02d} r{r}c{c}")
+        self.assertEqual(len(list(tc.iter(f"{W}drawing"))),
+                         int(middle and "hidden picture" in label))
+        self.assertEqual(len(list(tc.iter(f"{W}tbl"))),
+                         int(middle and "whose rows are hidden" in label))
+        own = tc.find(f"{W}tcPr/{W}tcBorders")
+        self.assertEqual(None if own is None else self.sides(own),
+                         {"top": ("single", 36, "00B050")}
+                         if lost and "4.5 pt green" in label else None)
+
 
 if __name__ == "__main__":
     unittest.main()
