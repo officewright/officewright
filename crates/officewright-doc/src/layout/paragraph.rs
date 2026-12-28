@@ -11,8 +11,8 @@ use super::style::color;
 use super::{Once, Translator};
 use crate::model::properties::Frame;
 use crate::model::{
-    Border, BorderStyle, Justification, LineSpacing, Paragraph, ParagraphFormat, RunContent,
-    TabKind, TabLeader,
+    Border, BorderStyle, Justification, LineSpacing, Paragraph, ParagraphFormat, PositionTab,
+    PositionTabAlignment, PositionTabBase, RunContent, TabKind, TabLeader,
 };
 
 /// A paragraph: its formatting, its mark, its list and its content; and whether its mark
@@ -384,20 +384,41 @@ fn tab(stop: &crate::model::TabStop) -> Option<ir::TabStop> {
         TabKind::Bar => ir::TabKind::Bar,
         TabKind::Clear => return None,
     };
-    let leader = match stop.leader().unwrap_or(TabLeader::None) {
+    Some(
+        ir::TabStop::default()
+            .with_position(stop.position())
+            .with_kind(kind)
+            .with_leader(leader(stop.leader().unwrap_or(TabLeader::None))),
+    )
+}
+
+/// What fills the space before a tab stop.
+fn leader(leader: TabLeader) -> ir::TabLeader {
+    match leader {
         TabLeader::None => ir::TabLeader::None,
         TabLeader::Dot => ir::TabLeader::Dot,
         TabLeader::Hyphen => ir::TabLeader::Hyphen,
         TabLeader::Underscore => ir::TabLeader::Underscore,
         TabLeader::Heavy => ir::TabLeader::Heavy,
         TabLeader::MiddleDot => ir::TabLeader::MiddleDot,
+    }
+}
+
+/// An absolute position tab.
+pub(super) fn position_tab(tab: PositionTab) -> ir::PositionTab {
+    let alignment = match tab.alignment() {
+        PositionTabAlignment::Left => ir::PositionTabAlignment::Start,
+        PositionTabAlignment::Center => ir::PositionTabAlignment::Center,
+        PositionTabAlignment::Right => ir::PositionTabAlignment::End,
     };
-    Some(
-        ir::TabStop::default()
-            .with_position(stop.position())
-            .with_kind(kind)
-            .with_leader(leader),
-    )
+    let base = match tab.base() {
+        PositionTabBase::Margin => ir::PositionTabBase::Margins,
+        PositionTabBase::Indent => ir::PositionTabBase::Indents,
+    };
+    ir::PositionTab::default()
+        .with_alignment(alignment)
+        .with_base(base)
+        .with_leader(leader(tab.leader()))
 }
 
 /// A border; none for a border of style `none` or `nil`.

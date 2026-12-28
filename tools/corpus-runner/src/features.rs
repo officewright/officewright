@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 151] = [
+pub const MESSAGES: [(&str, Option<&str>); 159] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -48,6 +48,10 @@ pub const MESSAGES: [(&str, Option<&str>); 151] = [
     ),
     ("note references in headers and footers", Some("notes")),
     ("the rest of a footnote cut on a page", Some("notes")),
+    (
+        "a page number in a footnote that goes on to another page",
+        Some("notes"),
+    ),
     // Pictures: cropping and rotation (phase 2, required), PNG and JPEG anchored or inline
     // (phase 1), also in table cells.
     ("turned or mirrored pictures", Some("pictures")),
@@ -108,6 +112,10 @@ pub const MESSAGES: [(&str, Option<&str>); 151] = [
     ),
     ("the number of pages changed in each of", Some("fields")),
     ("a continuation notice that does not fit", Some("notes")),
+    (
+        "footnotes in columns stand in the column of their reference",
+        Some("notes"),
+    ),
     // Basic text boxes (decision 15): their paragraphs, inside the box.
     ("a vml picture's text", Some("text boxes")),
     (
@@ -139,9 +147,23 @@ pub const MESSAGES: [(&str, Option<&str>); 151] = [
     ("go around a floating object it positions from a line", None),
     ("a line does not go around a floating object it holds", None),
     ("text in columns is laid out in one column", None),
+    (
+        "text in columns that a continuous section break joins",
+        None,
+    ),
+    ("text in columns that endnotes follow", None),
     ("mirrored margins are not laid out", None),
     ("a gutter at the top of the page", None),
     ("a continuous section with another page size", None),
+    (
+        "columns that a continuous section follows are not balanced",
+        None,
+    ),
+    (
+        "text in the columns before the one that anchors a floating object",
+        None,
+    ),
+    ("the columns of a right-to-left section", None),
     ("the document grid", None),
     ("spacing in line units on a document grid", None),
     ("vertical text", None),
@@ -149,6 +171,7 @@ pub const MESSAGES: [(&str, Option<&str>); 151] = [
     ("automatic hyphenation", None),
     ("the cell's text fitting", None),
     ("format are drawn as grey boxes", None),
+    ("emf and wmf pictures", None),
     ("a drawing that shows no picture", None),
     ("a chart is left out", None),
     ("a vml drawing", None),
@@ -209,7 +232,6 @@ pub const MESSAGES: [(&str, Option<&str>); 151] = [
         None,
     ),
     // Not required: details the plan does not name.
-    ("an absolute position tab", None),
     ("a picture's ", None),
     ("a vml picture's ", None),
     ("a text box's ", None),
@@ -263,6 +285,12 @@ pub const MESSAGES: [(&str, Option<&str>); 151] = [
     ("is not installed: its symbols are drawn", None),
     // Not required: fields shown with their stored result, as phase 1 lays them out.
     ("fields other than page, numpages and sectionpages", None),
+    // Not required: phase 1 names page numbers and stored results; Word draws a check box of
+    // a legacy form from the field's data (#826).
+    (
+        "check boxes of legacy forms (formcheckbox) are not drawn",
+        None,
+    ),
 ];
 
 /// The class of a report entry.
@@ -296,6 +324,11 @@ mod tests {
                 Class::Required("notes"),
             ),
             (
+                "check boxes of legacy forms (FORMCHECKBOX) are not drawn, here and wherever else \
+                 the document has them",
+                Class::NotRequired,
+            ),
+            (
                 "notes that start their numbers again on each page but that no page lays out \
                  are numbered through their section",
                 Class::Required("notes"),
@@ -309,6 +342,46 @@ mod tests {
                 "footnotes referenced in tables nested in table cells are not laid out yet: \
                  their texts are left out",
                 Class::Required("notes"),
+            ),
+            (
+                "a page number in a footnote that goes on to another page shows the number of \
+                 one page only",
+                Class::Required("notes"),
+            ),
+            (
+                "footnotes in columns stand in the column of their reference, where Word sets \
+                 those of a page in one block across its foot",
+                Class::Required("notes"),
+            ),
+            (
+                "text in columns that a continuous section break joins to another section is \
+                 laid out in one column",
+                Class::NotRequired,
+            ),
+            (
+                "text in columns that endnotes follow is laid out in one column, as are the \
+                 endnotes",
+                Class::NotRequired,
+            ),
+            (
+                "a continuous section with another page size or other margins, or after columns, \
+                 starts on a new page",
+                Class::NotRequired,
+            ),
+            (
+                "columns that a continuous section follows are not balanced: each is filled \
+                 before the next",
+                Class::NotRequired,
+            ),
+            (
+                "text in the columns before the one that anchors a floating object does not \
+                 wrap around it yet: it runs over or under it",
+                Class::NotRequired,
+            ),
+            (
+                "the columns of a right-to-left section (w:bidi) are laid out from left to \
+                 right, here and in every other section that has them",
+                Class::NotRequired,
             ),
             (
                 "turned or mirrored pictures are drawn upright and not mirrored",
@@ -434,7 +507,32 @@ mod tests {
                 Class::NotRequired,
             ),
             (
-                "pictures in emf format are drawn as grey boxes",
+                "pictures in gif format are drawn as grey boxes",
+                Class::NotRequired,
+            ),
+            (
+                "EMF and WMF pictures that hold text are drawn as grey boxes",
+                Class::NotRequired,
+            ),
+            (
+                "EMF and WMF pictures that cannot be read are drawn as grey boxes: metafile: a \
+                 damaged header at byte 0",
+                Class::NotRequired,
+            ),
+            (
+                "EMF and WMF pictures past the first 1048576 units of drawing in a document (one \
+                 for each line, dash and character, three for each curve, and 8 more for each path \
+                 and text) are drawn as grey boxes",
+                Class::NotRequired,
+            ),
+            (
+                "some clips in EMF and WMF pictures, such as those joined out of several areas, \
+                 cut off nothing",
+                Class::NotRequired,
+            ),
+            (
+                "pointed corners of lines in EMF and WMF pictures are cut off where they would be \
+                 longer than 10 times the line's width, whatever other limit the picture sets",
                 Class::NotRequired,
             ),
             (

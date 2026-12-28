@@ -645,6 +645,18 @@ impl<'a> Fonts<'a> {
         }
     }
 
+    /// Adds `message` to the report under `kind` once per layout run for each `location`.
+    pub(crate) fn report_once_at(
+        &mut self,
+        kind: ReportKind,
+        location: &Location,
+        message: String,
+    ) {
+        if self.reported.insert(format!("{location}: {message}")) {
+            self.report.push(kind, location.clone(), message);
+        }
+    }
+
     /// The report: what happened while choosing fonts, then every substitution the
     /// resolver made for the requests the report keeps.
     pub(crate) fn into_report(self) -> LayoutReport {

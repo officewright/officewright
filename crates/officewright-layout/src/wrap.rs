@@ -111,6 +111,8 @@ pub(crate) struct Kept {
     pub(crate) rooms: Vec<(Pt, Pt)>,
     /// The objects it met past its end (`Line::objects`).
     pub(crate) objects: Vec<(Pt, Pt)>,
+    /// The width of the column it was laid out for (`Line::column`).
+    pub(crate) column: Pt,
 }
 
 /// The narrowest room beside a floating object that takes text. Word fills a side of 20 pt

@@ -279,6 +279,15 @@ fn a_run_style_of_another_document_is_rejected() {
     );
     assert!(document.run_style(foreign).is_none());
 
+    let document = document_with(|style| {
+        let tab = Inline::position_tab(PositionTab::default(), foreign);
+        vec![Paragraph::new(style).with_inlines([tab]).into()]
+    });
+    assert_eq!(
+        invalid(&document),
+        "sections[0].blocks[0].inlines[0].style: the run style id is of another document"
+    );
+
     let document = document_with(|_| vec![Paragraph::new(foreign).into()]);
     assert_eq!(
         invalid(&document),
@@ -2007,7 +2016,7 @@ fn drawing_lengths_are_finite_and_sizes_not_negative() {
         let mut document = Document::default();
         let style = document.add_run_style(RunStyle::default());
         let image =
-            document.add_image(ImageData::new(ImageFormat::Other("emf".into()), Vec::new()));
+            document.add_image(ImageData::new(ImageFormat::Other("gif".into()), Vec::new()));
         let object = change(AnchoredObject::new(
             ObjectContent::Picture(Picture::new(image)),
             Size::default(),

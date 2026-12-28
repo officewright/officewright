@@ -33,7 +33,8 @@
 //!
 //! Not yet: where a section's text is in columns, Word sets its notes in columns too, as even
 //! as those of the text, under one separator above the first (`E-endnote-section-columns.docx`,
-//! cases 01 to 03). They take the width of the body here, as the text does.
+//! cases 01 to 03). Such a section is laid out in one column here
+//! ([`laid_columns`](super::laid_columns)), and its notes with it, at the width of the body.
 //!
 //! Hypotheses that no document asks yet: Word 2003 and 2007 place endnotes as mode 14 does;
 //! those that go below the body for the room of the continuation separator end above the
@@ -68,7 +69,7 @@ use crate::display::Point;
 use crate::error::Result;
 use crate::fonts::Fonts;
 use crate::ir::{
-    Block, CompatMode, Document, Inline, MAX_TABLE_DEPTH, NoteId, NoteKind, NotePosition, PageSetup,
+    Block, CompatMode, Document, Inline, MAX_TABLE_DEPTH, NoteId, NoteKind, NotePosition,
 };
 use crate::itemize::{FieldValues, computed, hidden};
 use crate::lines::Line;
@@ -415,7 +416,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
             return Ok(());
         }
-        self.put_continuation(&notice, (top, space));
+        if self.put_continuation(&notice, (top, space)) {
+            if let Some(page) = self.pages.last_mut() {
+                page.notice_bottom = Some(Pt(top + notice.height));
+            }
+        }
         Ok(())
     }
 
@@ -442,17 +447,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// out for what it costs. It goes around no object of the page, nor a table of its header
     /// or footer, which is reported; an object that comes to a separator later, `put` reports.
     fn put_continuation(&mut self, laid: &NoteLayout<'d>, (y, space): (f64, f64)) -> bool {
-        let Some(page) = self.pages.last() else {
+        let Some((page, area)) = self
+            .pages
+            .last()
+            .and_then(|page| Some((page, page.areas.last()?.body)))
+        else {
             return false;
         };
-        let setup = self
-            .document
-            .sections()
-            .get(page.section)
-            .map_or_else(PageSetup::default, |section| *section.page());
-        let page_box = page_box(&setup, page.number);
+        let page_box = page_box(&self.setup_of(page.section), page.number).in_column(&area);
         let origin = Point {
-            x: page.body.left,
+            x: area.left,
             y: Pt(y),
         };
         let lead = laid
@@ -486,7 +490,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         true
     }
 
-    /// The bottom of the body of `page`, the current one, for what is placed on it. Word 2013
+    /// The bottom of the current area of `page`, for what is placed in it. Word 2013
     /// and later take the room of the continuation separator at the top of a page from no
     /// endnote under it, so that they go lower by that room: Word's render of
     /// `E-endnote-pages.docx` has 58 lines of 12 pt under it on page 14, all that the note of
@@ -497,20 +501,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// page's footer ([`Page::footer_top`]), or the edge of the page where there is none: page
     /// 14 has no footer.
     pub(super) fn bottom_of(&self, page: &Page) -> f64 {
-        let bottom = page.body.bottom.0;
+        let bottom = page
+            .areas
+            .last()
+            .map_or(page.body.bottom.0, |area| area.body.bottom.0);
         let lower = matches!(self.endnote, Some(Endnote::Note { .. }))
             && self.document.settings().compat_mode() >= CompatMode::Word2013
-            && self
-                .footnotes
-                .last()
-                .is_none_or(|notes| notes.room() == 0.0);
+            && self.area_notes().is_none_or(|notes| notes.room() == 0.0);
         match page.under_separator {
             Some(room) if lower => (bottom + room.0).min(page.footer_top.0).max(bottom),
             _ => bottom,
         }
     }
 
-    /// [`Self::bottom_of`] the current page.
+    /// [`Self::bottom_of`] on the current page.
     pub(super) fn body_bottom(&self) -> Result<f64> {
         let bottom = self.body()?.bottom.0;
         Ok(self
@@ -528,7 +532,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .last()
             .filter(|page| page.under_separator.is_some())?;
         let special = (NoteKind::Endnote, Special::ContinuationSeparator);
-        let last = self.specials.laid(special, page.body.width)?.last()?;
+        let last = self
+            .specials
+            .laid(special, page.areas.last()?.body.width)?
+            .last()?;
         let space = stack_space(self.document, Some(last), part);
         Some((space - trailing_space(self.document, last)).max(0.0))
     }

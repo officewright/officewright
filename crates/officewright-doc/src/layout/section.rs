@@ -216,16 +216,22 @@ pub(super) fn section<'a>(t: &mut Translator<'a>, section: Section<'a>) -> ir::S
         .map_or_else(ir::Columns::default, |columns| {
             let count = columns
                 .count()
-                .and_then(|count| u16::try_from(count.max(1)).ok())
-                .unwrap_or(1);
+                .and_then(|count| u16::try_from(count).ok())
+                .filter(|&count| count > 0);
             let mut translated = ir::Columns::default()
-                .with_count(count)
+                .with_count(count.unwrap_or(1))
                 .with_spacing(columns.space().unwrap_or(Pt(36.0)))
                 .with_separator(columns.separator().unwrap_or(false));
             // Columns of their own widths, unless they are of equal width (the default
-            // when the document lists none).
+            // when the document lists none): the first `w:num` of them where there are more
+            // (Word's render of `E-columns-shape-more.docx`), and all of them where `w:num`
+            // is not written, a hypothesis. Where there are fewer, Word gives the columns it
+            // lacks no width, and no page shows their text (`E-columns-shape-fewer.docx`):
+            // here the text goes on in those there are.
             if columns.equal_width() == Some(false) {
-                translated = translated.with_widths(columns.columns().iter().map(|column| {
+                let listed = columns.columns().iter();
+                let listed = listed.take(count.map_or(usize::MAX, usize::from));
+                translated = translated.with_widths(listed.map(|column| {
                     ir::Column::default()
                         .with_width(column.width().unwrap_or_default())
                         .with_spacing(column.space().unwrap_or_default())
@@ -233,6 +239,15 @@ pub(super) fn section<'a>(t: &mut Translator<'a>, section: Section<'a>) -> ir::S
             }
             translated
         });
+    // The first column of a right-to-left section is the one on the right (ECMA-376 Part 1,
+    // §17.6.1).
+    let several = columns.widths().len() > 1 || columns.widths().is_empty() && columns.count() > 1;
+    if several && properties.right_to_left() == Some(true) {
+        t.report_once(
+            Once::ColumnOrder,
+            "the columns of a right-to-left section (w:bidi) are laid out from left to right, here and in every other section that has them",
+        );
+    }
     let start = match properties.start() {
         None | Some(SectionStart::NextPage) => ir::SectionStart::NextPage,
         Some(SectionStart::Continuous) => ir::SectionStart::Continuous,

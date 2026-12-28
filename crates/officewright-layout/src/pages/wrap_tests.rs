@@ -695,7 +695,10 @@ fn laying_paragraphs_out_again_around_objects_is_bounded() {
         let book = book(vec![minimal()]);
         let mut fonts = Fonts::new(&book);
         let mut shaper = Shaper::new();
-        let budgets = ((MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN), budget);
+        let budgets = (
+            (MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN),
+            (budget, 0),
+        );
         let laid = paginate_wrapping(&document, (&mut fonts, &mut shaper), 100, budgets, Vec::new)
             .expect("pages");
         let page = laid.sink.first().expect("a page");
@@ -750,7 +753,10 @@ fn a_line_laid_out_as_before_once_the_budget_is_spent_is_drawn_on_its_page() {
         let book = book(vec![minimal()]);
         let mut fonts = Fonts::new(&book);
         let mut shaper = Shaper::new();
-        let budgets = ((MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN), budget);
+        let budgets = (
+            (MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN),
+            (budget, 0),
+        );
         let laid = paginate_wrapping(&document, (&mut fonts, &mut shaper), 100, budgets, Vec::new)
             .expect("pages");
         for (n, page) in laid.sink.iter().enumerate() {
@@ -805,7 +811,10 @@ fn second_page_once_the_budget_is_spent(height: f64, position: f64) -> Option<f6
     let book = book(vec![minimal()]);
     let mut fonts = Fonts::new(&book);
     let mut shaper = Shaper::new();
-    let budgets = ((MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN), cost);
+    let budgets = (
+        (MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN),
+        (cost, 0),
+    );
     let laid = paginate_wrapping(&document, (&mut fonts, &mut shaper), 100, budgets, Vec::new)
         .expect("pages");
     laid.sink

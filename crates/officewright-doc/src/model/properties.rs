@@ -822,6 +822,23 @@ xml_enum! {
 }
 
 xml_enum! {
+    /// Where the text after an absolute position tab goes (ST_PTabAlignment).
+    PositionTabAlignment {
+        Left = "left",
+        Center = "center",
+        Right = "right",
+    }
+}
+
+xml_enum! {
+    /// What an absolute position tab counts from (ST_PTabRelativeTo).
+    PositionTabBase {
+        Margin = "margin",
+        Indent = "indent",
+    }
+}
+
+xml_enum! {
     /// The line style of a border (ST_Border). The art borders, rows of small pictures
     /// that Word offers for pages, are read by [`Border::art`] instead.
     BorderStyle {

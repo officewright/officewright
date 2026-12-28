@@ -6,6 +6,8 @@ pub(crate) mod drawing;
 mod field;
 pub(crate) mod fonts;
 pub(crate) mod format;
+#[cfg(feature = "pdf")]
+mod nested_fields;
 pub(crate) mod numbering;
 pub(crate) mod properties;
 mod resolve;
@@ -35,6 +37,8 @@ pub use fonts::{
     EmbeddedFontReference, EmbeddedFontStyle, FontDeclaration, FontFamily, FontPitch, FontSignature,
 };
 pub use format::{CharacterFormat, FontFamilies, ListFormat, ParagraphFormat};
+#[cfg(feature = "pdf")]
+pub(crate) use nested_fields::nested_form_fields;
 pub use numbering::{
     LegacyNumbering, LevelOverride, LevelSuffix, ListDefinition, ListInstance, ListLevel,
     MultiLevelType, Numbering,
@@ -42,9 +46,9 @@ pub use numbering::{
 pub use properties::{
     ArtBorder, Border, BorderStyle, Color, ColorValue, FontHint, Highlight, Indentation,
     Justification, Language, Ligatures, LineSpacing, NumberFormat, NumberingReference,
-    ParagraphBorders, ParagraphProperties, RunFonts, RunProperties, Shading, ShadingPattern,
-    Spacing, TabKind, TabLeader, TabStop, ThemeColor, ThemeFont, Underline, UnderlineStyle,
-    VerticalPosition,
+    ParagraphBorders, ParagraphProperties, PositionTabAlignment, PositionTabBase, RunFonts,
+    RunProperties, Shading, ShadingPattern, Spacing, TabKind, TabLeader, TabStop, ThemeColor,
+    ThemeFont, Underline, UnderlineStyle, VerticalPosition,
 };
 pub use resolve::Formats;
 pub(crate) use resolve::assign_paragraph_styles;
@@ -74,9 +78,11 @@ pub use theme::{ColorScheme, FontCollection, FontScheme, SchemeColor, SystemColo
 pub(crate) use views::kind_index;
 pub use views::{
     Block, BookmarkEnd, BookmarkStart, Break, BreakClear, BreakKind, ContentControl, FieldCharKind,
-    HeaderFooter, Hyperlink, Inline, Note, Opaque, Paragraph, Revision, RevisionKind, RowContent,
-    Run, RunContent, Section, SimpleField, Table, TableCell, TableContent, TableRow,
+    HeaderFooter, Hyperlink, Inline, Note, Opaque, Paragraph, PositionTab, Revision, RevisionKind,
+    RowContent, Run, RunContent, Section, SimpleField, Table, TableCell, TableContent, TableRow,
 };
+#[cfg(feature = "pdf")]
+pub(crate) use views::{Detail, FormKind};
 pub use vml::{EmbeddedObject, VmlDrawing, VmlPicture};
 use xml::{Element, Span, Strings, Token};
 
@@ -615,6 +621,7 @@ pub(crate) enum RunItem {
     FieldCode(Box<str>),
     DeletedFieldCode(Box<str>),
     Tab,
+    PositionTab(PositionTab),
     Break(Break),
     CarriageReturn,
     Symbol {
@@ -623,8 +630,10 @@ pub(crate) enum RunItem {
     },
     FieldChar {
         kind: FieldCharKind,
-        /// The element kept whole, as it may hold form field data (`w:ffData`).
-        #[allow(dead_code)] // reason: kept for the DOCX writer, which writes it back
+        /// The element kept whole, as it may hold form field data (`w:ffData`,
+        /// [`FormField`](views::FormField)).
+        #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+        // reason: read by the translation into the layout IR, and kept for the DOCX writer
         element: Span,
     },
     NoBreakHyphen,

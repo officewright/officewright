@@ -287,6 +287,9 @@ pub(crate) struct LineItem {
     pub(crate) width: Pt,
     pub(crate) style: LineStyle,
     pub(crate) color: Color,
+    /// Whether it is an underline or a strikethrough: a line of the text, not of a border,
+    /// a bar or a shape.
+    pub(crate) of_text: bool,
 }
 
 /// How a line is drawn.
@@ -352,6 +355,8 @@ pub(crate) struct PageBox {
     /// The left, top, right and bottom edges of the area inside the margins its section
     /// sets.
     pub(crate) margins: [f64; 4],
+    /// The left and right edges of the column the paragraph is in.
+    pub(crate) column: [f64; 2],
     pub(crate) odd: bool,
 }
 
@@ -389,9 +394,9 @@ pub(crate) fn stack(items: Vec<DisplayItem>, mut floats: Vec<Float>) -> Vec<Disp
 /// paragraph on this page.
 ///
 /// Across, the references follow ECMA-376 Part 1, ST_RelFromH and ST_AlignH: the inside
-/// margin is the left one on odd pages and the right one on even pages; a column is the
-/// area inside the margins, as every section is laid out in one column. Word's renders
-/// confirm the page down and the column across, with a negative offset
+/// margin is the left one on odd pages and the right one on even pages; a column is the one
+/// the anchor's line is in, also in a section of more than one (`E-columns-objects` case
+/// 05). Word's renders confirm the page down and the column across, with a negative offset
 /// (`letter-cfpb-validation-notice`), and that the offset positions the frame, not the box
 /// its effects reach (the header logo of `report-hhs-usability-test-plan`,
 /// `E-anchor-effects` cases 01 and 02), while an alignment positions that box: a picture
@@ -454,7 +459,8 @@ fn position(
         HorizontalReference::InsideMargin => (right, page.width),
         HorizontalReference::OutsideMargin if page.odd => (right, page.width),
         HorizontalReference::OutsideMargin => (0.0, left),
-        HorizontalReference::Margin | HorizontalReference::Column => (left, right),
+        HorizontalReference::Margin => (left, right),
+        HorizontalReference::Column => (page.column[0], page.column[1]),
     };
     let across = match horizontal.placement() {
         HorizontalPlacement::Offset(offset) => start + offset.0,
@@ -1291,6 +1297,7 @@ impl Painting<'_, '_, '_> {
                         width: BAR_TAB_WIDTH,
                         style: LineStyle::Solid,
                         color,
+                        of_text: false,
                     }));
                 }
             }
@@ -1572,7 +1579,9 @@ impl Painting<'_, '_, '_> {
         bounds: (f64, f64),
         (behind, front): (&mut Vec<DisplayItem>, &mut Vec<DisplayItem>),
     ) {
-        let Some(Item::Tab(style_id)) = self.layout.itemized.items.get(item) else {
+        let Some(Item::Tab(style_id) | Item::PositionTab(_, style_id)) =
+            self.layout.itemized.items.get(item)
+        else {
             return;
         };
         let style = self
@@ -2117,6 +2126,7 @@ fn paint_shape(shape: &Shape, (at, size): (Point, Size), out: &mut Vec<DisplayIt
             width: line.width(),
             style: LineStyle::Shape(line.dash()),
             color: line.color(),
+            of_text: false,
         }));
     };
     match shape.geometry() {
@@ -2468,6 +2478,7 @@ fn push_lines(
             width: Pt(thickness * factor),
             style,
             color,
+            of_text: true,
         }));
     }
 }
@@ -2607,8 +2618,8 @@ fn border_rect(border: &Border, at: (f64, f64), size: (f64, f64)) -> Option<Disp
 mod tests {
     use super::*;
     use crate::ir::{
-        ImageData, ImageFormat, InlineObject, LevelAlignment, ParagraphProps, RunFonts, Size,
-        Suffix, TabKind, TabStop, Underline,
+        ImageData, ImageFormat, InlineObject, LevelAlignment, ParagraphProps, PositionTab,
+        PositionTabAlignment, RunFonts, Size, Suffix, TabKind, TabStop, Underline,
     };
     use crate::lists::Label;
     use crate::paragraph::lay_out_with;
@@ -2689,6 +2700,7 @@ mod tests {
             width: 600.0,
             height: 800.0,
             margins: [72.0, 72.0, 528.0, 728.0],
+            column: [72.0, 528.0],
             odd,
         };
         let at = |across: (HorizontalReference, HorizontalPlacement),
@@ -2869,6 +2881,7 @@ mod tests {
             width: 600.0,
             height: 800.0,
             margins: [72.0, 72.0, 528.0, 728.0],
+            column: [72.0, 528.0],
             odd: true,
         };
         let at = |across: (HorizontalReference, HorizontalPlacement),
@@ -3181,10 +3194,24 @@ mod tests {
         // test font has neither character; copies of it with each stand in.
         let dots = renamed(with_period(minimal()), "Officewright Dots");
         let hyphens = renamed(with_hyphen(minimal()), "Officewright Dash");
-        for (leader, character) in [(TabLeader::Dot, "."), (TabLeader::Hyphen, "-")] {
+        for (leader, character, absolute) in [
+            (TabLeader::Dot, ".", false),
+            (TabLeader::Hyphen, "-", false),
+            // So it is with an absolute position tab.
+            (TabLeader::Dot, ".", true),
+        ] {
             let fonts = vec![minimal(), dots.clone(), hyphens.clone()];
             let (items, _) = painted_with(fonts, &[RunStyle::default()], |ids, _| {
-                leader_paragraph(ids, leader, 0)
+                let (props, mut inlines) = leader_paragraph(ids, leader, 0);
+                if absolute {
+                    let tab = PositionTab::default()
+                        .with_alignment(PositionTabAlignment::End)
+                        .with_leader(leader);
+                    let style = ids.first().copied().expect("a style");
+                    inlines.pop();
+                    inlines.push(Inline::position_tab(tab, style));
+                }
+                (props, inlines)
             });
             let runs = glyph_runs(&items);
             let leader_run = runs

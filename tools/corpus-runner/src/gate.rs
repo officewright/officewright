@@ -2012,9 +2012,9 @@ mod tests {
         }
     }
 
-    /// The `feature-unsupported` entries of the layout's report of a document whose body is
-    /// `body` and whose footnote 1 says "Note", rendered with the fonts of `tests/fonts`.
-    fn unsupported(body: &str) -> BTreeSet<String> {
+    /// A document whose body is `body` and a paragraph, and whose footnote 1 and endnote 1 say
+    /// "Note", the endnote at the end of its section.
+    fn noted_document(body: &str) -> Vec<u8> {
         let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         let main = "application/vnd.openxmlformats-officedocument.wordprocessingml";
         let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
@@ -2022,7 +2022,7 @@ mod tests {
             (
                 "[Content_Types].xml",
                 format!(
-                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{main}.document.main+xml"/><Override PartName="/word/footnotes.xml" ContentType="{main}.footnotes+xml"/></Types>"#
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{main}.document.main+xml"/><Override PartName="/word/footnotes.xml" ContentType="{main}.footnotes+xml"/><Override PartName="/word/endnotes.xml" ContentType="{main}.endnotes+xml"/><Override PartName="/word/settings.xml" ContentType="{main}.settings+xml"/></Types>"#
                 ),
             ),
             (
@@ -2034,7 +2034,7 @@ mod tests {
             (
                 "word/_rels/document.xml.rels",
                 format!(
-                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/footnotes" Target="footnotes.xml"/></Relationships>"#
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/footnotes" Target="footnotes.xml"/><Relationship Id="rId2" Type="{rel}/endnotes" Target="endnotes.xml"/><Relationship Id="rId3" Type="{rel}/settings" Target="settings.xml"/></Relationships>"#
                 ),
             ),
             (
@@ -2047,12 +2047,30 @@ mod tests {
                     r#"<w:footnotes {w}><w:footnote w:id="1"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:footnote></w:footnotes>"#
                 ),
             ),
+            (
+                "word/endnotes.xml",
+                format!(
+                    r#"<w:endnotes {w}><w:endnote w:id="1"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:endnote></w:endnotes>"#
+                ),
+            ),
+            (
+                "word/settings.xml",
+                format!(
+                    r#"<w:settings {w}><w:endnotePr><w:pos w:val="sectEnd"/></w:endnotePr></w:settings>"#
+                ),
+            ),
         ];
         let files: Vec<(&str, &[u8])> = files
             .iter()
             .map(|(name, data)| (*name, data.as_bytes()))
             .collect();
-        let document = officewright_doc::Document::from_bytes(content::tests::zip(&files)).unwrap();
+        content::tests::zip(&files)
+    }
+
+    /// The `feature-unsupported` entries of the layout's report of [`noted_document`] of
+    /// `body`, rendered with the fonts of `tests/fonts`.
+    fn unsupported(body: &str) -> BTreeSet<String> {
+        let document = officewright_doc::Document::from_bytes(noted_document(body)).unwrap();
         let options = officewright_doc::RenderOptions::new()
             .with_system_fonts(false)
             .with_font_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fonts"));
@@ -2098,6 +2116,139 @@ mod tests {
         // footnotes.
         for message in &in_cell {
             assert!(!content::names(message, words), "{message}");
+        }
+    }
+
+    /// The footnotes of a section in columns are laid out, in other places than Word's, and
+    /// the layout says so: row 12 classes its entry as degrading the notes, while row 11
+    /// checks their fonts, as the entry names no story left out. Columns without footnotes
+    /// and footnotes without columns have no entry.
+    #[test]
+    fn the_entry_about_footnotes_in_columns_classes_them_and_leaves_them_checked() {
+        let section = |properties: &str, run: &str| {
+            format!(
+                "<w:p><w:pPr><w:sectPr>{properties}</w:sectPr></w:pPr>\
+                 <w:r><w:t>A</w:t></w:r><w:r>{run}</w:r></w:p>"
+            )
+        };
+        let two = r#"<w:cols w:num="2" w:space="720"/>"#;
+        let reference = r#"<w:footnoteReference w:id="1"/>"#;
+        let entries = unsupported(&section(two, reference));
+        let entries: Vec<&String> = entries.iter().collect();
+        let [entry] = entries[..] else {
+            panic!("{entries:?}");
+        };
+        assert_eq!(
+            features::classify("feature-unsupported", entry),
+            features::Class::Required("notes"),
+            "{entry}"
+        );
+        for (story, words) in STORIES_LEFT_OUT {
+            assert!(!content::names(entry, words), "{story}: {entry}");
+        }
+        for (properties, run) in [(two, ""), ("", reference)] {
+            let entries = unsupported(&section(properties, run));
+            assert!(entries.is_empty(), "{entries:?}");
+        }
+    }
+
+    /// Text in columns is laid out, and the layout says what it leaves out of them: row 11
+    /// finds the kind of content the scan names in the layout's own words, and nothing where
+    /// the layout has nothing to say; row 12 classes every entry as degrading no required
+    /// feature. The scan does not look for endnotes, so that the entry on columns they follow
+    /// answers it only where a continuous section is there too.
+    #[test]
+    fn what_stays_out_of_columns_is_found_named_and_classed() {
+        let ending = |properties: &str, run: &str| {
+            format!(
+                "<w:p><w:pPr><w:sectPr>{properties}</w:sectPr></w:pPr>\
+                 <w:r><w:t>A</w:t></w:r><w:r>{run}</w:r></w:p>"
+            )
+        };
+        let continuous = r#"<w:type w:val="continuous"/>"#;
+        let two = r#"<w:cols w:num="2" w:space="720"/>"#;
+        let own = r#"<w:cols w:num="2" w:equalWidth="0"><w:col w:w="2000" w:space="720"/><w:col w:w="4000"/></w:cols>"#;
+        let one = r#"<w:cols w:num="2" w:equalWidth="0"><w:col w:w="4000"/></w:cols>"#;
+        let page = r#"<w:br w:type="page"/>"#;
+        let endnote = r#"<w:endnoteReference w:id="1"/>"#;
+        let broken = format!(r#"<w:br w:type="column"/><w:t>B</w:t>{endnote}"#);
+        let cases = [
+            (ending(two, "") + &ending(continuous, ""), true),
+            (ending(own, "") + &ending(continuous, ""), true),
+            (
+                ending("", "") + &ending(&format!("{continuous}{two}"), ""),
+                true,
+            ),
+            (
+                ending(two, "") + &ending(&format!("{continuous}{two}"), ""),
+                true,
+            ),
+            (
+                ending(two, r#"<w:br w:type="column"/><w:t>B</w:t>"#) + &ending(continuous, ""),
+                true,
+            ),
+            (ending(two, &broken) + &ending(continuous, ""), true),
+            (ending(two, "") + &ending("", ""), false),
+            (ending(two, page) + &ending(continuous, ""), false),
+            (ending(one, "") + &ending(continuous, ""), false),
+            (ending("", "") + &ending(continuous, ""), false),
+        ];
+        for (body, stays_out) in &cases {
+            let kinds = content::scan_bytes(noted_document(body)).unwrap().kinds;
+            let entries = unsupported(body);
+            assert_eq!(kinds.len(), usize::from(*stays_out), "{kinds:?} {body}");
+            assert_eq!(entries.is_empty(), !stays_out, "{entries:?} {body}");
+            for kind in &kinds {
+                let words = content::words(kind).unwrap();
+                assert!(
+                    entries.iter().any(|entry| content::names(entry, words)),
+                    "{kind}: {entries:?}"
+                );
+            }
+            for entry in &entries {
+                assert_eq!(
+                    features::classify("feature-unsupported", entry),
+                    features::Class::NotRequired,
+                    "{entry}"
+                );
+            }
+        }
+    }
+
+    /// The layout lays text in columns that endnotes follow out in one column, with the
+    /// endnotes, and says so: row 12 classes its entry as degrading no required feature, and
+    /// the entry names no story left out. Columns without endnotes, and those of a section
+    /// whose text references a footnote, have none.
+    #[test]
+    fn the_entry_about_columns_that_endnotes_follow_is_classed() {
+        let section = |properties: &str, run: &str| {
+            let entries = unsupported(&format!(
+                "<w:p><w:pPr><w:sectPr>{properties}</w:sectPr></w:pPr>\
+                 <w:r><w:t>A</w:t></w:r><w:r>{run}</w:r></w:p>"
+            ));
+            let about = |entry: &String| entry.contains("in one column");
+            entries.into_iter().filter(about).collect::<Vec<_>>()
+        };
+        let two = r#"<w:cols w:num="2" w:space="720"/>"#;
+        let reference = r#"<w:endnoteReference w:id="1"/>"#;
+        let entries = section(two, reference);
+        let [entry] = &entries[..] else {
+            panic!("{entries:?}");
+        };
+        assert_eq!(
+            features::classify("feature-unsupported", entry),
+            features::Class::NotRequired,
+            "{entry}"
+        );
+        for (story, words) in STORIES_LEFT_OUT {
+            assert!(!content::names(entry, words), "{story}: {entry}");
+        }
+        for (properties, run) in [
+            (two, ""),
+            (two, r#"<w:footnoteReference w:id="1"/>"#),
+            ("", reference),
+        ] {
+            assert_eq!(section(properties, run), [""; 0]);
         }
     }
 
@@ -2429,7 +2580,7 @@ mod tests {
         let doc = |content: &[&str]| rendered("c/a.docx", &["Carlito"], &["Carlito"], content, &[]);
         let main_report = Report::new(vec![doc(&["chart"])]);
         let main = measure(&main_report, false);
-        let branch_report = Report::new(vec![doc(&["columns"])]);
+        let branch_report = Report::new(vec![doc(&["equation"])]);
         let branch = measure_against(&branch_report, Some(&main_report), false);
         assert!(
             branch[10].text.ends_with("; 1 new against main"),

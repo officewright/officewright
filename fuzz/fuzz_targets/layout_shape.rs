@@ -18,9 +18,11 @@
 //! Up to four copies of it, kept with
 //! the next, kept together, with or without widow control and a page break before as the
 //! first bytes say, are then laid out on pages of a height they give, the last of them in a
-//! second section of a start the first bytes give when they say so, with every line on
-//! exactly one page inside its body (`check_pages`); those of the first section as the rows
-//! of a table, the first a header row, and with the paragraph as their header and the page
+//! second section of a start the first bytes give when they say so, each section in up to 45
+//! columns, equal or of their own widths, and the second between other margins when they say
+//! so too, with every line on exactly one page, inside its column down the page and laid out
+//! for its width (`check_pages`); those of
+//! the first section as the rows of a table, the first a header row, and with the paragraph as their header and the page
 //! fields as their footer, in a number format, with a title page and even pages of their
 //! own, when the first bytes say so.
 #![no_main]
@@ -35,14 +37,15 @@ use officewright_font::{FontBook, FontOrigin};
 use officewright_layout::fuzzing::{check_lines, check_pages, check_paragraph};
 use officewright_layout::ir::{
     Alignment, AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Bevel, Block, Border,
-    BorderSide, Cell, CompatMode, Document, DocumentSettings, Field, FieldCase, FieldKind,
-    FontHint, HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference,
-    ImageData, ImageFormat, ImageId, Indent, Inline, Insets, Level, LevelAlignment, LevelTextPart,
-    LineDash, LineSpacing, LinkTarget, ListDefinition, ListInstance, ListItem, Margins,
-    NumberFormat, ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture, Row, RowHeight,
-    RunFonts, RunStyle, RunStyleId, Section, SectionStart, Shape, ShapeGeometry, ShapeLine, Size,
-    Spacing, Suffix, TabKind, TabStop, Table, TableBorders, TablePosition, TableProps, TextBox,
-    TextBoxAnchor, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap, WrapSide,
+    BorderSide, Cell, Column, Columns, CompatMode, Document, DocumentSettings, Field, FieldCase,
+    FieldKind, FontHint, HeaderFooterSet, HorizontalAnchor, HorizontalPlacement,
+    HorizontalReference, ImageData, ImageFormat, ImageId, Indent, Inline, Insets, Level,
+    LevelAlignment, LevelTextPart, LineDash, LineSpacing, LinkTarget, ListDefinition, ListInstance,
+    ListItem, Margins, NumberFormat, ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture,
+    PositionTab, PositionTabAlignment, PositionTabBase, Row, RowHeight, RunFonts, RunStyle,
+    RunStyleId, Section, SectionStart, Shape, ShapeGeometry, ShapeLine, Size, Spacing, Suffix,
+    TabKind, TabStop, Table, TableBorders, TablePosition, TableProps, TextBox, TextBoxAnchor,
+    VerticalAnchor, VerticalPlacement, VerticalReference, Wrap, WrapSide,
 };
 
 const FAMILIES: [&str; 8] = [
@@ -359,6 +362,20 @@ fuzz_target!(|data: &[u8]| {
                 style,
             ),
             _ => match head >> 6 {
+                0 if body.first().is_some_and(|byte| byte & 1 != 0) => {
+                    let choice = body.first().copied().unwrap_or(0) >> 1;
+                    let tab = PositionTab::default()
+                        .with_alignment(match choice % 3 {
+                            0 => PositionTabAlignment::Start,
+                            1 => PositionTabAlignment::Center,
+                            _ => PositionTabAlignment::End,
+                        })
+                        .with_base(match choice & 64 {
+                            0 => PositionTabBase::Margins,
+                            _ => PositionTabBase::Indents,
+                        });
+                    Inline::position_tab(tab, style)
+                }
                 0 => Inline::tab(style),
                 1 => Inline::soft_hyphen(style),
                 2 => Inline::page_break(style),
@@ -477,6 +494,46 @@ fuzz_target!(|data: &[u8]| {
             .with_left(Pt(10.0))
             .with_right(Pt(10.0)),
     );
+    // The text of the first section is in as many columns as bits 2 to 4 of byte 7 say, up to
+    // the most Word allows, of their own widths, which may reach past the page, when bit 4 of
+    // byte 11 says so, and with a line between them when bit 5 does. The second is in one
+    // column or in the same ones as bit 6 says, between the same margins or others as bit 7
+    // does.
+    let columns = {
+        let count = [1, 1, 2, 3, 5, 12, 45, 2][usize::from(byte(7) >> 2 & 7)];
+        let spacing = |index: usize| Pt(f64::from(byte(8 + index % 3)) / 8.0);
+        let columns = Columns::default()
+            .with_count(count)
+            .with_spacing(spacing(0))
+            .with_separator(byte(11) & 32 != 0);
+        if byte(11) & 16 != 0 {
+            let own = (0..usize::from(count)).map(|index| {
+                Column::default()
+                    .with_width(Pt(f64::from(byte(9 + index % 5)) / 2.0))
+                    .with_spacing(spacing(index))
+            });
+            columns.with_widths(own)
+        } else {
+            columns
+        }
+    };
+    let second_columns = if byte(11) & 64 != 0 {
+        columns.clone()
+    } else {
+        Columns::default()
+    };
+    let second_setup = if byte(11) & 128 != 0 {
+        setup.with_margins(
+            setup
+                .margins()
+                .with_top(Pt(15.0))
+                .with_bottom(Pt(5.0))
+                .with_left(Pt(4.0))
+                .with_right(Pt(12.0)),
+        )
+    } else {
+        setup
+    };
     let copies = 1 + usize::from(flags >> 4 & 3);
     // Each copy with the floating tables before it, or, as the rows of a table, those in its
     // cell.
@@ -524,7 +581,9 @@ fuzz_target!(|data: &[u8]| {
     } else {
         blocks.concat()
     };
-    let mut section = Section::new(setup).with_blocks(blocks);
+    let mut section = Section::new(setup)
+        .with_columns(columns)
+        .with_blocks(blocks);
     if flags & 64 != 0 {
         // A footer of the page fields, in a number format byte 12 gives and a case byte 13
         // gives; a title page and
@@ -585,7 +644,8 @@ fuzz_target!(|data: &[u8]| {
         ];
         let start = starts[usize::from(byte(3)) % starts.len()];
         document.add_section(
-            Section::new(setup)
+            Section::new(second_setup)
+                .with_columns(second_columns)
                 .with_start(start)
                 .with_blocks(second.concat()),
         );

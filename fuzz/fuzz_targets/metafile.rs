@@ -1,8 +1,16 @@
 //! Reads EMF and WMF pictures and checks what they are said to draw: finite places, every
-//! clip ended, and no more segments than the limit allows.
+//! clip ended, and no more segments than the limit allows. Each is then drawn into a PDF, whole
+//! and cropped, which must succeed whatever the picture holds.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use officewright_core::{PageSize, Pt};
+use officewright_font::FontBook;
+use officewright_layout::ir::{
+    Crop, Document, ImageData, ImageFormat, Inline, InlineObject, ObjectContent, PageSetup,
+    Paragraph, Picture, RunStyle, Section, Size,
+};
+use officewright_layout::{RenderOptions, render_pdf};
 use officewright_metafile::{Limits, Metafile, Path, Point, Segment, Step};
 
 const MAX_SEGMENTS: usize = 100_000;
@@ -20,6 +28,34 @@ fn checked(path: &Path) -> usize {
         }
     }
     segments.len()
+}
+
+/// Draws the picture `data` twice on a page.
+fn draw(data: &[u8]) {
+    let mut document = Document::default();
+    let image = document.add_image(ImageData::new(ImageFormat::Emf, data));
+    let picture = |crop: Crop, width: f64, height: f64| {
+        Inline::Object(InlineObject::new(
+            ObjectContent::Picture(Picture::new(image).with_crop(Some(crop))),
+            Size::new(Pt(width), Pt(height)),
+        ))
+    };
+    let crop = Crop::default()
+        .with_left(0.4)
+        .with_bottom(0.3)
+        .with_top(-0.1);
+    let style = document.add_run_style(RunStyle::default());
+    document.add_section(
+        Section::new(PageSetup::new(PageSize::A4)).with_blocks([Paragraph::new(style)
+            .with_inlines([
+                picture(Crop::default(), 200.0, 100.0),
+                picture(crop, 30.0, 150.0),
+            ])
+            .into()]),
+    );
+    if let Err(error) = render_pdf(&document, &FontBook::new(), &RenderOptions::new()) {
+        panic!("the picture cannot be drawn: {error}");
+    }
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -56,4 +92,5 @@ fuzz_target!(|data: &[u8]| {
     }
     assert_eq!(clips, 0);
     assert!(segments <= MAX_SEGMENTS);
+    draw(data);
 });

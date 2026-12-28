@@ -151,7 +151,7 @@ pub enum Error {
     #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
     /// The PNG images of a document and those made of pixels hold more, once their pixels are
     /// taken apart, than their files and an [`ImageAllowance`](crate::ImageAllowance) let
-    /// them.
+    /// them, or the data of the PNG files has more blocks.
     DecodedImagesTooLarge {
         /// The image file, `None` for an image in memory.
         path: Option<PathBuf>,
