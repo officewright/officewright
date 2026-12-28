@@ -18950,5 +18950,88 @@ class TableFloatCut(ColumnsAndFloats, unittest.TestCase):
             self.assertEqual(edges[0][1] - edges[1][0], {7: 0, 8: 100}[n])
 
 
+class RuleCellModes(ColumnsAndFloats, unittest.TestCase):
+    """#1035: horizontal rules in modes 12 and 14, each label against the rule and the cell, text
+    box or header around it."""
+
+    ALIGNS = {"aligned left": "left", "aligned right": "right"}
+
+    def stories(self, name):
+        """(label, where, blocks) of each case, those of the body before those of the header."""
+        found = []
+        for where, part in (("body", "word/document.xml"), ("header", "word/header1.xml")):
+            root = self.xml(name, part)
+            for block in root[0] if where == "body" else root:
+                text_ = b14_text(block) if block.tag == f"{W}p" else ""
+                match = re.fullmatch(r"Case (\d\d): (.*)", text_)
+                if match:
+                    self.assertEqual(int(match[1]), len(found) + 1)
+                    found.append((match[2], where, []))
+                elif text_ == f"After case {len(found):02d}.":
+                    self.assertTrue(found[-1][2], text_)
+                elif text_.startswith(("The cases below", "End of")) or block.tag == f"{W}sectPr":
+                    continue
+                else:
+                    found[-1][2].append(block)
+        return found
+
+    def test_cases(self):
+        for mode in (12, 14):
+            name = f"E-rule-cell-modes-{mode}"
+            # Mode 12 is the one of a document that names none, as Word 2007 writes it.
+            modes = [e.get(f"{W}val") for e in self.xml(name, "word/settings.xml")
+                     .iter(f"{W}compatSetting") if e.get(f"{W}name") == "compatibilityMode"]
+            self.assertEqual(modes, [] if mode == 12 else ["14"])
+            seen = []
+            for label, story, blocks in self.stories(name):
+                (rect,) = [r for b in blocks for r in b.iter(f"{VML}rect")]
+                share = re.search(r"o:hrpct (\d+)", label)
+                expected = {"hr": "t", "hralign": next(
+                    (value for said, value in self.ALIGNS.items() if said in label), "center")}
+                if share:
+                    expected["hrpct"] = share[1]
+                if "no o:hrstd" not in label:
+                    expected["hrstd"] = "t"
+                self.assertEqual({k[len(OFFICE):]: v for k, v in rect.attrib.items()
+                                  if k.startswith(OFFICE)}, expected, label)
+                points = re.search(r"a width of (\d+) pt", label)
+                self.assertEqual(b14_css(rect), {
+                    "width": f"{points[1]}pt" if points else "0", "height": "1.5pt"}, label)
+                (p,) = [p for b in blocks for p in b.iter(f"{W}p")
+                        if any(r is rect for r in p.iter(f"{VML}rect"))
+                        and p.find(f".//{W}txbxContent") is None]
+                ind = p.find(f"{W}pPr/{W}ind")
+                self.assertEqual(None if ind is None else sorted(ind.attrib.values()),
+                                 ["360", "720"] if "indented" in label else None, label)
+                around = [c for b in blocks for c in b.iter(f"{W}tc")
+                          if any(r is rect for r in c.iter(f"{VML}rect"))]
+                self.assertEqual(len(around), int("in a cell" in label), label)
+                if around:
+                    pr = {e.tag[len(W):]: e.get(f"{W}w") or e.get(f"{W}val")
+                          for e in around[0].find(f"{W}tcPr")}
+                    self.assertEqual(pr, {
+                        "w:gridSpan": {"tcW": "4000", "gridSpan": "2"},
+                        "w:hMerge": {"tcW": "2000", "hMerge": "restart"},
+                    }.get(next(iter(re.findall(r"w:\w+", label)), ""), {"tcW": "4000"}), label)
+                boxed = any(b.find(f".//{W}txbxContent") is not None for b in blocks)
+                self.assertEqual(boxed, "text box" in label, label)
+                self.assertEqual(story, "header" if "in the header" in label else "body")
+                seen.append(re.sub(r"^in (?:the body|a cell of 200 pt), ", "", label))
+            self.assertEqual(len(seen), 26)
+            # Each of the first nine in the body and then in the cell.
+            self.assertEqual(seen[:18:2], seen[1:18:2])
+            self.assertEqual(len(set(seen[:18])), 9)
+
+    def test_the_modes_ask_the_same(self):
+        first, second = (self.parts(f"E-rule-cell-modes-{mode}") for mode in (12, 14))
+        self.assertEqual({p for p in first if first[p] != second[p]},
+                         {"word/settings.xml", "docProps/core.xml"})
+        # Half and three quarters of the text's, the cell's and its text's width, the widths
+        # themselves, and 60 pt.
+        widths = {60} | {w * k for w in (TEXT_PT, 189.2) for k in (0.5, 0.75, 1)}
+        ordered = sorted(widths)
+        self.assertGreater(min(b - a for a, b in zip(ordered, ordered[1:])), 30)
+
+
 if __name__ == "__main__":
     unittest.main()

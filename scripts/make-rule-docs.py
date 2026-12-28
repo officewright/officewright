@@ -15205,6 +15205,8 @@ def documents() -> list[Doc]:
         anchor_cells(),
         table_float_cut(),
         table_float_cut(14),
+        rule_cell_modes(12),
+        rule_cell_modes(14),
     ]
 
 
@@ -15452,15 +15454,19 @@ RULE_ATTRIBUTES = [
      for align in ("left", "right", None)]
 
 
+def written_rule(shape: int, std: str | None, share: int | None, points: int,
+                 align: str | None) -> str:
+    """A run with a rule of these attributes, as RULE_ATTRIBUTES gives them."""
+    attrs = "".join(f' o:{name}="{value}"' for name, value in (
+        ("hrpct", share), ("hralign", align), ("hrstd", std)) if value is not None)
+    style = f"width:{points}pt;height:1.5pt" if points else "width:0;height:1.5pt"
+    return (f'<w:r><w:pict><v:rect id="_x0000_i{shape}" style="{style}"{attrs} o:hr="t" '
+            'fillcolor="#a0a0a0" stroked="f"/></w:pict></w:r>')
+
+
 def rule_attributes() -> Doc:
-    def rule(n: int, place: str, std: str | None, share: int | None, points: int,
-             align: str | None) -> str:
-        attrs = "".join(f' o:{name}="{value}"' for name, value in (
-            ("hrpct", share), ("hralign", align), ("hrstd", std)) if value is not None)
-        style = f"width:{points}pt;height:1.5pt" if points else "width:0;height:1.5pt"
-        return para(f'<w:r><w:pict><v:rect id="_x0000_i{1000 + 2 * n + (place == "cell")}" '
-                    f'style="{style}"{attrs} o:hr="t" fillcolor="#a0a0a0" stroked="f"/>'
-                    "</w:pict></w:r>")
+    def rule(n: int, place: str, *attributes) -> str:
+        return para(written_rule(1000 + 2 * n + (place == "cell"), *attributes))
 
     body = ""
     for n, (std, share, points, align) in enumerate(RULE_ATTRIBUTES, 1):
@@ -17684,6 +17690,84 @@ def table_float_cut(mode: int = 15) -> Doc:
         mode=mode,
         footnotes=tuple(note(field_lines(f"C{n:02d} note", 3, {}, lead=" "), space=EXACT_20,
                              widow_control=False) for n in (3, 4)),
+    )
+
+
+# Horizontal rules in cells of 200 pt in modes 12 and 14 (#1035), where a rule may be measured
+# against its cell: in mode 15 Word's reference of E-rule-cell-width measures it against the
+# section's text. Word ignores the width in the style of the rules there, which all have
+# o:hrstd "t" and none o:hrpct 0, so the width of 60 pt is asked with o:hrpct 0 too, and without
+# o:hrstd. The tables stand 144 pt from the margin, as in that document.
+MERGED_RULE_GRID = [2000, 2000, 2000]
+
+
+def rule_cell_modes(mode: int) -> Doc:
+    after_rule = para(run("Text after the rule"))
+    in_cell = f"in a cell of {RULE_CELL / 20:g} pt"
+    ids = itertools.count(1025)
+
+    def rule(share: int | None = None, points: int = 0, std: str | None = "t",
+             align: str = "center", **props) -> str:
+        return para(written_rule(next(ids), std, share, points, align), **props) + after_rule
+
+    def merged(kind: str, share: int | None) -> str:
+        """A row whose first cell takes two columns of 100 pt, and a row of three cells."""
+        first, second, third = MERGED_RULE_GRID
+        if kind == "gridSpan":
+            row = [cell(rule(share), width(first + second, "dxa") + '<w:gridSpan w:val="2"/>')]
+        else:
+            row = [cell(rule(share), width(first, "dxa") + '<w:hMerge w:val="restart"/>'),
+                   cell(para(), width(second, "dxa") + "<w:hMerge/>")]
+        row.append(cell(para(run("Column 3")), width(third, "dxa")))
+        below = [cell(para(run(f"Column {k}")), width(size, "dxa"))
+                 for k, size in enumerate(MERGED_RULE_GRID, 1)]
+        return rule_table([row, below], MERGED_RULE_GRID, tbl_w=(sum(MERGED_RULE_GRID), "dxa"),
+                          fixed=True, ind=RULE_INDENT)
+
+    asked = [(f"no width, aligned {name}", {"align": align}) for name, align in RULE_ALIGNS]
+    asked += [(f"o:hrpct {share}", {"share": share}) for share in (500, 750)]
+    asked += [("a width of 60 pt", {"points": 60}),
+              ("a width of 60 pt, o:hrpct 0", {"points": 60, "share": 0}),
+              ("a width of 60 pt, o:hrpct 0, no o:hrstd", {"points": 60, "share": 0, "std": None}),
+              ("no width, indented 36 pt left and 18 pt right",
+               {"ind": {"left": 720, "right": 360}})]
+    cases = []
+    for label, options in asked:
+        cases.append((f"in the body, {label}", rule(**options)))
+        cases.append((f"{in_cell}, {label}", cell_table(rule(**options), RULE_CELL, RULE_INDENT)))
+    for kind in ("gridSpan", "hMerge"):
+        for label, share in (("no width", None), ("o:hrpct 500", 500)):
+            cases.append((f"in a cell of two columns of 100 pt, w:{kind}, {label}",
+                          merged(kind, share)))
+    for where, content in (("in a text box of 300 pt", rule()),
+                           (f"{in_cell} in a text box of 300 pt",
+                            cell_table(rule(), RULE_CELL, None) + para())):
+        cases.append((f"{where}, no width", para(inline_box(next(ids), 300, 60, content))))
+    in_header = [("in the header, no width", rule()),
+                 (f"{in_cell} in the header, no width",
+                  cell_table(rule(), RULE_CELL, RULE_INDENT))]
+
+    def labelled(first: int, those: list[tuple[str, str]]) -> str:
+        return "".join(labelled_case(n, label, space=spacing(before=6),
+                                     page_break_before=n in (11, 19))
+                       + content + para(run(f"After case {n:02d}."))
+                       for n, (label, content) in enumerate(those, first))
+
+    return Doc(
+        f"E-rule-cell-modes-{mode}",
+        "How wide Word draws a horizontal rule (VML o:hr) in a table cell of 200 pt, 144 pt from "
+        "the margin, before mode 15, and the same in the body: without a width, aligned left, "
+        "centre and right; with o:hrpct 500 and 750; with a width of 60 pt, alone, with o:hrpct "
+        "0 and without o:hrstd; in a paragraph indented 36 and 18 pt; in a cell merged with "
+        "w:gridSpan and with w:hMerge; in a text box; and in a header (#1035); in "
+        f"compatibility mode {mode}",
+        labelled(1, cases)
+        + para(run("The cases below this line stand in the header of the next page."),
+               sect=section())
+        + para(run("End of the document.")),
+        mode=mode,
+        headers=(header_part("header1.xml", labelled(len(cases) + 1, in_header)),),
+        last_section=section(refs=HEADER_REFS[:1]),
     )
 
 
