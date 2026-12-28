@@ -430,14 +430,20 @@ impl Resolution {
     /// ```
     /// use officewright_font::{FontBook, FontOrigin, FontRequest};
     ///
-    /// // A book with one font, which stands in for every other.
+    /// // A book with one font, which stands in for those with and without serifs.
     /// let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/minimal.ttf"))?;
     /// let mut book = FontBook::new();
-    /// book.add_bytes_as(data, FontOrigin::User, "DejaVu Serif")?;
+    /// book.add_bytes_as(data.clone(), FontOrigin::User, "DejaVu Serif")?;
+    /// book.add_bytes_as(data, FontOrigin::User, "DejaVu Sans")?;
     ///
     /// let georgia = book.resolve(&FontRequest::new("Georgia").character_fallback(true));
     /// assert!(georgia.line_height().is_some());
     /// assert!(!georgia.line_is_east_asian());
+    ///
+    /// // Malgun Gothic, by its Korean name.
+    /// let malgun = book.resolve(&FontRequest::new("맑은 고딕").character_fallback(true));
+    /// assert!(malgun.line_height().is_some());
+    /// assert!(malgun.line_is_east_asian());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn line_is_east_asian(&self) -> bool {
@@ -702,6 +708,15 @@ impl MeasuredLine {
             native_key: None,
         }
     }
+
+    /// These lines for a font for East Asian text with the normalized name `native_key` in the
+    /// language it is for.
+    const fn also(self, native_key: &'static str) -> Self {
+        Self {
+            native_key: Some(native_key),
+            ..self
+        }
+    }
 }
 
 /// How far apart Word sets the lines of a family on single line spacing, and where in them
@@ -725,9 +740,14 @@ impl MeasuredLine {
 /// beside each row is what one dot over the lines of a case allows in all its cases. The
 /// baselines are the least-squares ones of the first lines of the same cases, whose text
 /// begins 84 pt down the page, each case within 0.13 pt; the fourth digit of a baseline says
-/// nothing. The 98 cases of these rows that the table holds out agree. The lines were measured
+/// nothing. The 109 cases of these rows that the table holds out agree. The lines were measured
 /// in the regular face: that those of a family's bold and italic faces are alike is a
 /// hypothesis.
+///
+/// The fonts for East Asian text, which documents name in English or in the language of the
+/// text, have these lines for all their text ([`Resolution::line_is_east_asian`]). SimSun and MS
+/// Gothic are not here: a caller that sets lines has theirs, 1.297 em high, for the East Asian
+/// text of every font without a row of its own.
 ///
 /// Georgia's height has other documents that show it too:
 /// `tests/corpus/word-rules/E-line-fonts.docx`, 12.496 pt at 11 pt and 13.643 pt at 12 pt over
@@ -737,7 +757,7 @@ impl MeasuredLine {
 /// and the distances of the lines, the first baseline is 10.07 to 10.12 pt below it at 11 pt and
 /// 10.89 to 11.07 pt at 12 pt, which allows 0.9155 to 0.9195 em, give or take the 0.01 em
 /// of a dot. The cases of the sweep allow 0.914 to 0.921 em, each within a dot.
-const LINE_HEIGHTS: [MeasuredLine; 27] = [
+const LINE_HEIGHTS: [MeasuredLine; 32] = [
     // 1.2206 to 1.2210 em.
     MeasuredLine::new("aptos", "Aptos", 12208, 9401),
     // 1.2205 to 1.2210 em.
@@ -764,6 +784,8 @@ const LINE_HEIGHTS: [MeasuredLine; 27] = [
     MeasuredLine::new("corbel", "Corbel", 12208, 9532),
     // 1.1326 to 1.1332 em.
     MeasuredLine::new("courier new", "Courier New", 11328, 8341),
+    // 1.3543 to 1.3548 em.
+    MeasuredLine::new("dengxian", "DengXian", 13545, 9670).also("等线"),
     // 1.1335 to 1.1342 em.
     MeasuredLine::new("franklin gothic book", "Franklin Gothic Book", 11338, 9181),
     // 1.1247 to 1.1253 em.
@@ -772,6 +794,18 @@ const LINE_HEIGHTS: [MeasuredLine; 27] = [
     MeasuredLine::new("georgia", "Georgia", 11361, 9180),
     // 1.1595 to 1.1601 em.
     MeasuredLine::new("gill sans mt", "Gill Sans MT", 11597, 9304),
+    // 1.7293 to 1.7298 em.
+    MeasuredLine::new("malgun gothic", "Malgun Gothic", 17296, 12907).also("맑은 고딕"),
+    // 1.7293 to 1.7299 em.
+    MeasuredLine::new("microsoft jhenghei", "Microsoft JhengHei", 17296, 12768).also("微軟正黑體"),
+    // 1.7135 to 1.7153 em, with the baseline 1.2445 to 1.2640 em below the top of the line, by
+    // one document, which is not of the sweep: `tests/corpus/generated/quote-zh.docx`. The page
+    // of its reference has 15 lines in the font from the top margin to its last line, one at
+    // 14 pt, one at 20 pt and 13 at 10.5 pt, seven of them with digits in Arial beside them.
+    // Within these bounds all 22 baselines can be within a dot of their places; with the
+    // numbers of the row seven are a dot off and the others on it. The last four lines are
+    // 18.0 pt apart each, 1.714 em.
+    MeasuredLine::new("microsoft yahei", "Microsoft YaHei", 17150, 12560).also("微软雅黑"),
     // 1.3614 to 1.3625 em.
     MeasuredLine::new("noto sans", "Noto Sans", 13620, 10687),
     // 1.3490 to 1.3496 em.
@@ -792,6 +826,8 @@ const LINE_HEIGHTS: [MeasuredLine; 27] = [
     MeasuredLine::new("verdana", "Verdana", 12152, 10079),
     // 1.1098 to 1.1104 em.
     MeasuredLine::new("wingdings", "Wingdings", 11100, 9013),
+    // 1.6726 to 1.6732 em.
+    MeasuredLine::new("yu gothic light", "Yu Gothic Light", 16729, 11835).also("游ゴシック light"),
 ];
 
 /// The lines of the family of [`LINE_HEIGHTS`] that the normalized name `key` stands for, for a
@@ -800,7 +836,8 @@ fn measured_line_height(key: &str, request: &FontRequest) -> Option<&'static Mea
     let family = alias_of(key).map_or_else(|| key.to_owned(), name_key);
     LINE_HEIGHTS
         .iter()
-        .find(|line| request.character_fallback && line.key == family)
+        .filter(|_| request.character_fallback)
+        .find(|line| line.key == family || line.native_key == Some(&*family))
 }
 
 /// The other font of a pair of [`METRIC_COMPATIBLE`], [`SAME_WIDTHS`] or
@@ -1767,15 +1804,25 @@ mod tests {
         for line in &LINE_HEIGHTS {
             let family = line.family;
             assert_eq!(line.key, name_key(family));
-            let same = LINE_HEIGHTS.iter().filter(|other| other.key == line.key);
-            assert_eq!(same.count(), 1, "{family}");
-            // Under its name and as the other name of a font nothing is known of.
-            let other = by_character("Nowhere").alternative(family);
-            for request in [by_character(family), other] {
+            // Under its names, each of one font only, and as the other name of a font nothing
+            // is known of.
+            let mut requests = Vec::new();
+            for name in std::iter::once(family).chain(line.native_key) {
+                let key = name_key(name);
+                let named = LINE_HEIGHTS.iter().filter(|other| {
+                    other.key == key || other.native_key.is_some_and(|native| native == key)
+                });
+                assert_eq!(named.count(), 1, "{name}");
+                requests.push(by_character(name));
+                requests.push(by_character("Nowhere").alternative(name));
+            }
+            for request in requests {
                 let resolution = without.resolve(&request);
                 assert_eq!(resolution.kind(), ResolutionKind::Fallback, "{resolution}");
                 let lines = (resolution.line_height(), resolution.line_baseline());
                 assert_eq!(lines, (Some(line.height), line.baseline), "{resolution}");
+                let east_asian = line.native_key.is_some();
+                assert_eq!(resolution.line_is_east_asian(), east_asian, "{resolution}");
                 let reported =
                     format!(", on lines as high as those of \"{family}\", with the same baseline");
                 assert!(resolution.to_string().ends_with(&reported), "{resolution}");

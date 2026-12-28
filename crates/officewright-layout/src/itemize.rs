@@ -177,22 +177,21 @@ impl TextRun {
 }
 
 /// The vertical metrics of text at `size` in `face`, or those of the font the face stands in
-/// for where they are known: in the `cell` of an East Asian font the layout lacks, or on lines
-/// as `line_height` says. Text in a cell that a stand-in for another font of its run draws
-/// has the line of the cell, since it is in the East Asian font that Word has it.
+/// for where they are known, as `line_height` says. Text in the `cell` of an East Asian font
+/// the layout lacks has the common line of such fonts where they are not
+/// ([`Choice::in_cell`]).
 pub(crate) fn text_metrics(
     face: Option<&ShapingFace>,
     cell: Option<Cell>,
     line_height: Option<StandInLine>,
     size: Pt,
 ) -> LineMetrics {
-    match (cell, face) {
+    let own = match (cell, face) {
         (Some(_), _) => Cell::line(size),
-        (None, Some(face)) => {
-            line_metrics(face.face(), size, TypoRule::default()).standing_in(line_height, size)
-        }
+        (None, Some(face)) => line_metrics(face.face(), size, TypoRule::default()),
         (None, None) => no_font(size),
-    }
+    };
+    own.standing_in(line_height, size)
 }
 
 /// What a character of the text is drawn with.
@@ -1198,10 +1197,7 @@ impl Builder<'_, '_, '_> {
             if let Some(face) = other.face {
                 self.fonts.report_fallback(family, face, ch, self.location);
             }
-            return Choice {
-                cell: choice.cell,
-                ..other
-            };
+            return other.in_cell(choice.cell, choice);
         }
         let drawing = self.fonts.drawing(ch, choice, family, bold, italic);
         if drawing.is_some_and(|drawing| drawing.face == choice.face) {
@@ -1235,13 +1231,14 @@ impl Builder<'_, '_, '_> {
             // Another font of the run that is installed is one Word has too, with its line,
             // unless Word has the character in the font the layout lacks.
             let cell = Cell::of(ch, missing, true).filter(|_| missing || !other.installed);
-            if cell.is_some() {
+            let drawn = other.in_cell(cell, choice);
+            if drawn.on_common_line() {
                 self.fonts.east_asian_line(family, bold, italic);
             }
-            return Choice { cell, ..other };
+            return drawn;
         }
         self.fonts.missing(ch, self.location);
-        let choice = if self.fonts.embeds(face) {
+        let shape = if self.fonts.embeds(face) {
             choice
         } else {
             self.fallback(' ', style, bold, italic, family)
@@ -1249,15 +1246,15 @@ impl Builder<'_, '_, '_> {
         };
         // A face that maps the character to a glyph it cannot embed is shaped with that glyph,
         // not with the missing-glyph shape.
-        let mapped = choice
+        let mapped = shape
             .face
             .and_then(|face| self.fonts.face(face))
             .is_some_and(|loaded| loaded.face().glyph_id(ch).is_some());
-        let cell = Cell::of(ch, missing, mapped);
-        if cell.is_some() {
+        let drawn = shape.in_cell(Cell::of(ch, missing, mapped), choice);
+        if drawn.on_common_line() {
             self.fonts.east_asian_line(family, bold, italic);
         }
-        Choice { cell, ..choice }
+        drawn
     }
 
     /// The face that draws `ch` in place of the one chosen for `family`, which lacks it: the
@@ -2319,6 +2316,82 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Each run's text, cell, and whether it is on lines measured for its font.
+    fn lines(itemized: &Itemized) -> Vec<(&str, Option<Cell>, bool)> {
+        let runs = itemized.items.iter().filter_map(|item| match item {
+            Item::Text(run) => Some(run.line_height.is_some()),
+            _ => None,
+        });
+        let cells = cells(itemized).into_iter();
+        cells
+            .zip(runs)
+            .map(|((text, cell), own)| (text, cell, own))
+            .collect()
+    }
+
+    #[test]
+    fn text_of_an_east_asian_font_with_measured_lines_keeps_its_room_on_them() {
+        // Malgun Gothic, which no font table calls East Asian here.
+        let malgun = "Malgun Gothic";
+        let hani = "Officewright Hani";
+        let han = || with_ideograph(renamed(minimal(), hani));
+        let sans = || with_family(minimal(), "Liberation Sans");
+        let drawn = Some(Cell::Drawn);
+        let mut setup = Setup::new(vec![sans()]);
+        let style = setup.style(plain(malgun));
+        let (itemized, _, _) = setup.run(&[Inline::text("A☐中", style)]);
+        let full = Some(Cell::Full);
+        assert_eq!(
+            lines(&itemized),
+            [("A", drawn, true), ("☐", full, true), ("中", full, true)]
+        );
+        // Drawn by another font, one of the run or not.
+        for fonts in [
+            RunFonts::new(malgun),
+            RunFonts::new(malgun).with_complex_script(hani),
+        ] {
+            let mut setup = Setup::new(vec![sans(), han()]);
+            let style = setup.style(RunStyle::default().with_fonts(fonts));
+            let (itemized, _, families) = setup.run(&[Inline::text("中", style)]);
+            assert_eq!(families, [hani]);
+            assert_eq!(lines(&itemized), [("中", drawn, true)]);
+        }
+        // White space and a character no font has, where the glyphs of the font that stands in
+        // cannot be embedded.
+        let damaged = with_damaged_glyph(sans(), 0);
+        let mut setup = Setup::new(vec![damaged, han()]);
+        let style = setup.style(plain(malgun));
+        for (text, cell) in [(" ", drawn), ("文", full)] {
+            let (itemized, _, families) = setup.run(&[Inline::text(text, style)]);
+            assert_eq!(families, [hani]);
+            assert_eq!(lines(&itemized), [(text, cell, true)]);
+        }
+    }
+
+    #[test]
+    fn east_asian_text_of_another_font_is_not_on_the_lines_of_the_font_that_draws_it() {
+        // Chinese text in Georgia, by what stands in for the Malgun Gothic of its run, and where
+        // no font has it, by the missing-glyph shape of that: Word has it in neither font.
+        let fonts = || RunFonts::new("Georgia").with_complex_script("Malgun Gothic");
+        let serif = || with_family(minimal(), "Liberation Serif");
+        let sans = || with_ideograph(with_family(minimal(), "Liberation Sans"));
+        let damaged = with_damaged_glyph(serif(), 0);
+        for (serif, text, cell) in [(serif(), "中", Cell::Drawn), (damaged, "文", Cell::Full)] {
+            let mut setup = Setup::new(vec![serif, sans()]);
+            let style = setup.style(RunStyle::default().with_fonts(fonts()));
+            let (itemized, report, families) = setup.run(&[Inline::text(text, style)]);
+            assert_eq!(families, ["Liberation Sans"]);
+            assert_eq!(lines(&itemized), [(text, Some(cell), false)]);
+            let messages = messages(&report);
+            let georgia = messages
+                .iter()
+                .find(|(_, message)| message.starts_with("\"Georgia\" → "))
+                .expect("an entry for Georgia");
+            let common = "East Asian text on lines as high as those of \"SimSun\"";
+            assert!(georgia.1.contains(common), "{messages:?}");
+        }
     }
 
     #[test]

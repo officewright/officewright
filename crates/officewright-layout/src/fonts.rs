@@ -40,7 +40,9 @@ pub(crate) struct Choice {
     /// own typographic ascent
     /// ([`Resolution::typographic_ascent`](officewright_font::Resolution::typographic_ascent)).
     pub(crate) typographic_ascent: bool,
-    /// The text is that of an East Asian font the layout lacks.
+    /// The text is that of an East Asian font the layout lacks: on lines as `line_height` says
+    /// where that font's are known, and on the common line of such fonts ([`Cell::line`])
+    /// where they are not.
     pub(crate) cell: Option<Cell>,
     /// How high its lines are and where their baseline is, where the face stands in for a
     /// font whose line height is known
@@ -62,6 +64,27 @@ impl Choice {
             cell: None,
             line_height: None,
         }
+    }
+
+    /// This choice for text of the font of `asked`, which this one draws in `cell`: on the
+    /// lines of that font where it is an East Asian one the layout lacks, and on the common
+    /// line of such fonts where it is another, whose East Asian text Word draws in a font of
+    /// its own choice.
+    pub(crate) fn in_cell(self, cell: Option<Cell>, asked: Self) -> Self {
+        let line_height = match cell {
+            None => self.line_height,
+            Some(_) => asked.line_height.filter(|_| asked.cell.is_some()),
+        };
+        Self {
+            cell,
+            line_height,
+            ..self
+        }
+    }
+
+    /// Whether the text is on the common line of East Asian fonts ([`Cell::line`]).
+    pub(crate) fn on_common_line(self) -> bool {
+        self.cell.is_some() && self.line_height.is_none()
     }
 }
 
@@ -189,8 +212,8 @@ fn installed(resolution: &Resolution) -> bool {
 }
 
 /// Whether `resolution` is for an East Asian font, as the font table `described` says, that is
-/// not there: its text has the common line of such fonts ([`Cell::line`]), which the report
-/// then names.
+/// not there and whose lines are not known: its text has the common line of such fonts
+/// ([`Cell::line`]), which the report then names.
 ///
 /// A font is there when the book has one of its name, a variable font with a named instance
 /// of that name, or its metric-compatible twin, and so is one whose other name in the font
@@ -400,7 +423,9 @@ impl<'a> Fonts<'a> {
         // The font of the document's other name for the family, or a substitute for that.
         let by_other_name = resolution.alternative().is_some();
         let choice = Choice {
-            cell: missing_east_asian(&self.described, resolution).then_some(Cell::Drawn),
+            cell: (missing_east_asian(&self.described, resolution)
+                || resolution.line_is_east_asian())
+            .then_some(Cell::Drawn),
             line_height,
             ..Choice::of(resolution)
         };

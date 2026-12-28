@@ -4,10 +4,11 @@
 //! each character of a paragraph is drawn in.
 #![cfg(feature = "fuzzing")]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use officewright_core::Pt;
-use officewright_font::{FontBook, FontFace, FontRequest};
+use officewright_font::{FontBook, FontFace, FontOrigin, FontRequest};
 use officewright_layout::fuzzing::{self, TypoMetrics};
 use officewright_layout::ir::{Document, FontDescription, Inline, Paragraph, RunFonts, RunStyle};
 
@@ -453,6 +454,97 @@ fn a_font_whose_twin_is_there_has_its_line_whatever_character_set_the_font_table
         let replaced = format!("\"{font}\" → \"{twin}\" (metric-compatible substitute)");
         assert_eq!(messages, [replaced]);
     }
+    Ok(())
+}
+
+/// Text of a font whose lines the font crate knows is on those, and on the common line of SimSun
+/// and MS Gothic only where it is the East Asian text of a font without East Asian characters:
+/// for every font of the Word sweep and Microsoft YaHei, by each of its names, whatever the
+/// document's font table says of it.
+#[test]
+fn text_of_every_font_with_measured_lines_is_on_them() -> TestResult {
+    const COMMON: f64 = 12.96875;
+    const SIM_SUN: &str = "on lines as high as those of \"SimSun\" and \"MS Gothic\"";
+    let native = [
+        ("等线", "DengXian"),
+        ("맑은 고딕", "Malgun Gothic"),
+        ("微軟正黑體", "Microsoft JhengHei"),
+        ("微软雅黑", "Microsoft YaHei"),
+        ("游ゴシック Light", "Yu Gothic Light"),
+    ];
+    let sweep = std::fs::read_to_string(repository().join("tests/corpus/word-sweep/S2.json"))?;
+    let mut names: BTreeMap<&str, &str> = sweep
+        .split("\"params\":{\"font\":\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .map(|name| (name, name))
+        .chain(native)
+        .collect();
+    names.insert("Microsoft YaHei", "Microsoft YaHei");
+    // Fallbacks of every design, which have the metrics of none of the fonts.
+    let mut book = FontBook::new();
+    let gelasio = repository().join("tests/fonts/gelasio/Gelasio-Regular.ttf");
+    for name in ["DejaVu Sans", "DejaVu Serif", "DejaVu Sans Mono"] {
+        book.add_bytes_as(std::fs::read(&gelasio)?, FontOrigin::User, name)?;
+    }
+    let (mut latin, mut east_asian) = (Vec::new(), Vec::new());
+    for (&name, &family) in &names {
+        let resolution = book.resolve(&FontRequest::new(name).character_fallback(true));
+        let lines = resolution.line_height().zip(resolution.line_baseline());
+        let Some((height, baseline)) = lines else {
+            continue;
+        };
+        let own = (f64::from(height) / 1000.0, f64::from(baseline) / 1000.0);
+        let of_east_asia = resolution.line_is_east_asian();
+        if of_east_asia {
+            east_asian.push(family);
+        } else {
+            latin.push(family);
+        }
+        for described in [None, Some(false), Some(true)] {
+            let mut document = Document::default();
+            if let Some(described) = described {
+                document.add_font(FontDescription::new(name).with_east_asian(described));
+            }
+            let style = RunStyle::default().with_fonts(RunFonts::new(name));
+            let id = document.add_run_style(style.with_size(Pt(10.0)));
+            // A letter, characters no font has, and the mark of an empty paragraph.
+            for text in ["A", "中", "한", "☐", ""] {
+                let case = format!("{text:?} in {name}, {described:?}");
+                let inlines = [Inline::text(text, id)];
+                let paragraph = Paragraph::new(id).with_inlines(inlines);
+                let laid = fuzzing::lay_out(&book, &document, &paragraph, 400.0);
+                let line = laid.lines().first().ok_or("no line")?;
+                let common = !of_east_asia && ["中", "한"].contains(&text);
+                if common {
+                    assert!((line.height() - COMMON).abs() < 1e-9, "{case}: {line:?}");
+                } else {
+                    let found = (line.height(), line.baseline());
+                    assert!((found.0 - own.0).abs() < 1e-9, "{case}: {found:?}, {own:?}");
+                    assert!((found.1 - own.1).abs() < 1e-9, "{case}: {found:?}, {own:?}");
+                }
+                if text.is_empty() {
+                    continue;
+                }
+                let messages: Vec<&str> = laid
+                    .report()
+                    .iter()
+                    .map(|entry| entry.message())
+                    .filter(|message| message.contains(" → "))
+                    .collect();
+                let [message] = messages[..] else {
+                    return Err(format!("{case}: {messages:?}").into());
+                };
+                let named = format!("on lines as high as those of \"{family}\"");
+                assert!(message.contains(&named), "{case}: {message}");
+                assert_eq!(message.contains(SIM_SUN), common, "{case}: {message}");
+            }
+        }
+    }
+    east_asian.sort_unstable();
+    let twice = native.iter().flat_map(|&(_, family)| [family, family]);
+    assert!(east_asian.iter().copied().eq(twice), "{east_asian:?}");
+    assert_eq!(latin.len(), 27, "{latin:?}");
     Ok(())
 }
 
