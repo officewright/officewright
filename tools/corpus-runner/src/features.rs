@@ -335,6 +335,10 @@ mod tests {
                 Class::Required("pictures"),
             ),
             (
+                "pictures cropped to nothing are drawn as grey boxes",
+                Class::Required("pictures"),
+            ),
+            (
                 "pictures enlarged by their crop past what a PDF holds are drawn as grey boxes",
                 Class::Required("pictures"),
             ),

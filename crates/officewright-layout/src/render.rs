@@ -941,8 +941,9 @@ impl Painter<'_, '_, '_> {
     /// frame on the page when its format cannot be drawn, or when the frame or the image is
     /// larger than a PDF holds, which is reported; nothing when it has no width or height or
     /// is wholly off the page. The part a crop leaves is cut out of its file as the PDF is
-    /// written, and a grey box if it cannot be ([`Rendered::write_to`]). A crop that leaves nothing is not followed, and is reported. A
-    /// rotation or mirroring is not drawn yet, and is reported.
+    /// written, and a grey box if it cannot be ([`Rendered::write_to`]). A crop that leaves
+    /// nothing of an image gives a grey box as well, and is not followed for an EMF or WMF
+    /// picture; both are reported. A rotation or mirroring is not drawn yet, and is reported.
     fn image(&mut self, item: &ImageItem, flip: impl Fn(Pt) -> Pt, page: Area) -> Vec<Drawn> {
         let (left, width, height) = (item.at.x.0, item.width.0, item.height.0);
         let bottom = flip(Pt(item.at.y.0 + height)).0;
@@ -994,13 +995,10 @@ impl Painter<'_, '_, '_> {
                 }
                 Err(why) => (Err(why), frame),
             },
-            (_, whole) => {
-                let image = self.images.whole(item.image, load);
-                if image.is_ok() && whole.is_none() {
-                    self.unsupported("pictures cropped to nothing are drawn whole");
-                }
-                (image, whole.unwrap_or(frame))
-            }
+            // The image would hold what the crop hides. One that cannot be drawn at all is
+            // named as such.
+            (Some(_), None) => (load().and(Err(NOTHING_LEFT.to_owned())), frame),
+            (None, _) => (self.images.whole(item.image, load), frame),
         };
         let image = image.map_err(|why| self.unsupported(why)).ok();
         let Some(image) = image.filter(|_| pdf_holds(frame) && pdf_holds(at)) else {
@@ -1067,6 +1065,9 @@ fn image_data(document: &Document, id: ImageId) -> std::result::Result<Arc<[u8]>
 
 /// The message for a picture whose crop leaves none of its image, only room beside it.
 const BESIDE: &str = "pictures whose crop lies beside their image are left out";
+
+/// The message for a PNG or JPEG picture whose crop leaves nothing at all.
+const NOTHING_LEFT: &str = "pictures cropped to nothing are drawn as grey boxes";
 
 /// The message for a picture whose crop makes the whole of it too large.
 const ENLARGED: &str =
@@ -2540,9 +2541,12 @@ mod tests {
     }
 
     #[test]
-    fn a_crop_that_leaves_nothing_draws_the_image_whole_and_is_reported() {
+    fn a_crop_that_leaves_nothing_draws_a_grey_box_and_is_reported() {
         let mut document = Document::default();
-        let png = document.add_image(crate::ir::ImageData::new(ImageFormat::Png, PIXEL.to_vec()));
+        let mut add = |format, data| document.add_image(crate::ir::ImageData::new(format, data));
+        let png = add(ImageFormat::Png, PIXEL.to_vec());
+        let jpeg = add(ImageFormat::Jpeg, images::tests::jpeg());
+        let gif = add(ImageFormat::Other("GIF".into()), b"GIF89a".to_vec());
         let none = Crop::default();
         let crops = [
             none.with_left(0.5).with_right(0.5),
@@ -2552,14 +2556,16 @@ mod tests {
             none.with_left(0.7).with_right(0.3),
             none.with_top(0.7).with_bottom(0.3),
         ];
-        for crop in crops {
-            let (drawn, all) = cropped(&document, png, crop);
-            assert_eq!(clipped(&drawn), ["image 10.00 140.00 40.00 40.00"]);
-            assert_eq!(
-                all,
-                ["pictures cropped to nothing are drawn whole"],
-                "{crop:?}"
-            );
+        let nothing = "pictures cropped to nothing are drawn as grey boxes";
+        let format = "pictures in GIF format are drawn as grey boxes";
+        for (image, said) in [(png, nothing), (jpeg, nothing), (gif, format)] {
+            for crop in crops {
+                let (drawn, all) = cropped(&document, image, crop);
+                assert_eq!(clipped(&drawn), ["other"], "{crop:?}");
+                let frame = pdf::GraphicsPath::rect(Pt(10.0), Pt(140.0), Pt(40.0), Pt(40.0));
+                assert_eq!(fills(&drawn), [(frame, PLACEHOLDER)], "{crop:?}");
+                assert_eq!(all, [said], "{crop:?}");
+            }
         }
     }
 

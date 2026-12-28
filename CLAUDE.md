@@ -76,13 +76,14 @@ crates/
                         repeated, and a PAGE field in repeated header rows or in a row cut over
                         pages shows the number of one page only),
                         and draws the part of a picture its crop leaves over its whole frame, as Word
-                        does, the PDF never holding what a crop cuts off a PNG or JPEG image: the
-                        parts are cut out of their files while the PDF is written, one file at a
-                        time (`ImageFile` of officewright-pdf), and a cropped image that is
-                        damaged, a JPEG image of a rare kind and a picture past what cutting a
-                        document's images may take, which grows with their files
-                        (`ImageAllowance`), are grey boxes, which the report that saving returns
-                        names (not yet: turned and mirrored pictures are drawn upright), EMF and
+                        does, the PDF never holding the pixels a crop cuts off a PNG or JPEG image
+                        (the palette of a cropped palette image stays whole): the parts are cut
+                        out of their files while the PDF is written, one file at a time
+                        (`ImageFile` of officewright-pdf), and a cropped image that is damaged, one
+                        of which its crop leaves nothing, a JPEG image of a rare kind and a picture
+                        past what cutting a document's images may take, which grows with their
+                        files (`ImageAllowance`), are grey boxes, which the report that saving
+                        returns names (not yet: turned and mirrored pictures are drawn upright), EMF and
                         WMF pictures as the vector graphics officewright-metafile reads in them (a
                         grey box for one that cannot be read, holds text, which is not drawn yet,
                         or only what is not drawn, or is past what such pictures may cost a

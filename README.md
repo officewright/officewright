@@ -104,9 +104,10 @@ The main things not laid out yet:
   shadow, glow, reflection and emphasis marks;
 - right-to-left text (Arabic, Hebrew) in its reading order, and vertical text;
 - links, which keep their look but cannot be clicked, and automatic hyphenation;
-- cropped pictures that are damaged, JPEG ones of a rare kind, and cropped pictures that would
-  take too much time or memory to cut, such as one with a thousand different crops, which are
-  drawn as grey boxes: the PDF never holds what a crop cuts off;
+- cropped pictures that are damaged, JPEG ones of a rare kind, PNG and JPEG ones whose crop
+  leaves nothing, and cropped pictures that would take too much time or memory to cut, such as
+  one with a thousand different crops, which are drawn as grey boxes: the PDF never holds the
+  pixels a crop cuts off, though a cropped picture with a palette keeps all its colours;
 - rotated or mirrored pictures, which are drawn upright and not mirrored, pictures in
   formats other than PNG, JPEG, EMF and WMF, which are drawn as grey boxes, and the outlines
   and colour adjustments of pictures;
