@@ -1141,7 +1141,7 @@ mod tests {
         type Tabbed<'a> = (PositionTabAlignment, &'a str);
         // The text before the first tab, the tabs, each with the text after it, their base
         // and the indents; the width, and the lines the paragraph takes in it.
-        let cases: [(&str, &[Tabbed<'_>], _, _, f64, usize); 14] = [
+        let cases: [(&str, &[Tabbed<'_>], _, _, f64, usize); 19] = [
             // A tab to the end takes no room of its own.
             ("AA", &[(End, "A")], margins, none, 18.0, 1),
             // The middle of the column is not before the end of the text before the tab.
@@ -1164,6 +1164,17 @@ mod tests {
             // Text after a tab from the margins goes on past the end indent, before one not.
             ("AAAA", &[(End, "AAAA")], margins, end, 48.0, 1),
             ("AAAA", &[(End, "AAAA")], indents, end, 68.0, 1),
+            // The text before the first of them does not: "AAAAAA AAAAAA" and the indent.
+            ("AAAAAA AAAAAA", &[(End, "A")], margins, end, 94.5, 1),
+            // An ordinary tab after centred text goes to a stop that depends on the column:
+            // the text before it ends at 41, its stop is 72, and the text after it 24 wide.
+            ("AAAA", &[(Center, "AA\tAAAA")], margins, none, 96.0, 1),
+            // One before the tab to the middle, to its stop at 36 in every column.
+            ("A\tA", &[(Center, "A")], margins, none, 84.0, 1),
+            // One after text at the end goes to the next line in every column.
+            ("A", &[(End, "AA\tAA")], margins, none, 48.0, 2),
+            // Spaces before a tab hang past the end indent, up to the tab's place.
+            ("AAAA    ", &[(End, "A")], margins, end, 44.0, 1),
             // Past the start, and past the end after text at the end, a tab goes to the next
             // line in every column: the widest line counts.
             ("AA", &[(Start, "AAA")], margins, none, 18.0, 2),
@@ -1190,13 +1201,21 @@ mod tests {
             ("A", &[(End, "A"), (End, "AAA")], margins, none, 18.0, 2),
         ];
         for (before, tabs, base, indent, width, lines) in cases {
-            let mut inlines = vec![Inline::text(before, style)];
+            let mut inlines = Vec::new();
+            for (index, text) in before.split('\t').enumerate() {
+                inlines.extend((index > 0).then(|| Inline::tab(style)));
+                inlines.push(Inline::text(text, style));
+            }
             for &(alignment, text) in tabs {
                 let tab = PositionTab::default()
                     .with_alignment(alignment)
                     .with_base(base);
                 inlines.push(Inline::position_tab(tab, style));
-                inlines.push(Inline::text(text, style));
+                let mut parts = text.split('\t');
+                inlines.extend(parts.next().map(|text| Inline::text(text, style)));
+                for text in parts {
+                    inlines.extend([Inline::tab(style), Inline::text(text, style)]);
+                }
             }
             let paragraph = Paragraph::new(style)
                 .with_props(ParagraphProps::default().with_indent(indent))
@@ -1218,13 +1237,89 @@ mod tests {
                     .len()
             };
             let case = (before, tabs, base);
-            assert_eq!(measured.1.0, width, "{case:?}");
-            assert_eq!(count(width), lines, "{case:?}");
+            let found = measured.1.0;
+            assert!((width..width + 0.02).contains(&found), "{case:?}: {found}");
+            assert_eq!(count(found), lines, "{case:?}");
             assert_eq!(count(1000.0), lines, "{case:?}");
             if lines == 1 {
                 assert_eq!(count(width - 0.5), 2, "{case:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_column_fitted_to_position_tabs_wraps_no_more_than_a_wide_one() {
+        use crate::fonts::Fonts;
+        use crate::ir::{
+            CompatMode, DocumentSettings, Indent, Inline, PositionTab, PositionTabAlignment,
+            PositionTabBase, RunFonts, RunStyle,
+        };
+        use crate::testing::{book, minimal};
+        // Every order of up to three of these tabs and an ordinary one, with short and long
+        // texts between them, in paragraphs with and without indents.
+        let book = book(vec![minimal()]);
+        let settings = DocumentSettings::default().with_compat_mode(CompatMode::Word2013);
+        let mut document = Document::new(settings);
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let bases = [PositionTabBase::Margins, PositionTabBase::Indents];
+        let alignments = [
+            PositionTabAlignment::Start,
+            PositionTabAlignment::Center,
+            PositionTabAlignment::End,
+        ];
+        let mut tabs = vec![None, Some(Inline::tab(style))];
+        for (base, alignment) in bases
+            .into_iter()
+            .flat_map(|base| alignments.map(|a| (base, a)))
+        {
+            let tab = PositionTab::default()
+                .with_alignment(alignment)
+                .with_base(base);
+            tabs.push(Some(Inline::position_tab(tab, style)));
+        }
+        let texts = ["A", "AAAA AAA", "", "AA A ", "AAAAAAAA"];
+        let none = Indent::default();
+        let hanging = none.with_start(Pt(20.0)).with_first_line(Pt(-12.0));
+        let indents = [none, none.with_end(Pt(20.0)), hanging.with_end(Pt(-6.0))];
+        let (mut fonts, mut shaper) = (Fonts::new(&book), Shaper::new());
+        let location = Location::default();
+        let count = tabs.len().pow(3);
+        for index in 0..count * indents.len() {
+            let choice = |radix: usize| tabs.get(index / tabs.len().pow(radix as u32) % tabs.len());
+            let mut inlines = Vec::new();
+            for place in 0..3 {
+                let text = texts.get((index * 7 + place * 3) % texts.len()).unwrap();
+                inlines.push(Inline::text(*text, style));
+                inlines.extend(choice(place).unwrap().clone());
+            }
+            inlines.push(Inline::text("AAA", style));
+            let indent = indents.get(index / count).unwrap();
+            let paragraph = Paragraph::new(style)
+                .with_props(ParagraphProps::default().with_indent(*indent))
+                .with_inlines(inlines);
+            let content = (&paragraph, None);
+            let with = (&mut fonts, &mut shaper);
+            let (_, width) = content_widths(&document, content, with, &location, None);
+            let mut lines = |width: Pt| {
+                let (fonts, shaper) = (&mut fonts, &mut shaper);
+                lay_out(&document, &paragraph, width, fonts, shaper, &location)
+                    .lines
+                    .iter()
+                    .map(|line| line.range.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                lines(width),
+                lines(Pt(1.0e5)),
+                "{width:?}: {:?}",
+                paragraph.inlines()
+            );
+        }
+        assert_eq!(fonts.into_report().entries().len(), 0);
     }
 
     #[test]

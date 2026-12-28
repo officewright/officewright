@@ -45,6 +45,12 @@ pub(crate) const SEPARATOR_LENGTH: f64 = 144.0;
 /// [`TabStops::next`]: crate::tabs::TabStops::next
 pub(crate) const EPSILON: f64 = 1e-9;
 
+/// How close to the least width that holds a paragraph with absolute position tabs the
+/// width a column takes for it is, in points (`Breaker::fitted_width`), and the width the
+/// search for it starts from.
+const FITTED_WITHIN: f64 = 1.0 / 64.0;
+const FITTED_FROM: f64 = 64.0;
+
 /// The share of their width by which the spaces of a justified line may narrow so that the
 /// next word fits on it, as Word 2013 and later narrow them (#497), as far as
 /// [`WORD_PAST_END`] lets the word reach past the end. Measured by the fonts' advances,
@@ -495,8 +501,9 @@ pub(crate) struct Breaker<'p, 'f, 'b> {
     clear: Option<Pt>,
     /// Whether the paragraph is in a text box.
     in_box: bool,
-    /// Whether the lines are measured for the width of a table's column, not laid out
-    /// ([`Breaker::max_width`]).
+    /// Whether the lines are tried in a column's width, not laid out
+    /// (`Breaker::fitted_width`): then they narrow no space, no tab goes to a stop past
+    /// their end, and nothing is reported.
     measures: bool,
 }
 
@@ -809,11 +816,13 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// The width the paragraph takes with no line wrapped, in a column as wide as the
     /// breaker's: its widest line, from the column's start edge to the line's end, and on
     /// to the end indent. For a column wider than any line, so that only its breaks end
-    /// lines, and the absolute position tabs past a place no width moves, which go to it on
-    /// the next line in every column. A line with such tabs to the middle or the end takes
-    /// the width in which each still finds its place ([`Breaker::least_width`]).
+    /// lines. The places of absolute position tabs move with the column's edges, so a
+    /// paragraph with such tabs takes the width they fit in (`Breaker::fitted_width`).
     pub(crate) fn max_width(&mut self) -> Pt {
-        self.measures = true;
+        let mut items = self.itemized.items.iter();
+        if items.any(|item| matches!(item, Item::PositionTab(..))) {
+            return self.fitted_width();
+        }
         let end_indent = self.paragraph.props().indent().end().0;
         let mut widest: f64 = 0.0;
         let mut start = 0;
@@ -823,86 +832,70 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             fit.end = fit.end.max(start + 1);
             let end = fit.end;
             let line = self.place(start, fit, first);
-            widest = widest.max(self.least_width(&line, end_indent));
+            widest = widest.max(line.start.0 + line.width.0);
             start = end;
             first = false;
         }
-        Pt(widest)
+        Pt(widest + end_indent)
     }
 
-    /// The least width of a column that holds `line`, measured with no room for its absolute
-    /// position tabs to the middle or the end (`Breaker::position_stop`), without a wrap:
-    /// each of these tabs starts no later than its place, and the text ends within the
-    /// column or `end_indent` before its edge. That Word fits a column so is a hypothesis
-    /// until a Word render.
-    fn least_width(&self, line: &Line, mut end_indent: f64) -> f64 {
-        let indent = self.paragraph.props().indent();
-        let end = line.start.0 + line.width.0;
-        let mut tabs = Vec::new();
-        for piece in &line.pieces {
-            let PieceKind::Tab { item, .. } = piece.kind else {
-                continue;
-            };
-            let Some(tab) = self.position_tab(item) else {
-                continue;
-            };
-            let (from, to) = match tab.base() {
-                PositionTabBase::Margins => {
-                    end_indent = end_indent.min(0.0);
-                    (0.0, 0.0)
-                }
-                PositionTabBase::Indents => (indent.start().0, -indent.end().0),
-            };
-            // The place is at `offset` and as many halves of the column's width.
-            let (halves, offset) = match tab.alignment() {
-                PositionTabAlignment::Start => continue,
-                PositionTabAlignment::Center => (1, (from + to) / 2.0),
-                PositionTabAlignment::End => (2, to),
-            };
-            tabs.push((piece.x.0, halves, offset));
-        }
-        // In a column `width` wide the text so far ends at the last of three places: the
-        // first, the second and half of `width`, and the third and all of it.
-        let first = tabs.first().map_or(end, |&(x, ..)| x);
-        let mut ends = [first, f64::NEG_INFINITY, f64::NEG_INFINITY];
-        let mut least: f64 = 0.0;
-        // The width from which on the text, where it ends at a place of fewer than `halves`
-        // halves, ends no later than `offset` and `halves` halves.
-        let within = |ends: &[f64; 3], halves: usize, offset: f64| {
-            let ends = ends.iter().take(halves).enumerate();
-            ends.map(|(half, end)| (end - offset) * 2.0 / (halves - half) as f64)
-                .fold(0.0, f64::max)
+    /// The width of a column in which every line of a paragraph with absolute position tabs
+    /// ends where it does in a column as wide as the breaker's: the least, to
+    /// [`FITTED_WITHIN`]. A tab past its place goes to the next line in every column, so such
+    /// a paragraph may take more lines than its breaks end. An ordinary tab after text at the
+    /// middle or the end may take a later stop in a wider column, so that a column a little
+    /// wider than this one may wrap its line again. That Word fits a column so is a
+    /// hypothesis until a Word render (#785).
+    fn fitted_width(&mut self) -> Pt {
+        self.measures = true;
+        let width = self.width;
+        let ends = self.line_ends();
+        let fits = |breaker: &mut Self, at: f64| {
+            breaker.width = Pt(at);
+            breaker.ends_lines_at(&ends)
         };
-        for (index, &(x, halves, offset)) in tabs.iter().enumerate() {
-            // Text that ends at more halves, or at as many and later, passes the place in
-            // any wide column: the tab goes to it on the next line.
-            let mut later = ends.iter().enumerate().skip(halves);
-            if later.any(|(half, &end)| end > offset + EPSILON || half > halves && end.is_finite())
-            {
-                least = least.max(within(&ends, 2, -end_indent));
-                ends = [indent.start().0, f64::NEG_INFINITY, f64::NEG_INFINITY];
-            }
-            least = least.max(within(&ends, halves, offset));
-            let text = tabs.get(index + 1).map_or(end, |&(next, ..)| next) - x;
-            // Text after a tab at the end that has text there already starts the next line.
-            let full = ends
-                .last()
-                .is_some_and(|&end| end + text > EPSILON - end_indent);
-            if full {
-                least = least.max(within(&ends, 2, -end_indent));
-                ends = [indent.start().0, f64::NEG_INFINITY, f64::NEG_INFINITY];
-            }
-            for end in &mut ends {
-                *end += text;
-            }
-            if full {
-                continue;
-            }
-            if let Some(end) = ends.get_mut(halves) {
-                *end = end.max(offset + if halves == 1 { text / 2.0 } else { 0.0 });
+        // Doubled until the lines fit, then halved between a width too small and one that fits.
+        let (mut small, mut wide) = (0.0, FITTED_FROM);
+        while wide < width.0 && !fits(self, wide) {
+            small = wide;
+            wide *= 2.0;
+        }
+        while wide - small > FITTED_WITHIN {
+            let middle = (small + wide) / 2.0;
+            if fits(self, middle) {
+                wide = middle;
+            } else {
+                small = middle;
             }
         }
-        least.max(within(&ends, 2, -end_indent))
+        self.width = width;
+        self.measures = false;
+        Pt(wide)
+    }
+
+    /// The unit after the last of each line, by first fit in the column.
+    fn line_ends(&mut self) -> Vec<usize> {
+        let mut ends = Vec::new();
+        let mut start = 0;
+        while start < self.units.len() {
+            start = self.fit(start, ends.is_empty()).end.max(start + 1);
+            ends.push(start);
+        }
+        ends
+    }
+
+    /// Whether the lines end at `ends` by first fit in the column, none of them wider than
+    /// it.
+    fn ends_lines_at(&mut self, ends: &[usize]) -> bool {
+        let mut start = 0;
+        for (index, &end) in ends.iter().enumerate() {
+            let fit = self.fit(start, index == 0);
+            if fit.overflow || fit.end.max(start + 1) != end {
+                return false;
+            }
+            start = end;
+        }
+        true
     }
 
     /// Breaks the paragraph into lines, around the floating objects it goes around.
@@ -1131,7 +1124,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let (Some(tab), Some((_, to))) = (tab, self.room) else {
             return false;
         };
-        end > start && self.position_stop(tab, to, to).0.position.0 <= to.0 + EPSILON
+        end > start && self.position_stop(tab, to).0.position.0 <= to.0 + EPSILON
     }
 
     /// The line from unit `start` that first fit chose, placed: after shaping again the
@@ -1260,7 +1253,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // Word 2013 on. Documents saved in earlier modes keep their spaces
         // (`E-justify-narrow-11`, `-12` and `-14`; the EC documents of business/, mode 14,
         // lose up to a quarter of their lines to narrowing).
-        let justified = self.paragraph.props().alignment() == Alignment::Both
+        let justified = !self.measures
+            && self.paragraph.props().alignment() == Alignment::Both
             && self.document.settings().compat_mode() >= CompatMode::Word2013;
         // How far past its end a line may reach that narrows `spaces`.
         let squeeze = |spaces: f64| {
@@ -1357,7 +1351,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 }
                 UnitKind::Tab { item } if self.position_tab(*item).is_some() => {
                     let tab = self.position_tab(*item).unwrap_or_default();
-                    let (stop, end) = self.position_stop(tab, cursor.x, right);
+                    let (stop, end) = self.position_stop(tab, right);
                     // A line past the place ends before the tab, which goes to it on the
                     // next line (ECMA-376 Part 1, §17.3.3.23). A part of a line beside
                     // floating objects ends before a tab to a place in a later one. A tab at
@@ -1375,6 +1369,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     right = end;
                     cursor.position_tab(stop, end);
                     shown = true;
+                }
+                UnitKind::Tab { .. } if self.measures && self.stop_past(cursor.x, right) => {
+                    return wrap(index, false, overflow, None, None, 0.0);
                 }
                 UnitKind::Tab { item } => {
                     // A tab after spaces that already hang past the end of the line
@@ -1588,7 +1585,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         }
     }
 
-    /// Where the absolute position tab `tab` at `x` goes, and the end of the line after it,
+    /// Where the absolute position tab `tab` goes, and the end of the line after it,
     /// `right` before it. The place is measured from the edges of the column, whatever the
     /// paragraph's indents, or from its indents, and no tab stop moves it (ECMA-376 Part 1,
     /// §17.3.3.23). Text after a tab measured from the column's edges may go past the end
@@ -1598,17 +1595,13 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// count; the column of a table cell or a text box is its own; and in the last part of
     /// a line beside floating objects, a place past the part's end is its end, as the start
     /// of an object that stands in the end indent is.
-    fn position_stop(&self, tab: PositionTab, x: Pt, right: Pt) -> (Stop, Pt) {
+    fn position_stop(&self, tab: PositionTab, right: Pt) -> (Stop, Pt) {
         let stop = |position: f64, kind: TabKind| Stop {
             position: Pt(position),
             kind,
             leader: tab.leader(),
             automatic: false,
         };
-        // Where a tab to the middle or the end goes depends on the width asked for.
-        if self.measures && tab.alignment() != PositionTabAlignment::Start {
-            return (stop(x.0, TabKind::Start), right);
-        }
         let indent = self.paragraph.props().indent();
         let (from, to) = match tab.base() {
             PositionTabBase::Margins => (0.0, self.width.0),
@@ -1626,6 +1619,12 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             PositionTabAlignment::End => stop(to, TabKind::End),
         };
         (stop, Pt(end))
+    }
+
+    /// Whether the next stop after `x` is past `end`, the end of the line.
+    fn stop_past(&self, x: Pt, end: Pt) -> bool {
+        let stop = self.tabs.next(x);
+        stop.is_some_and(|stop| stop.position.0 > end.0 + EPSILON)
     }
 
     /// Whether a tab at `x` goes to a start stop past `end`, the end of the line.
@@ -1653,7 +1652,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
 
     /// Reports, once per paragraph, a unit wider than its whole line.
     fn report_overflow(&mut self, kind: &UnitKind) {
-        if !self.overflow_reported {
+        if !self.overflow_reported && !self.measures {
             self.overflow_reported = true;
             let what = match kind {
                 UnitKind::Object { .. } => "an inline object",
@@ -1898,7 +1897,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 }
                 let hanging = index >= last_content;
                 let (x, width, leader) = if let Some(tab) = self.position_tab(item) {
-                    let (stop, end) = self.position_stop(tab, cursor.x, right);
+                    let (stop, end) = self.position_stop(tab, right);
                     right = end;
                     cursor.position_tab(stop, end)
                 } else {
@@ -2028,10 +2027,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         }
         // The text at an absolute position tab to the middle or the end stays at its place in
         // a centred or end-aligned paragraph: a hypothesis until Word renders `E-ptab`
-        // (#785). After one to the start alone the line moves as it does after any tab: in
+        // (#785). After one to the start alone the line moves as it does after any tab, but to
+        // the column's edge where the tab is measured from the margins, past the end indent: in
         // LibreOffice's test document `ptab.docx`, which Word saved, such a tab stands before
         // the page number of an end-aligned footer, and the box anchored behind the number is
-        // at the end margin.
+        // at the end margin. That footer has no end indent, so the edge is a hypothesis too.
         let aligns = |piece: &Piece| {
             let PieceKind::Tab { item, .. } = piece.kind else {
                 return false;
@@ -5106,6 +5106,35 @@ mod tests {
         assert_eq!(
             extents(&layout),
             [[(0.0, 18.0), (18.0, 234.0), (234.0, 240.0)]]
+        );
+    }
+
+    #[test]
+    fn a_line_that_goes_below_an_object_ends_at_the_one_it_then_stands_beside() {
+        // An object across the column down to 40, and one in the end indent of 30 from there.
+        let object = |top, bottom, left| crate::wrap::Exclusion {
+            top,
+            bottom,
+            left,
+            right: 260.0,
+            ..object_in_the_middle()[0].clone()
+        };
+        let objects = [object(0.0, 40.0, 0.0), object(40.0, 80.0, 240.0)];
+        let make = |small, _| {
+            vec![
+                Inline::text("A", small),
+                position_tab(PositionTabAlignment::End, PositionTabBase::Margins, small),
+                Inline::text("A", small),
+            ]
+        };
+        let props =
+            ParagraphProps::default().with_indent(crate::ir::Indent::default().with_end(Pt(30.0)));
+        let (layout, _) = lay_around_with(props, make, &objects, Vec::new());
+        let above: Vec<f64> = layout.lines.iter().map(|line| line.above.0).collect();
+        assert_eq!(above, [40.0]);
+        assert_eq!(
+            extents(&layout),
+            [[(0.0, 6.0), (6.0, 234.0), (234.0, 240.0)]]
         );
     }
 
