@@ -1598,7 +1598,9 @@ impl Painting<'_, '_, '_> {
     /// of that font or, when it lacks the character, of a font that has it, also for the
     /// underscore and the heavy leader, which are both '_' (the heavy one is no thicker).
     /// The glyphs stand on a grid that starts at the left edge of the page, its pitch the
-    /// glyph's advance at the tab's size and character scale rounded to 1/600 in, one in
+    /// glyph's advance at the tab's size on whole dots, as Word writes it, and its
+    /// character scale, rounded to 1/600 in (the underscores of
+    /// `generated/invoice-en-long`: 41 dots at 10 pt Carlito, written at 9.96 pt), one in
     /// every cell wholly between the start of the tab and the text after it: so the
     /// leader ends up to a pitch before the stop. In a table cell the grid starts there
     /// too (Word's references of `generated/contract-ru`, `contract-uk` and
@@ -1650,12 +1652,13 @@ impl Painting<'_, '_, '_> {
             return;
         };
         let face = face.face();
-        let scale = look.size.0 / f64::from(face.units_per_em().max(1));
         let Some(glyph) = face.glyph_id(character) else {
             return;
         };
         // The character scale (`w:w`) of the tab's style widens or narrows each glyph.
-        let advance = f64::from(face.advance_width(glyph).unwrap_or(0)) * scale * look.scale;
+        let scale = look.size.0 / f64::from(face.units_per_em().max(1));
+        let dots = crate::device::on_dots(look.size).0 / f64::from(face.units_per_em().max(1));
+        let advance = f64::from(face.advance_width(glyph).unwrap_or(0)) * dots * look.scale;
         if advance <= 0.0 || width <= 0.0 {
             return;
         }
@@ -3206,6 +3209,22 @@ mod tests {
         // A tab that misses a cell by less than the rounding of its place holds it.
         let past = 24.0 + 0.5 * EPSILON;
         assert_eq!(at(past, 12.0 - 0.9 * EPSILON), (2, Some((24.0, 2))));
+    }
+
+    #[test]
+    fn a_leader_s_pitch_takes_the_tab_s_size_on_whole_dots() {
+        // 10 pt is written at 9.96 (83 dots). At 83% the period's advance of 0.6 em is
+        // 4.96 pt there, 41 dots; of 10 pt it would be 4.98, a tie that goes to 42.
+        let dots = renamed(with_period(minimal()), "Officewright Dots");
+        let narrow = RunStyle::default().with_size(Pt(10.0)).with_scale(83);
+        let (items, _) = painted_with(vec![minimal(), dots], &[narrow], |ids, _| {
+            leader_paragraph(ids, TabLeader::Dot, 0)
+        });
+        let pitch = items.iter().find_map(|item| match item {
+            DisplayItem::Leader(leader) => Some(leader.pitch),
+            _ => None,
+        });
+        assert!((pitch.expect("a leader") - 4.92).abs() < 1e-9, "{pitch:?}");
     }
 
     #[test]

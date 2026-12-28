@@ -29,7 +29,6 @@
 
 mod autofit;
 mod breaks;
-#[cfg(feature = "pdf")]
 mod device;
 mod display;
 mod error;
