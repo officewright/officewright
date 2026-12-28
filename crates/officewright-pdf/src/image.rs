@@ -556,7 +556,10 @@ impl ColorSpace {
 /// cut out of, so that any number of photos can be cropped. A part that needs more than is left
 /// is not cut: one of many of a single image, or of a small file with a large image. The parts of
 /// an [`ImageFile`] are cut each time a document is written, within an allowance of its own
-/// ([`Document::set_image_allowance`](crate::Document::set_image_allowance)).
+/// ([`Document::set_image_allowance`](crate::Document::set_image_allowance)). There a file whose
+/// whole image is in the document too adds no room: a part of it that is not cut is drawn from
+/// that image, which hides nothing. The room gets less where the files and what is written of
+/// them come to more than 800 MiB, unless [`with_cutting`](Self::with_cutting) sets it.
 ///
 /// One of the drawing primitives the layout engine paints with: public, but exempt from
 /// semantic versioning until officewright 1.0 (feature `unstable-drawing`).
@@ -650,6 +653,20 @@ impl ImageAllowance {
     pub fn with_held(mut self, bytes: usize) -> Self {
         self.parts.held = bytes.max(1);
         self
+    }
+
+    /// Limits the room for parts by what the files take ([`CutAllowance::beside`]).
+    pub(crate) fn beside(&mut self, files: usize, whole: usize, in_parts: usize) {
+        self.parts.beside(files, whole, in_parts);
+    }
+
+    /// The room that each byte of a file adds from now on.
+    pub(crate) fn set_room_by_byte(&mut self, room: usize) {
+        self.parts.by_byte.1 = room;
+    }
+
+    pub(crate) fn room_by_byte(&self) -> usize {
+        self.parts.by_byte.1
     }
 
     /// Takes the `pixels` of an image whose file has `compressed` bytes of data, which are
@@ -838,6 +855,25 @@ impl Image {
         matches!(self.inner.encoding, Encoding::ToCut { .. }).then(|| self.inner.source.as_ptr())
     }
 
+    /// The object that draws the part this is into the unit square, clipped out of the image of
+    /// its whole file, whose width and height are `whole` and which is the object `id`. `None` if
+    /// this is no part.
+    pub(crate) fn clipped(&self, whole: (u32, u32), id: usize) -> Option<StreamObject<'static>> {
+        self.inner.part.map(|part| clip(part, whole, id))
+    }
+
+    /// Where the data of the file is in memory that this is the whole image of; `None` for a
+    /// part, and for an image of pixels.
+    pub(crate) fn whole_file(&self) -> Option<*const u8> {
+        let whole = self.inner.part.is_none() && !self.inner.source.is_empty();
+        whole.then(|| self.inner.source.as_ptr())
+    }
+
+    /// The bytes of the file of the image.
+    pub(crate) fn file_len(&self) -> usize {
+        self.inner.source.len()
+    }
+
     /// Makes an image of decoded pixels, for a document whose decoded images share
     /// `allowance`. They are kept compressed until the document is written.
     ///
@@ -1019,6 +1055,8 @@ impl Image {
     /// the unit square: the image XObject and its soft mask, if any, or for a part of a JPEG
     /// file whose image begins before the part, a form XObject that clips it. For a part that is
     /// not cut it is a grey pixel, which hides nothing.
+    ///
+    /// [`clipped`](Self::clipped) draws such a part where the whole image is in the document.
     pub(crate) fn objects<'a>(
         &'a self,
         first: usize,
@@ -1064,26 +1102,9 @@ impl Image {
                 if (cut.left, cut.top) == (0, 0) {
                     return vec![image];
                 }
-                // The part is the lower right of the JPEG file's image. The form's space is
-                // the part in pixels, and what is before the part lies outside its box.
-                let (width, height) = (inner.width, inner.height);
-                let matrix = [
-                    cut.width.into(),
-                    0.0,
-                    0.0,
-                    cut.height.into(),
-                    -f64::from(cut.left),
-                    0.0,
-                ];
-                let content = draw_operators(0, matrix);
-                let entries = format!(
-                    " /Type /XObject /Subtype /Form /BBox [0 0 {width} {height}] \
-                     /Matrix [{} 0 0 {} 0 0] /Resources << /XObject << /Im0 {} 0 R >> >>",
-                    1.0 / width as f32,
-                    1.0 / height as f32,
-                    first + 1
-                );
-                vec![StreamObject::new("", &entries, content.into_bytes()), image]
+                // The part is the lower right of the JPEG file's image.
+                let part = ImagePart::new(cut.left, cut.top, inner.width, inner.height);
+                vec![clip(part, (cut.width, cut.height), first + 1), image]
             }
             Encoding::Png {
                 data,
@@ -1130,6 +1151,28 @@ impl Image {
             }
         }
     }
+}
+
+/// The form XObject that draws `part` of the image `whole`, its width and height, which is the
+/// object `image`, into the unit square. The form's space is the part in pixels, and what is
+/// beyond the part lies outside its box.
+fn clip(part: ImagePart, whole: (u32, u32), image: usize) -> StreamObject<'static> {
+    let (width, height) = (part.width(), part.height());
+    let matrix = [
+        whole.0.into(),
+        0.0,
+        0.0,
+        whole.1.into(),
+        -f64::from(part.x()),
+        f64::from(part.y()) + f64::from(height) - f64::from(whole.1),
+    ];
+    let entries = format!(
+        " /Type /XObject /Subtype /Form /BBox [0 0 {width} {height}] \
+         /Matrix [{} 0 0 {} 0 0] /Resources << /XObject << /Im0 {image} 0 R >> >>",
+        1.0 / width as f32,
+        1.0 / height as f32,
+    );
+    StreamObject::new("", &entries, draw_operators(0, matrix).into_bytes())
 }
 
 /// A JPEG or PNG file in memory whose header is read, and whose parts are cut out of it each
@@ -3977,6 +4020,139 @@ pub(crate) mod tests {
         let uncut_parts: Vec<u32> = uncut.iter().map(|part| part.part.x()).collect();
         assert_eq!(uncut_parts, [1]);
         assert!(doc.into_bytes_naming_uncut().unwrap() == (written, uncut));
+    }
+
+    fn holds(bytes: &[u8], what: &[u8]) -> bool {
+        bytes.windows(what.len()).any(|window| window == what)
+    }
+
+    /// The operators of the forms of a PDF, each with the box, the matrix and the object it
+    /// draws.
+    fn forms_of(pdf: &[u8]) -> Vec<String> {
+        let objects = objects_of(pdf).into_iter();
+        let objects = objects.map(|object| String::from_utf8_lossy(&object).into_owned());
+        let forms = objects.filter(|object| object.contains("/Subtype /Form"));
+        let forms = forms.map(|form| {
+            let (_, form) = form.split_once("/BBox ").unwrap();
+            form.trim_end().to_owned()
+        });
+        forms.collect()
+    }
+
+    #[test]
+    fn parts_that_are_not_cut_are_drawn_from_the_whole_image_if_it_is_in_the_document() {
+        let png = Png::new(300, 200, 2, 8).encode();
+        let jpeg = crate::jpeg::tests::file((300, 200), &COLOUR, 300, 0);
+        for file in [png, jpeg] {
+            let file: Arc<[u8]> = file.into();
+            let whole = Image::from_bytes(Arc::clone(&file)).unwrap();
+            let of = ImageFile::from_bytes(Arc::clone(&file)).unwrap();
+            let part = of.part(ImagePart::new(20, 30, 200, 150)).unwrap();
+            // The same data in other memory is another file.
+            let copy = Image::from_bytes(file.to_vec()).unwrap();
+            let other = Image::from_bytes(Png::new(9, 9, 0, 8).encode()).unwrap();
+            let clipped = |image: usize| {
+                format!(
+                    "[0 0 200 150] /Matrix [0.005 0 0 0.006666667 0 0] /Resources << /XObject << \
+                     /Im0 {image} 0 R >> >> >>\nstream\nq\n300 0 0 200 -20 -20 cm\n/Im0 Do\nQ\n\n\
+                     endstream"
+                )
+            };
+            for (images, drawn_from) in [
+                (vec![&part, &whole], true),
+                (vec![&other, &whole, &part], true),
+                (vec![&part], false),
+                (vec![&part, &other], false),
+            ] {
+                let mut doc = document_with(&images);
+                doc.set_image_allowance(ImageAllowance::default().with_cutting(0, 0));
+                let mut written = Vec::new();
+                let uncut = doc.write_naming_uncut(&mut written).unwrap();
+                assert!(doc.into_bytes_naming_uncut().unwrap() == (written.clone(), uncut.clone()));
+                assert_eq!(uncut.is_empty(), drawn_from);
+                let forms = forms_of(&written);
+                assert_eq!(forms.len(), usize::from(drawn_from));
+                let grey = format!("{} /ColorSpace /DeviceGray", size_entries(1, 1));
+                let grey = holds(&written, grey.as_bytes());
+                assert_eq!(grey, !drawn_from);
+                // The form draws the object that holds the whole image.
+                if let Some(form) = forms.first() {
+                    let size = size_entries(300, 200);
+                    let mut objects = (1..).zip(objects_of(&written));
+                    let (id, _) = objects
+                        .find(|(_, object)| holds(object, size.as_bytes()))
+                        .unwrap();
+                    assert_eq!(*form, clipped(id));
+                }
+            }
+            assert!(copy.whole_file().is_some());
+            assert_ne!(copy.whole_file(), whole.whole_file());
+            // A part cut before the document is written is not the whole image.
+            let mut parts = Image::from_bytes_with_parts(
+                Arc::clone(&file),
+                &mut ImageAllowance::default(),
+                |_, _| vec![ImagePart::new(0, 0, 100, 100)],
+            )
+            .unwrap();
+            let cut = parts.remove(0).unwrap();
+            let mut doc = document_with(&[&part, &cut]);
+            doc.set_image_allowance(ImageAllowance::default().with_cutting(0, 0));
+            assert_eq!(doc.write_naming_uncut(Vec::new()).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn the_room_for_parts_depends_on_the_files_that_are_in_the_document_whole() {
+        // Noise, of which a part takes nearly as much as the file.
+        let noise = |seed: u32| {
+            let mut png = Png::new(100, 100, 2, 8);
+            for (i, pixels) in (0_u32..).zip(&mut png.pixels) {
+                let noise = |at: u32| (at ^ seed).wrapping_mul(2_654_435_761).to_be_bytes()[0];
+                *pixels = (0..3)
+                    .map(|channel| noise(3 * i + channel).into())
+                    .collect();
+            }
+            png.encode()
+        };
+        let files = [1, 2].map(|seed| Arc::<[u8]>::from(noise(seed)));
+        let part = |file: &Arc<[u8]>| {
+            let file = ImageFile::from_bytes(Arc::clone(file)).unwrap();
+            file.part(ImagePart::new(1, 0, 99, 100)).unwrap()
+        };
+        // The first file is in the document whole or not, and a part of each is.
+        let left_out = |whole: bool| {
+            let parts = [part(&files[0]), part(&files[1])];
+            let whole = whole.then(|| Image::from_bytes(Arc::clone(&files[0])).unwrap());
+            let images: Vec<&Image> = parts.iter().chain(&whole).collect();
+            let mut doc = document_with(&images);
+            let none = ImageAllowance::default().with_cutting(0, 0);
+            doc.set_image_allowance(none.with_cutting_by_byte(1 << 20, 2));
+            let mut pdf = Vec::new();
+            let uncut = doc.write_naming_uncut(&mut pdf).unwrap();
+            assert!(uncut.is_empty());
+            forms_of(&pdf).len()
+        };
+        assert_eq!(left_out(false), 0);
+        // The other file still does.
+        assert_eq!(left_out(true), 1);
+
+        // What the files and the PDF take together leaves less room for the parts.
+        let cut = |whole: bool, together: usize| {
+            let mut images = vec![part(&files[0])];
+            if whole {
+                images.push(Image::from_bytes(Arc::clone(&files[1])).unwrap());
+            }
+            let mut doc = document_with(&images.iter().collect::<Vec<_>>());
+            let mut allowance = ImageAllowance::default().with_cutting(1 << 40, 1 << 40);
+            allowance.parts.together = together;
+            doc.set_image_allowance(allowance);
+            doc.write_naming_uncut(Vec::new()).unwrap().is_empty()
+        };
+        let [in_part, whole] = [files[0].len(), files[1].len()];
+        // The file that is cut counts once, and the one that is whole twice.
+        assert!(cut(false, 3 * in_part) && !cut(false, 2 * in_part));
+        assert!(cut(true, 3 * in_part + 2 * whole));
+        assert!(!cut(true, in_part + 2 * whole));
     }
 
     #[test]

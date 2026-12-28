@@ -135,6 +135,9 @@ pub(crate) struct CutAllowance {
     /// The bytes of the parts of a file that are in memory beside the PDF while a document is
     /// written, but for those of the last part.
     pub(crate) held: usize,
+    /// The bytes that the files of the images and what is written of them take together, up to
+    /// which there is all of `room`.
+    pub(crate) together: usize,
 }
 
 impl Default for CutAllowance {
@@ -144,6 +147,7 @@ impl Default for CutAllowance {
             room: Self::ROOM,
             by_byte: (Self::WORK_BY_BYTE, Self::ROOM_BY_BYTE),
             held: Self::HELD,
+            together: Self::TOGETHER,
         }
     }
 }
@@ -163,9 +167,16 @@ impl CutAllowance {
     /// The room of a document beside that of its files, 96 MiB.
     const ROOM: usize = 96 << 20;
 
-    /// The room for each byte of a file. The parts of photos take no more than the file as a
-    /// rule, and those of screenshots half as much again.
-    const ROOM_BY_BYTE: usize = 2;
+    /// The room for each byte of a file that is not in the PDF as a whole too: with it, a PDF
+    /// takes about as much for cropped pictures as it would with each file once. The parts of
+    /// photos take no more than the file as a rule, one of each. Those of screenshots take half
+    /// as much again, for which the room beside that of the files is enough up to 200 MB of them.
+    const ROOM_BY_BYTE: usize = 1;
+
+    /// The files and the PDF, 800 MiB. A program that has a PDF made in memory holds the
+    /// document it is made of too, and converting takes 100 to 200 MiB beside them: past that
+    /// a document would take more than 1 GiB for parts that repeat what its files hold.
+    const TOGETHER: usize = 800 << 20;
 
     /// The parts held at a time, 48 MiB, which few pictures fill: each further reading takes
     /// time again.
@@ -181,7 +192,17 @@ impl CutAllowance {
             room,
             by_byte: (0, 0),
             held: Self::HELD,
+            together: usize::MAX,
         }
+    }
+
+    /// Leaves of the room only what is left up to [`together`](Self::together) beside images
+    /// whose files take `files` bytes, those of them that the PDF holds whole `whole`, and those
+    /// that only parts are cut out of `cut`.
+    pub(crate) fn beside(&mut self, files: usize, whole: usize, cut: usize) {
+        let parts = cut.saturating_mul(self.by_byte.1);
+        let taken = files.saturating_add(whole).saturating_add(parts);
+        self.room = self.room.min(self.together.saturating_sub(taken));
     }
 
     /// Adds what a file of `length` bytes allows, which parts are cut out of.
@@ -1143,7 +1164,34 @@ mod tests {
         assert!(allowance.work <= 10 * 10_000_000_000 && allowance.room <= 100 << 20);
         allowance.add_file(100_000_000);
         assert!(allowance.work <= 215_000_000_000);
-        assert!(allowance.room <= 300_000_000 + (1 << 20));
+        assert!(allowance.room <= 200_000_000 + (1 << 20));
+    }
+
+    #[test]
+    fn files_and_what_is_written_of_them_leave_less_room_near_a_gibibyte() {
+        const MIB: usize = 1 << 20;
+        // Files that are only cut, files that are whole, and what is left beside them.
+        for (cut, whole, left) in [
+            (0, 0, 96),
+            (352, 0, 96),
+            (380, 0, 40),
+            (400, 0, 0),
+            (900, 0, 0),
+            (0, 352, 96),
+            (0, 390, 20),
+            (100, 280, 40),
+        ] {
+            let mut allowance = CutAllowance::default();
+            allowance.beside((cut + whole) * MIB, whole * MIB, cut * MIB);
+            assert_eq!(allowance.room, left * MIB, "{cut} {whole}");
+            // The files that are cut add theirs all the same.
+            allowance.add_file(cut * MIB);
+            assert_eq!(allowance.room, (left + cut) * MIB, "{cut} {whole}");
+        }
+        // An allowance whatever the size of the files stays as it is.
+        let mut fixed = CutAllowance::fixed(1, 2 << 30);
+        fixed.beside(2000 * MIB, 1000 * MIB, 1000 * MIB);
+        assert_eq!(fixed.room, 2 << 30);
     }
 
     /// The rows of an image of noise, 1024 by 2048 grey pixels, are cut one by one into `count`

@@ -3138,6 +3138,28 @@ mod tests {
     }
 
     #[test]
+    fn crops_past_the_allowance_are_drawn_from_the_whole_picture_if_the_document_shows_it() {
+        use crate::ir::ImageData;
+
+        let png = ImageData::new(
+            ImageFormat::Png,
+            images::tests::png_of_halves(200, 10, HIDDEN, SHOWN),
+        );
+        let crop = Some(Crop::default().with_left(0.5));
+        for crops in [[(0, crop), (0, None)], [(0, None), (0, crop)]] {
+            let none = pdf::ImageAllowance::default().with_cutting(0, 0);
+            let (pdf, notes) = pdf_of_crops(std::slice::from_ref(&png), &crops, none);
+            assert_eq!(notes, [] as [&str; 0]);
+            // The whole picture, which is transparent nowhere, and no grey box.
+            let sizes: Vec<_> = images_of(&pdf)
+                .iter()
+                .map(|image| (image.0, image.1))
+                .collect();
+            assert_eq!(sizes, [(200, 10)]);
+        }
+    }
+
+    #[test]
     fn every_way_of_saving_reports_the_cropped_pictures_that_are_damaged() {
         use crate::ir::ImageData;
 

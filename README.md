@@ -122,8 +122,9 @@ The main things not laid out yet:
 - automatic hyphenation;
 - cropped pictures that are damaged, JPEG ones of a rare kind, PNG and JPEG ones whose crop
   leaves nothing, and cropped pictures that would take too much time or memory to cut, such as
-  one with a thousand different crops, which are drawn as grey boxes: the PDF never holds the
-  pixels a crop cuts off, though a cropped picture with a palette keeps all its colours;
+  one with a thousand different crops, which are drawn as grey boxes unless the document shows
+  the whole picture too: the PDF never holds pixels that only a crop cuts off, though a cropped
+  picture with a palette keeps all its colours;
 - rotated or mirrored EMF and WMF pictures, which are drawn upright, pictures in
   formats other than PNG, JPEG, EMF and WMF, which are drawn as grey boxes, and the outlines
   and colour adjustments of pictures;

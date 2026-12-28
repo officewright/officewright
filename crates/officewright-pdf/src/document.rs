@@ -361,7 +361,9 @@ impl Document {
     #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
     /// Writes the document as [`write_to`](Self::write_to) does, and names the parts of image
     /// files ([`ImageFile::part`](crate::ImageFile::part)) that could not be cut out of them and
-    /// are a grey pixel in the PDF, each with the reason.
+    /// are a grey pixel in the PDF, each with the reason. Where the pages draw the whole image of
+    /// the file too ([`Image::from_bytes`] of the same `Arc`), such a part is drawn from that,
+    /// and is not named.
     ///
     /// # Errors
     ///
@@ -665,7 +667,8 @@ impl Document {
     /// Writes the objects of `images`, whose first numbers are `first_objects`, and drops each
     /// image once it is written. The parts that are to be cut out of one file are cut when the
     /// first of them is due, in as many readings of it as keep what waits to be written small, or
-    /// if `out` is in memory, to its end. Returns the parts that were not cut.
+    /// if `out` is in memory, to its end. A part that is not cut is drawn from the whole image of
+    /// its file if that is one of `images`. Returns the other parts that were not cut.
     fn write_images<I: Borrow<Image>>(
         &self,
         images: Vec<I>,
@@ -673,12 +676,32 @@ impl Document {
         out: &mut CountingWriter<impl Write>,
     ) -> Result<Vec<UncutPart>> {
         let mut parts_of: HashMap<*const u8, Vec<usize>> = HashMap::new();
+        // The object of the whole image of a file, and its size.
+        let mut whole_of: HashMap<*const u8, (usize, (u32, u32))> = HashMap::new();
+        // The bytes of the files that are in the document whole, and in parts alone.
+        let (mut whole, mut in_parts) = (0_usize, 0_usize);
         for (index, image) in images.iter().enumerate() {
-            if let Some(file) = image.borrow().file_to_cut() {
+            let image = image.borrow();
+            if let Some(file) = image.file_to_cut() {
                 parts_of.entry(file).or_default().push(index);
+            } else if let Some(file) = image.whole_file() {
+                let first = first_objects.get(index).copied().unwrap_or_default();
+                let size = (image.width(), image.height());
+                if whole_of.insert(file, (first, size)).is_none() {
+                    whole = whole.saturating_add(image.file_len());
+                }
+            }
+        }
+        for (file, parts) in &parts_of {
+            if !whole_of.contains_key(file) {
+                let part = parts.first().and_then(|&index| images.get(index));
+                let length = part.map_or(0, |part| part.borrow().file_len());
+                in_parts = in_parts.saturating_add(length);
             }
         }
         let mut allowance = self.image_allowance.clone();
+        allowance.beside(whole.saturating_add(in_parts), whole, in_parts);
+        let by_byte = allowance.room_by_byte();
         let mut uncut = Vec::new();
         let mut images: Vec<Option<I>> = images.into_iter().map(Some).collect();
         for index in 0..images.len() {
@@ -686,8 +709,9 @@ impl Document {
             let Some(image) = images.get_mut(index).and_then(Option::take) else {
                 continue;
             };
-            let parts = image.borrow().file_to_cut();
-            let Some(parts) = parts.and_then(|file| parts_of.remove(&file)) else {
+            let file = image.borrow().file_to_cut();
+            let whole = file.and_then(|file| whole_of.get(&file).copied());
+            let Some(parts) = file.and_then(|file| parts_of.remove(&file)) else {
                 let first = first_objects.get(index).copied().unwrap_or_default();
                 let objects = image.borrow().objects(first, self.compression);
                 for (id, object) in (first..).zip(&objects) {
@@ -695,6 +719,8 @@ impl Document {
                 }
                 continue;
             };
+            // The file of an image that is in the document whole adds no room.
+            allowance.set_room_by_byte(if whole.is_some() { 0 } else { by_byte });
             let mut due = vec![image];
             due.extend(
                 (parts.iter().skip(1))
@@ -727,19 +753,23 @@ impl Document {
                 let mut objects = blocks.is_some().then(Vec::new);
                 for ((index, part), cut) in now.into_iter().zip(cut) {
                     let first = first_objects.get(index).copied().unwrap_or_default();
-                    let cut = match &cut {
+                    let written = match &cut {
                         None => {
                             later.push((index, part));
                             continue;
                         }
-                        Some(Ok(cut)) => cut,
+                        Some(Ok(cut)) => cut.objects(first, self.compression),
                         Some(Err(why)) => {
-                            let why = *why;
-                            uncut.extend(part.part().map(|part| UncutPart { part, why }));
-                            part
+                            let clipped = whole.and_then(|(id, size)| part.clipped(size, id));
+                            if let Some(clipped) = clipped {
+                                vec![clipped]
+                            } else {
+                                let why = *why;
+                                uncut.extend(part.part().map(|part| UncutPart { part, why }));
+                                part.objects(first, self.compression)
+                            }
                         }
                     };
-                    let written = cut.objects(first, self.compression);
                     // The numbers the part did not need.
                     let rest = first + written.len()..first + part.object_count();
                     match &mut objects {

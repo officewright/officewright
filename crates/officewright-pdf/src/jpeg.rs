@@ -2003,6 +2003,7 @@ pub(crate) mod tests {
         room: usize::MAX,
         by_byte: (0, 0),
         held: usize::MAX,
+        together: usize::MAX,
     };
 
     /// `parts` of `file`, column, row, width and height of each, cut within `allowance` with at

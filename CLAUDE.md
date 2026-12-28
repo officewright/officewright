@@ -94,7 +94,8 @@ crates/
                         of which its crop leaves nothing, a JPEG image of a rare kind and a picture
                         past what cutting a document's images may take, which grows with their
                         files (`ImageAllowance`), are grey boxes, which the report that saving
-                        returns names (not yet: turned and mirrored EMF and WMF pictures are drawn
+                        returns names, unless the document shows the whole picture too, from
+                        which the part is then drawn (not yet: turned and mirrored EMF and WMF pictures are drawn
                         upright, and text leaves a picture turned by a quarter the room of its
                         upright frame, each reported), EMF and
                         WMF pictures as the vector graphics officewright-metafile reads in them,
