@@ -571,8 +571,8 @@ fn reads_a_crop_that_cuts_nothing_off_as_none() {
 
 #[test]
 fn refuses_a_position_offset_or_alignment_with_whitespace_around_it_as_word_does() {
-    // #243: Word does not open word-rules/E-whitespace-pos-offset or E-whitespace-align,
-    // whose element text has whitespace around its value ([MS-OI29500] 2.1.1 a). Such a
+    // #243: Word does not open a document with a line feed beside the value of a
+    // wp:posOffset, or beside those of both its wp:align ([MS-OI29500] 2.1.1 a). Such a
     // value is reported and read as not written.
     let children = "<wp:simplePos x=\"0\" y=\"0\"/><wp:positionH relativeFrom=\"page\"><wp:posOffset>\n12700 </wp:posOffset></wp:positionH><wp:positionV relativeFrom=\"page\"><wp:align> top</wp:align></wp:positionV><wp:extent cx=\"12700\" cy=\"12700\"/><wp:wrapNone/>";
     let document = with_images(&format!(

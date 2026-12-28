@@ -784,9 +784,8 @@ pub(super) fn attribute<'a, T>(
 /// The text of `element` as `read` takes it; text it does not take is reported and read
 /// as not written. Whitespace around the value is not taken, as for attributes: Office
 /// takes atomic content only with its whitespace already normalized ([MS-OI29500]
-/// 2.1.1 a), and Word does not open `word-rules/E-whitespace-align` or
-/// `E-whitespace-pos-offset`, whose `wp:align` and `wp:posOffset` have whitespace around
-/// their values (#243).
+/// 2.1.1 a), and Word does not open a document whose `wp:posOffset`, or whose `wp:align`
+/// of both axes, has a line feed beside its value (#243).
 fn text<T>(
     element: Element<'_>,
     names: &Names,

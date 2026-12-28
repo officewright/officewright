@@ -18,10 +18,10 @@
 //! The layout engine draws on pages with primitives that are public but exempt from
 //! semantic versioning until officewright 1.0: glyph runs (glyphs of an embedded font at
 //! explicit positions, with the text they stand for), filled and stroked paths, dashed
-//! strokes, clipping paths, JPEG and PNG images, the stroke and slant of synthetic bold
-//! and italic ([`Font::resolve`]), and links to URIs and to named destinations. Their
-//! documentation is hidden unless the feature `unstable-drawing` is on; a drawing API for
-//! users will have a plan of its own.
+//! strokes, clipping paths, images (JPEG, PNG and pixels), the stroke and slant of
+//! synthetic bold and italic ([`Font::resolve`]), and links to URIs and to named
+//! destinations. Their documentation is hidden unless the feature `unstable-drawing` is
+//! on; a drawing API for users will have a plan of its own.
 //!
 //! ```
 //! use officewright_pdf::{Document, Font, PageSize, Pt, StandardFont};
@@ -47,6 +47,7 @@ mod image;
 mod link;
 mod parts;
 mod path;
+mod pixels;
 mod planes;
 mod script;
 mod stream;
@@ -72,5 +73,7 @@ pub use officewright_font::GlyphId;
 pub use parts::{ImagePart, Uncut};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
 pub use path::{FillRule, GraphicsPath, LineCap, LineJoin, Stroke};
+#[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
+pub use pixels::Pixels;
 pub use stream::Compression;
 pub use text::text_to_pdf;

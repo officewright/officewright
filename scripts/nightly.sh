@@ -90,6 +90,7 @@ seeds() {
 	font_* | pdf_embed | shape_font) echo tests/fonts crates/officewright-font/tests/data ;;
 	jpeg_header) echo fuzz/seeds/jpeg ;;
 	layout_shape) echo tests/pdf-output fuzz/seeds/layout_shape ;;
+	metafile) echo fuzz/seeds/metafile ;;
 	package) echo fuzz/seeds/package ;;
 	png_decode) echo fuzz/seeds/png tests/corpus/reference ;;
 	xml) echo fuzz/seeds/xml ;;
