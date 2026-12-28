@@ -3668,26 +3668,31 @@ pub(crate) fn border_line(
 
 /// Moves `items` by `dx` across and `dy` down.
 pub(crate) fn shift(items: &mut [DisplayItem], dx: f64, dy: f64) {
+    for item in items {
+        move_item(item, dx, dy);
+    }
+}
+
+/// Moves `item` by `dx` across and `dy` down.
+pub(crate) fn move_item(item: &mut DisplayItem, dx: f64, dy: f64) {
     let moved = |point: &mut Point| {
         point.x = Pt(point.x.0 + dx);
         point.y = Pt(point.y.0 + dy);
     };
-    for item in items {
-        match item {
-            DisplayItem::Glyphs(run) | DisplayItem::Leader(LeaderItem { run, .. }) => {
-                moved(&mut run.origin);
-            }
-            DisplayItem::Rect { at, .. } => moved(at),
-            DisplayItem::Line(line) => {
-                moved(&mut line.from);
-                moved(&mut line.to);
-            }
-            DisplayItem::Image(image) => moved(&mut image.at),
-            DisplayItem::PushClip { at, .. }
-            | DisplayItem::Link { at, .. }
-            | DisplayItem::Destination { at, .. } => moved(at),
-            DisplayItem::PopClip => {}
+    match item {
+        DisplayItem::Glyphs(run) | DisplayItem::Leader(LeaderItem { run, .. }) => {
+            moved(&mut run.origin);
         }
+        DisplayItem::Rect { at, .. } => moved(at),
+        DisplayItem::Line(line) => {
+            moved(&mut line.from);
+            moved(&mut line.to);
+        }
+        DisplayItem::Image(image) => moved(&mut image.at),
+        DisplayItem::PushClip { at, .. }
+        | DisplayItem::Link { at, .. }
+        | DisplayItem::Destination { at, .. } => moved(at),
+        DisplayItem::PopClip => {}
     }
 }
 
