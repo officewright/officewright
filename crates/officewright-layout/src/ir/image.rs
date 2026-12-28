@@ -155,6 +155,14 @@ ir_struct! {
         /// (`wps:bodyPr`'s `anchor`; in VML, `v-text-anchor` in the style of the
         /// `v:textbox` or, where Word writes it, of its shape).
         copy anchor: TextBoxAnchor = TextBoxAnchor::Top => with_anchor;
+        /// Whether the frame is as tall as the text needs, whatever height the object that
+        /// shows the box gives it (`a:spAutoFit`; in VML, `mso-fit-shape-to-text` in the
+        /// style of the `v:textbox`): the text with the insets above and below it, which
+        /// hold the reach of the outline into the frame, taller or shorter than that height.
+        /// Word's render of `word-rules/E-textbox-autofit.docx` shows it (cases 01, 02 and
+        /// 04). A box that holds a table, which is not drawn yet, or no paragraph keeps the
+        /// height given.
+        copy fitted_to_text: bool = false => with_fitted_to_text;
         /// The colour the box is filled with, behind its text; `None` for none.
         copy fill: Option<Color> = None => with_fill;
         /// The line drawn along the frame, centred on it; `None` for none. Its `space` and
@@ -172,10 +180,10 @@ impl TextBox {
 }
 
 /// Where the text of a text box is down the box (ST_TextAnchoringType, without `just` and
-/// `dist`, which the producer passes as `Center` and `Top`). Text taller than the box
-/// starts at its top and runs on past its bottom. Hypotheses until Word renders rule
-/// documents for them: centred text has half the room the text leaves in the box above it,
-/// and bottom text all of it.
+/// `dist`, which the producer passes as `Center` and `Top`). Centred text has half the room
+/// the text leaves in the box above it, and bottom text all of it. Text taller than the room
+/// inside the insets starts at its top with every anchor and is cut off at the bottom inset.
+/// Word's render of `word-rules/E-textbox-anchor.docx` shows all three.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TextBoxAnchor {

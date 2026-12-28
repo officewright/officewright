@@ -213,7 +213,8 @@ fn floating(image: ImageId, bytes: &[u8], style: RunStyleId) -> Inline {
                         TextBoxAnchor::Center,
                         TextBoxAnchor::Bottom,
                     ][usize::from(byte(6) >> 5) % 3],
-                ),
+                )
+                .with_fitted_to_text(byte(10) & 1 != 0),
         )
     } else if byte(6) & 32 != 0 {
         // A line across the frame, or a filled rectangle with a bevel and an outline.

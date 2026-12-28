@@ -124,7 +124,9 @@ crates/
                         footnotes, and the objects of headers, footers and footnotes, their
                         floating tables included) and text boxes,
                         inline or floating, with their paragraphs (insets, anchoring down the box,
-                        fill and outline), lines across their frames, inline or floating, in
+                        fill and outline, the frame as tall as its text where the document fits
+                        it, and text taller than any other cut off at the bottom inset, as Word
+                        draws both), lines across their frames, inline or floating, in
                         DrawingML's preset dashes, and horizontal rules with bevelled edges, the
                         numbers of the references of footnotes and
                         endnotes (references in headers and footers show no number; those of

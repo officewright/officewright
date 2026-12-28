@@ -269,9 +269,21 @@ impl<'a> TextBox<'a> {
 
     /// Whether the box asks for text taller than it to be cut at its bottom (`wps:bodyPr`'s
     /// `vertOverflow` `clip` or `ellipsis`), rather than run on past it as `overflow`, the
-    /// default, has it.
+    /// default, says. Word cuts it at the bottom inset by default too, as its reference of
+    /// `word-rules/E-textbox-anchor.docx` shows.
     pub fn clips_overflow(self) -> bool {
-        clips_overflow(
+        self.overflow() != Overflow::RunsOn
+    }
+
+    /// Whether the box asks for an ellipsis where its text is cut (`vertOverflow`
+    /// `ellipsis`).
+    #[cfg(feature = "pdf")]
+    pub(crate) fn ends_in_ellipsis(self) -> bool {
+        self.overflow() == Overflow::Ellipsis
+    }
+
+    fn overflow(self) -> Overflow {
+        overflow(
             self.shape,
             self.vml(),
             &self.document.names,
@@ -654,7 +666,7 @@ pub(crate) fn check(holder: Element<'_>, names: &Names, report: Report<'_>) {
         insets(shape, vml, names, report);
         vertical_anchor(shape, vml, names, report);
         grows_to_fit(shape, vml, names, report);
-        clips_overflow(shape, vml, names, report);
+        overflow(shape, vml, names, report);
         rotation(shape, vml, names, report);
         text_direction(shape, vml, names, report);
         is_word_art(shape, vml, names, report);
@@ -906,14 +918,22 @@ fn grows_to_fit(
     }
 }
 
-fn clips_overflow(
+/// What a text box asks for where its text is taller than it (ST_TextVertOverflowType).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Overflow {
+    RunsOn,
+    Ellipsis,
+    Clip,
+}
+
+fn overflow(
     shape: Element<'_>,
     vml: Option<Element<'_>>,
     names: &Names,
     report: Report<'_>,
-) -> bool {
+) -> Overflow {
     if vml.is_some() {
-        return false;
+        return Overflow::RunsOn;
     }
     body(shape, names)
         .and_then(|body| {
@@ -922,14 +942,15 @@ fn clips_overflow(
                 names,
                 "vertOverflow",
                 |value| match value {
-                    "overflow" => Some(false),
-                    "ellipsis" | "clip" => Some(true),
+                    "overflow" => Some(Overflow::RunsOn),
+                    "ellipsis" => Some(Overflow::Ellipsis),
+                    "clip" => Some(Overflow::Clip),
                     _ => None,
                 },
                 report,
             )
         })
-        .unwrap_or(false)
+        .unwrap_or(Overflow::RunsOn)
 }
 
 fn rotation(

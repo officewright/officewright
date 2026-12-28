@@ -110,6 +110,14 @@ const DARK_BACKGROUND: u32 = 63_750;
 /// further, within the rounding of its coordinates.
 const SHADING_OUTSET: f64 = 1.5;
 
+/// How far text reaches past the bottom inset of its text box before it is cut off there:
+/// less than this shows nowhere.
+const CUTS: f64 = 0.05;
+
+/// How far past its frame a text box cut off at its bottom shows its text at the other
+/// sides: farther than any page of Word's, whose sides are 22 in at most.
+const UNCUT: f64 = 1584.0;
+
 /// A point on a page: from its left edge and from its top edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Point {
@@ -445,14 +453,17 @@ pub(crate) fn stack(items: Vec<DisplayItem>, mut floats: Vec<Float>) -> Vec<Disp
 /// of a paragraph split over pages, that part's top; the gutter counts into the left
 /// margin, and mirrored margins (`w:mirrorMargins`, not laid out yet) do not swap the
 /// left and right ones.
+///
+/// `size` is that of its frame, which for a text box fitted to its text is not the size the
+/// document gives it (`ParagraphLayout::frame_size`).
 pub(crate) fn float_position(
-    object: &AnchoredObject,
+    (object, size): (&AnchoredObject, Size),
     page: &PageBox,
     anchor: (f64, (f64, f64), f64),
 ) -> (f64, f64) {
     position(
         (object.horizontal(), object.vertical()),
-        (object.size(), object.effect_extent()),
+        (size, object.effect_extent()),
         page,
         anchor,
     )
@@ -1866,7 +1877,8 @@ impl Painting<'_, '_, '_> {
         let Some(Inline::Anchored(object)) = inline_at(self.paragraph.inlines(), path) else {
             return;
         };
-        let (x, y) = float_position(object, &page, anchor);
+        let size = self.layout.frame_size(item, object.size());
+        let (x, y) = float_position((object, size), &page, anchor);
         // The text of a text box is measured line by line (`text_box`). A picture that
         // reaches past an edge shows as much of itself as the document wants, as one along
         // the edges of a cover does.
@@ -1881,13 +1893,13 @@ impl Painting<'_, '_, '_> {
                     .to_owned(),
             );
         }
-        if object.wrap() != Wrap::None && takes_turned_room(object.content(), object.size()) {
+        if object.wrap() != Wrap::None && takes_turned_room(object.content(), size) {
             self.report_room_of_upright_frame();
         }
         let points = self.exclusions.as_ref().map_or(0, |(_, points)| *points);
         match (
             &mut self.exclusions,
-            Exclusion::within(object, (x, y), points),
+            Exclusion::within(object, (size, (x, y)), points),
         ) {
             (_, None) => {}
             (Some((exclusions, points)), Some(exclusion)) => {
@@ -1922,17 +1934,17 @@ impl Painting<'_, '_, '_> {
         if let Some(target) = crate::links::target_of(&self.layout.itemized, item) {
             items.push(DisplayItem::Link {
                 at,
-                width: object.size().width(),
-                height: object.size().height(),
+                width: size.width(),
+                height: size.height(),
                 target,
             });
         }
-        self.content(item, object.content(), (at, object.size()), &mut items);
+        self.content(item, object.content(), (at, size), &mut items);
         self.floats.push(Float {
             behind: object.behind_text(),
             z_order: object.z_order(),
             top: at.y,
-            bottom: Pt(at.y.0 + object.size().height().0),
+            bottom: Pt(at.y.0 + size.height().0),
             items,
         });
     }
@@ -1961,7 +1973,8 @@ impl Painting<'_, '_, '_> {
             x: Pt(x + extent.left().0),
             y: Pt(top + extent.top().0 - raise),
         };
-        self.content(item, object.content(), (at, object.size()), out);
+        let size = self.layout.frame_size(item, object.size());
+        self.content(item, object.content(), (at, size), out);
     }
 
     fn report_room_of_upright_frame(&mut self) {
@@ -1999,10 +2012,15 @@ impl Painting<'_, '_, '_> {
 
     /// Adds to `out` what `text_box`, shown by the object of item `item`, draws in its
     /// frame, whose top left corner is at `at`: its fill, its paragraphs inside its insets
-    /// and where its anchor puts them down the box, and its outline along the frame. Text
-    /// taller than the room inside the insets starts at its top and runs on past the
-    /// frame, as `vertOverflow="overflow"`, the default, has it (ECMA-376 Part 1,
-    /// §21.1.2.1.1; a hypothesis until Word renders `E-textbox-anchor.docx`).
+    /// and where its anchor puts them down the box, and its outline along the frame.
+    ///
+    /// Text taller than the room inside the insets starts at its top and is cut off at the
+    /// bottom inset, whatever its anchor, though the default of `vertOverflow` is `overflow`
+    /// (ECMA-376 Part 1, §21.1.2.1.1): Word's render of `word-rules/E-textbox-anchor.docx`
+    /// shows three of the six lines of a box 48 pt tall, and its PDF holds the text of all
+    /// six (cases 04 to 06). Hypotheses until a Word render: `overflow` written out changes
+    /// nothing, a VML box is cut alike, a line across the inset is cut through, and pictures,
+    /// shading and borders are cut as the text is.
     fn text_box(
         &mut self,
         item: usize,
@@ -2027,7 +2045,10 @@ impl Painting<'_, '_, '_> {
             // `letter-cfpb-validation-notice` and its `-es` twin draw the text of a centred
             // box where this puts it, to a few tenths of a point (#465, #541). Bottom text is
             // a hypothesis.
-            let free = (height - insets.top().0 - insets.bottom().0 - laid.height).max(0.0);
+            let room = height - insets.top().0 - insets.bottom().0;
+            let cut = (laid.fitted.is_none() && laid.height > room + CUTS)
+                .then(|| top + insets.top().0 + room.max(0.0));
+            let free = (room - laid.height).max(0.0);
             let start = top
                 + insets.top().0
                 + match text_box.anchor() {
@@ -2035,6 +2056,18 @@ impl Painting<'_, '_, '_> {
                     TextBoxAnchor::Bottom => free,
                     _ => 0.0,
                 };
+            if let Some(bottom) = cut {
+                // Cut at its bottom only: at the other sides nothing says that Word does.
+                out.push(DisplayItem::PushClip {
+                    at: Point {
+                        x: Pt(left - UNCUT),
+                        y: Pt(top - UNCUT),
+                    },
+                    width: Pt(width + 2.0 * UNCUT),
+                    height: Pt(bottom - top + UNCUT),
+                });
+            }
+            let mut cuts_text = false;
             for (block, inner, offset) in &laid.paragraphs {
                 let Some(Block::Paragraph(paragraph)) = text_box.blocks().get(*block) else {
                     continue;
@@ -2092,12 +2125,39 @@ impl Painting<'_, '_, '_> {
                     out,
                 );
                 painting.paint(lines, origin, out);
+                // The lines that start above the cut, which the page may show.
+                let mut shown = inner.lines.len();
+                if let Some(bottom) = cut {
+                    let mut line_top = origin.y.0;
+                    shown = 0;
+                    for line in &inner.lines {
+                        let line_bottom = line_top + line.advance();
+                        shown += usize::from(line_top < bottom);
+                        cuts_text |= !line.pieces.is_empty() && line_bottom > bottom + CUTS;
+                        line_top = line_bottom;
+                    }
+                }
                 if let Some(page) = self.page {
                     let of = (self.document, paragraph);
-                    let lines = (inner, 0..inner.lines.len());
-                    past_lines(of, lines, origin, (page.width, page.height), self.fonts)
-                        .report(self.fonts, self.location);
+                    past_lines(
+                        of,
+                        (inner, 0..shown),
+                        origin,
+                        (page.width, page.height),
+                        self.fonts,
+                    )
+                    .report(self.fonts, self.location);
                 }
+            }
+            if cut.is_some() {
+                out.push(DisplayItem::PopClip);
+            }
+            if cuts_text {
+                self.fonts.report_once(
+                    ReportKind::Overflow,
+                    self.location,
+                    "text taller than its text box is cut off at the box's bottom inset".to_owned(),
+                );
             }
         }
         if let Some(outline) = text_box.outline() {
@@ -2768,7 +2828,11 @@ mod tests {
                     .with_relative_to(down.0)
                     .with_placement(down.1),
             );
-            float_position(&object, &page(odd), (150.0, (300.0, 320.0), 280.0))
+            float_position(
+                (&object, object.size()),
+                &page(odd),
+                (150.0, (300.0, 320.0), 280.0),
+            )
         };
         let offset = |d: f64| HorizontalPlacement::Offset(Pt(d));
         let down = |d: f64| VerticalPlacement::Offset(Pt(d));
@@ -2956,7 +3020,11 @@ mod tests {
                     .with_right(Pt(right))
                     .with_bottom(Pt(bottom)),
             );
-            float_position(&object, &page, (150.0, (300.0, 320.0), 280.0))
+            float_position(
+                (&object, object.size()),
+                &page,
+                (150.0, (300.0, 320.0), 280.0),
+            )
         };
         let offset = |d: f64| HorizontalPlacement::Offset(Pt(d));
         let down = |d: f64| VerticalPlacement::Offset(Pt(d));

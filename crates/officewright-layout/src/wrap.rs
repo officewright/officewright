@@ -84,7 +84,7 @@ use officewright_core::Pt;
 
 use std::sync::Arc;
 
-use crate::ir::{AnchoredObject, TablePosition, Wrap, WrapSide};
+use crate::ir::{AnchoredObject, Size, TablePosition, Wrap, WrapSide};
 
 /// Lengths closer than this are equal: a line that reaches a band only by rounding does
 /// not meet it.
@@ -259,7 +259,7 @@ impl Exclusion {
     /// What `object` keeps text out of, as [`Exclusion::within`] with any outline.
     #[cfg(test)]
     pub(crate) fn of(object: &AnchoredObject, at: (f64, f64)) -> Option<Self> {
-        Self::within(object, at, MAX_OUTLINE_POINTS)
+        Self::within(object, (object.size(), at), MAX_OUTLINE_POINTS)
     }
 
     /// What `object`, the top left corner of its frame at `at`, keeps text out of: nothing
@@ -275,7 +275,7 @@ impl Exclusion {
     /// width, and the parts of a line beside the band never overlap (`Exclusion::beside`).
     pub(crate) fn within(
         object: &AnchoredObject,
-        (x, y): (f64, f64),
+        (size, (x, y)): (Size, (f64, f64)),
         points: usize,
     ) -> Option<Self> {
         let side = match object.wrap() {
@@ -283,11 +283,10 @@ impl Exclusion {
             Wrap::TopAndBottom => None,
             Wrap::Square | Wrap::Tight | Wrap::Through => Some(object.wrap_side()),
         };
-        let (size, effects, distances) =
-            (object.size(), object.effect_extent(), object.distances());
+        let (effects, distances) = (object.effect_extent(), object.distances());
         let (width, height) = (size.width().0, size.height().0);
         if let Some(outline) =
-            outline(object, (x, y)).filter(|outline| outline.points.len() <= points)
+            outline(object, (size, (x, y))).filter(|outline| outline.points.len() <= points)
         {
             let (left, above, right, below) = outline.distances;
             let (mut top, mut bottom, mut start, mut end) = (
@@ -448,7 +447,10 @@ impl Exclusion {
 /// The outline of `object`, the top left corner of its frame at `at`, that text goes
 /// around: its wrap polygon over its frame, for an object wrapped tight or through whose
 /// polygon has three points at least and [`MAX_OUTLINE_POINTS`] at most.
-pub(crate) fn outline(object: &AnchoredObject, (x, y): (f64, f64)) -> Option<Outline> {
+pub(crate) fn outline(
+    object: &AnchoredObject,
+    (size, (x, y)): (Size, (f64, f64)),
+) -> Option<Outline> {
     let through = match object.wrap() {
         Wrap::Tight => false,
         Wrap::Through => true,
@@ -458,7 +460,7 @@ pub(crate) fn outline(object: &AnchoredObject, (x, y): (f64, f64)) -> Option<Out
     if polygon.len() < 3 || polygon.len() > MAX_OUTLINE_POINTS {
         return None;
     }
-    let (width, height) = (object.size().width().0, object.size().height().0);
+    let (width, height) = (size.width().0, size.height().0);
     let distances = object.distances();
     Some(Outline {
         points: polygon

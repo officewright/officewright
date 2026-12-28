@@ -231,6 +231,47 @@ fn translates_text_boxes_with_their_frame_insets_anchoring_fill_and_outline() {
 }
 
 #[test]
+fn fits_the_frame_of_a_text_box_to_its_text_where_the_document_asks_for_it() {
+    // In DrawingML as an element of `wps:bodyPr` (§21.1.2.1.4), in VML in the style of the
+    // `v:textbox`. A shrunk text (`a:normAutofit`) leaves the frame as it is.
+    let drawing = |fit: &str| {
+        inline(&format!(
+            "<wps:spPr/><wps:txbx><w:txbxContent>{}</w:txbxContent></wps:txbx><wps:bodyPr>{fit}</wps:bodyPr>",
+            p("x")
+        ))
+    };
+    let vml = |style: &str| {
+        pict(&format!(
+            r#"<v:rect style="width:100pt;height:50pt"><v:textbox style="{style}"><w:txbxContent>{}</w:txbxContent></v:textbox></v:rect>"#,
+            p("x")
+        ))
+    };
+    let cases = [
+        (drawing("<a:spAutoFit/>"), true),
+        (drawing("<a:noAutofit/>"), false),
+        (drawing("<a:normAutofit/>"), false),
+        (drawing(""), false),
+        (vml("mso-fit-shape-to-text:t"), true),
+        (vml("mso-fit-shape-to-text:f"), false),
+        (vml(""), false),
+    ];
+    let body: String = cases.iter().map(|(run, _)| run.as_str()).collect();
+    let translation = translate(&open(&format!("<w:p>{body}</w:p>")));
+    assert!(
+        translation.left_out().is_empty(),
+        "{:?}",
+        listed(&translation)
+    );
+    let fitted: Vec<bool> = paragraphs(&translation)[0]
+        .inlines()
+        .iter()
+        .map(|inline| text_box(inline).fitted_to_text())
+        .collect();
+    let expected: Vec<bool> = cases.iter().map(|&(_, fitted)| fitted).collect();
+    assert_eq!(fitted, expected);
+}
+
+#[test]
 fn translates_the_dashes_and_compound_lines_of_a_text_box_s_outline() {
     // A line with these attributes of `a:ln`, and these dashes after its fill.
     let outline = |attributes: &str, dashes: &str| {
@@ -308,8 +349,13 @@ fn lists_what_text_boxes_have_that_the_ir_does_not_hold_once_where_it_is_first_m
     );
     let later_in_chain = inline(r#"<wps:spPr/><wps:linkedTxbx id="1" seq="1"/><wps:bodyPr/>"#);
     let runs = [
-        // Nothing to list: a rectangle, upright, across, of one column.
-        with(r#"<a:xfrm rot="21600000"/><a:prstGeom prst="rect"/><a:effectLst/>"#),
+        // Nothing to list: a rectangle, upright, across, of one column, its text cut off at
+        // its bottom as Word cuts it in every box.
+        inline(&shape(
+            r#"<a:xfrm rot="21600000"/><a:prstGeom prst="rect"/><a:effectLst/>"#,
+            &p("x"),
+            r#"vertOverflow="clip""#,
+        )),
         first_of_chain,
         later_in_chain,
         with(r#"<a:xfrm rot="5400000"/>"#),
@@ -318,7 +364,7 @@ fn lists_what_text_boxes_have_that_the_ir_does_not_hold_once_where_it_is_first_m
         plain(r#"numCol="2""#),
         with(r#"<a:prstGeom prst="roundRect"/>"#),
         with(r#"<a:effectLst><a:outerShdw blurRad="1"/></a:effectLst>"#),
-        plain(r#"vertOverflow="clip""#),
+        plain(r#"vertOverflow="ellipsis""#),
         plain(r#"lIns="-12700""#),
     ];
     // Each feature once, however many boxes have it.
@@ -356,7 +402,7 @@ fn lists_what_text_boxes_have_that_the_ir_does_not_hold_once_where_it_is_first_m
         ),
         (
             9,
-            "text taller than a text box that cuts it off at its bottom (vertOverflow clip or ellipsis) runs on past the box, here and wherever else the document has some",
+            "text taller than a text box that ends it in an ellipsis (vertOverflow ellipsis) is cut off at its bottom without one, here and wherever else the document has some",
         ),
         (
             10,
@@ -562,7 +608,7 @@ fn lists_each_feature_of_a_text_box_the_ir_does_not_hold() {
         (
             "<wps:spPr/>",
             r#"vertOverflow="ellipsis""#,
-            "text taller than a text box that cuts it off at its bottom (vertOverflow clip or ellipsis) runs on past the box, here and wherever else the document has some",
+            "text taller than a text box that ends it in an ellipsis (vertOverflow ellipsis) is cut off at its bottom without one, here and wherever else the document has some",
         ),
     ];
     for (properties, body, message) in cases {

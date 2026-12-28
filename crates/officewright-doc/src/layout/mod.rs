@@ -379,7 +379,7 @@ enum Once {
     TextBoxColumns = 1 << 39,
     TextBoxShape = 1 << 40,
     TextBoxEffects = 1 << 41,
-    TextBoxClip = 1 << 42,
+    TextBoxEllipsis = 1 << 42,
     TextBoxInsets = 1 << 43,
     TextBoxFill = 1 << 44,
     TextBoxPictureFill = 1 << 45,

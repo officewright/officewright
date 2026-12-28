@@ -157,7 +157,8 @@ fn object_bounds(
         return None;
     };
     let extent = object.effect_extent();
-    let size = (object.size().width().0, object.size().height().0);
+    let size = layout.frame_size(item, object.size());
+    let size = (size.width().0, size.height().0);
     let at = (at.0 + extent.left().0, at.1 + extent.top().0);
     let [left, top, right, bottom] = turned(at, size, rotation(object.content()));
     let (across, down) = line_reach(object.content(), size);

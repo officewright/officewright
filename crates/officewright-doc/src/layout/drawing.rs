@@ -356,6 +356,7 @@ impl<'a> Translator<'a> {
                 .with_blocks(blocks)
                 .with_insets(insets)
                 .with_anchor(anchor)
+                .with_fitted_to_text(text_box.grows_to_fit())
                 .with_fill(fill)
                 .with_outline(outline),
         )
@@ -401,9 +402,9 @@ impl<'a> Translator<'a> {
                 "a text box's shadow, reflection, glow, soft edges or 3-D effect (a:effectLst, a:scene3d, a:sp3d, or v:shadow) is not drawn, here and wherever else the document has one",
             ),
             (
-                Once::TextBoxClip,
-                TextBox::clips_overflow,
-                "text taller than a text box that cuts it off at its bottom (vertOverflow clip or ellipsis) runs on past the box, here and wherever else the document has some",
+                Once::TextBoxEllipsis,
+                TextBox::ends_in_ellipsis,
+                "text taller than a text box that ends it in an ellipsis (vertOverflow ellipsis) is cut off at its bottom without one, here and wherever else the document has some",
             ),
         ];
         for (once, has, message) in features {
