@@ -6240,6 +6240,69 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_from_its_character_does_not_take_a_list_label_for_it() {
+        use crate::ir::VerticalReference as Y;
+        use crate::ir::{
+            HorizontalPlacement, HorizontalReference, Indent, Level, LevelTextPart, ListDefinition,
+            ListInstance, ListItem, Suffix, VerticalPlacement,
+        };
+        // A list item whose first piece is the anchor: the picture is where the item's text
+        // starts, past the label "a" (5 pt from the margin at 20 pt, 40 pt before the text's
+        // indent) and its tab, space (2.5 pt) or nothing, as no character of the paragraph
+        // comes before it. After a letter it is at that letter as in any paragraph.
+        for (suffix, text) in [
+            (Suffix::Tab, 60.0),
+            (Suffix::Space, 27.5),
+            (Suffix::Nothing, 25.0),
+        ] {
+            let mut document = Document::default();
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let level = Level::default()
+                .with_text([LevelTextPart::Literal("a".into())])
+                .with_suffix(suffix);
+            let list = document.add_list(ListDefinition::default().with_levels([level]));
+            let instance = document.add_list_instance(ListInstance::new(list));
+            let anchor = anchored_picture(
+                &mut document,
+                (
+                    HorizontalReference::Character,
+                    HorizontalPlacement::Offset(Pt(0.0)),
+                ),
+                (Y::Paragraph, VerticalPlacement::Offset(Pt(0.0))),
+            );
+            let indent = Indent::default()
+                .with_start(Pt(40.0))
+                .with_first_line(Pt(-40.0));
+            let item = |inlines: Vec<Inline>| {
+                Block::from(
+                    Paragraph::new(style)
+                        .with_props(spacing(0.0, 0.0).with_indent(indent))
+                        .with_list(Some(ListItem::new(instance, 0, style)))
+                        .with_inlines(inlines),
+                )
+            };
+            let letter = || Inline::text("A", style);
+            let blocks = vec![
+                item(vec![anchor.clone(), letter()]),
+                item(vec![letter(), anchor, letter()]),
+            ];
+            document.add_section(Section::new(setup()).with_blocks(blocks));
+            let fonts = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&fonts);
+            let laid = paginate(&document, &mut fonts, &mut Shaper::new(), 10).expect("pages");
+            let places: Vec<f64> = picture_places(&laid.pages[0])
+                .into_iter()
+                .map(|place| place.0)
+                .collect();
+            assert_eq!(places, [text, text], "{suffix:?}");
+        }
+    }
+
+    #[test]
     fn many_anchors_on_a_line_take_time_in_proportion() {
         use crate::ir::VerticalReference as Y;
         use crate::ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement};

@@ -401,8 +401,10 @@ pub(crate) fn float_position(
 /// anchor, whatever that character is, as Word's references show it. A letter
 /// (`E-anchor-character-letter` cases 01 to 04, offset 0 and aligned left, centred and
 /// right), a space (case 05, and `E-anchor-column-character` cases 01 to 05) or the second
-/// of two spaces (case 06). An anchor with no character before it on its line is at its
-/// own place (case 07).
+/// of two spaces (case 06). An anchor with no character before it in its paragraph is at its
+/// own place (case 07); that one with none before it on a later line is so too, and that a
+/// list label and its tab or space, which are no text of the paragraph, are no characters
+/// before it, are hypotheses until a Word render.
 ///
 /// An anchor with a line break right after it is at its own place, at the end of the text
 /// before it: Word's reference of `E-vml-anchor-relative` (case 02) counts from the end
@@ -430,12 +432,14 @@ fn anchor_x(
     if before_break.is_some_and(|first| index >= first) {
         return anchor.x.0;
     }
+    let label = itemized.label.map_or(0, |label| label.with_suffix);
     let before = pieces.get(..index).unwrap_or(&[]);
     for (at, piece) in before.iter().enumerate().rev() {
         if let Some((_, anchored)) = previous.filter(|&(previous, _)| previous == at) {
             return anchored;
         }
         match &piece.kind {
+            PieceKind::Text { item, .. } | PieceKind::Tab { item, .. } if *item < label => break,
             PieceKind::Object { height: None, .. } if piece.width.0 == 0.0 => {}
             PieceKind::Text { .. } => {
                 // The glyphs of the last cluster are the character before the anchor.
