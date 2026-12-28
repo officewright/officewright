@@ -1780,6 +1780,18 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 ahead(index.checked_sub(1), start),
                 ahead(index.checked_add(1), end),
             );
+            if let Some(next) = ahead.1 {
+                let down = |row: Option<usize>| row.and_then(|row| self.vertical_border(row, end));
+                let (near, far, side) = if lower {
+                    (down(below), down(above), 1.0)
+                } else {
+                    (down(above), down(below), -1.0)
+                };
+                if let Some((from, to, border)) = step((border, next), (near, far), side) {
+                    let x = self.line_x(end);
+                    border_line(border, (x, middle + from), (x, middle + to), items);
+                }
+            }
             if border.style() != BorderStyle::Double {
                 if !lower {
                     let from = self.reach(start, -1.0, ahead.0, (above, below));
@@ -1895,7 +1907,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                         // On the other side of the double border, that ends here.
                         let single = borders.0.is_some() && borders.1.is_some();
                         match ahead {
-                            Some(ahead) if single && double(Some(ahead)).is_none() => None,
+                            Some(ahead) if double(Some(ahead)).is_none() => None,
                             None if single => Some(width * 1.5),
                             _ => Some(-width / 2.0),
                         }
@@ -1928,6 +1940,21 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 if to > from {
                     let x = self.line_x(*at) + aside;
                     border_line(border, (x, from), (x, to), items);
+                }
+                // The step to the border below, on each side of it.
+                let Some(next) = ahead(next) else {
+                    continue;
+                };
+                let across = |column| self.border_across(row + 1, column);
+                for (near, far, side) in [(left, right, -1.0), (right, left, 1.0)] {
+                    if !single && side * aside < 0.0 {
+                        continue;
+                    }
+                    let borders = (across(near), across(far));
+                    if let Some((from, over, border)) = step((border, next), borders, side) {
+                        let x = self.line_x(*at);
+                        border_line(border, (x + from, to), (x + over, to), items);
+                    }
                 }
             }
         }
@@ -3254,6 +3281,31 @@ fn lines_across(
     })
 }
 
+/// What joins a border and the `next` one straight ahead on their line on the side `side` of
+/// it, -1 or 1, where no border `near` turns off to that side: from where to where, from the
+/// middle of the line, and the narrower of the two, as which it is drawn. A stroke of a double
+/// border and one of a border of one line, or of a double one more than three times as wide,
+/// do not touch, and would leave the cell on that side open between them. Where a border `far`
+/// turns off to the other side, it joins one line and a double border itself.
+fn step<'b>(
+    (border, next): (&'b Border, &'b Border),
+    (near, far): (Option<&Border>, Option<&Border>),
+    side: f64,
+) -> Option<(f64, f64, &'b Border)> {
+    let widths = (double(Some(border)), double(Some(next)));
+    if near.is_some() || (far.is_some() && (widths.0.is_none() || widths.1.is_none())) {
+        return None;
+    }
+    let (from, to) = (
+        side * widths.0.unwrap_or(0.0),
+        side * widths.1.unwrap_or(0.0),
+    );
+    let (width, other) = (border.width().0, next.width().0);
+    let narrow = if width <= other { border } else { next };
+    let apart = (from - to).abs() > (width + other) / 2.0 + EPSILON;
+    apart.then_some((from.min(to), from.max(to), narrow))
+}
+
 /// The width of a stroke of `border`, if it is a double one.
 fn double(border: Option<&Border>) -> Option<f64> {
     border
@@ -3934,7 +3986,7 @@ mod tests {
                 "#....#.#....#",
                 "#....#.#....#",
                 "######.######",
-                "",
+                "#...........#",
                 "######.######",
                 "#....#.#....#",
                 "#....#.#....#",
@@ -4140,9 +4192,10 @@ mod tests {
     #[test]
     fn a_cell_with_borders_all_round_is_closed_whatever_borders_meet_there() {
         // Tables of three rows of three columns whose cells have a border on every side, of
-        // one line or double, 1, 2 or 3 pt wide, the first two columns of some rows one
-        // cell: nothing leads from the middle of a cell out of it but over its borders. In
-        // every other table some cells have no borders of their own, and are not looked at.
+        // one line or double, 1, 2 or 4 pt wide, the first two columns of some rows one
+        // cell, and the third of some two rows: nothing leads from the middle of a cell out
+        // of it but over its borders. In every other table some cells have no borders of
+        // their own, or only two, and are not looked at.
         const SCALE: f64 = 2.0;
         let (document, style) = document(CompatMode::Word2013);
         let mut seed = 0x2545_F491_4F6C_DD1D_u64;
@@ -4152,9 +4205,12 @@ mod tests {
             seed ^= seed << 17;
             seed % count
         };
-        for case in 0..100 {
+        for case in 0..150 {
             let mut middles = Vec::new();
             let mut rows = Vec::new();
+            // The borders of the cell that goes down over the first two rows, if one does.
+            let down = pick(3) == 0;
+            let mut tall = None;
             for row_index in 0..3 {
                 let spans: &[(u16, usize)] = if pick(3) == 0 {
                     &[(2, 0), (1, 2)]
@@ -4169,19 +4225,36 @@ mod tests {
                         } else {
                             BorderStyle::Double
                         };
-                        side(style, 1.0 + pick(3) as f64)
+                        side(style, [1.0, 2.0, 4.0][pick(3) as usize])
                     };
-                    let borders = CellBorders::default()
+                    let mut borders = CellBorders::default()
                         .with_top(one())
                         .with_start(one())
                         .with_bottom(one())
                         .with_end(one());
-                    let bare = case % 2 == 1 && pick(3) == 0;
-                    let one = cell(vec![lines(style, 1, "A")]).with_grid_span(span);
-                    cells.push(if bare { one } else { one.with_borders(borders) });
-                    if !bare {
-                        middles.push((row_index, column, usize::from(span)));
+                    let mut one = cell(vec![lines(style, 1, "A")]).with_grid_span(span);
+                    if down && column == 2 && row_index < 2 {
+                        one = one.with_vertical_merge(if row_index == 0 {
+                            VerticalMerge::Restart
+                        } else {
+                            VerticalMerge::Continue
+                        });
+                        if row_index == 0 {
+                            middles.push((0, column, 1, 2));
+                        }
+                        cells.push(one.with_borders(*tall.get_or_insert(borders)));
+                        continue;
                     }
+                    let none = CellBorders::default();
+                    match if case % 2 == 1 { pick(6) } else { 5 } {
+                        0 => borders = none,
+                        1 => {
+                            borders = none.with_top(borders.top()).with_bottom(borders.bottom());
+                        }
+                        2 => borders = none.with_start(borders.start()).with_end(borders.end()),
+                        _ => middles.push((row_index, column, usize::from(span), 1)),
+                    }
+                    cells.push(one.with_borders(borders));
                 }
                 rows.push(row(cells).with_height(RowHeight::Exact(Pt(30.0))));
             }
@@ -4197,17 +4270,18 @@ mod tests {
                     .and_then(|row| row.get(x))
                     .is_none_or(|&mark| mark != '#')
             };
-            for &(row, column, span) in &middles {
-                // The middle of the cell's first column.
-                let above: f64 = bands[..row].iter().map(|band| band.height.0).sum();
+            for &(row, column, span, count) in &middles {
+                // The middle of the cell's first column in its first row, each 30 pt high with
+                // the line above it.
+                let above = 30.0 * row as f64;
                 let start = (
                     ((columns[column] + 15.0) * SCALE) as usize,
-                    ((above + bands[row].height.0 / 2.0) * SCALE) as usize,
+                    ((above + 21.0) * SCALE) as usize,
                 );
                 assert!(free(start.0, start.1), "{case} {row} {column}");
                 // Its own box, with the borders around it.
-                let sides = (columns[column] - 5.0, columns[column + span] + 5.0);
-                let ends = (above - 5.0, above + bands[row].height.0 + 10.0);
+                let sides = (columns[column] - 7.0, columns[column + span] + 7.0);
+                let ends = (above - 7.0, above + 30.0 * count as f64 + 13.0);
                 let within = |at: usize, (from, to): (f64, f64)| {
                     at > 0 && (from * SCALE..to * SCALE).contains(&(at as f64))
                 };
@@ -4414,6 +4488,62 @@ mod tests {
         };
         assert_eq!(ends(none), [20.0, 20.0]);
         assert_eq!(ends(none.with_bottom(double)), [20.0, 20.0]);
+    }
+
+    #[test]
+    fn a_step_joins_double_borders_whose_strokes_are_apart() {
+        // A double border of 1 pt that goes on as one of 4 pt, 12 pt with its gap, between
+        // rows and between columns: on each side their strokes, 1 and 4 pt from the middle,
+        // are joined once, by a line as wide as the narrower.
+        let (document, style) = document(CompatMode::Word2013);
+        let make = |borders| cell(vec![lines(style, 1, "A")]).with_borders(borders);
+        let none = CellBorders::default();
+        let double = |width| side(BorderStyle::Double, width);
+        let steps = |rows: [Vec<Cell>; 2]| {
+            let rows = rows.map(|cells| row(cells).with_height(RowHeight::Exact(Pt(40.0))));
+            let table = Table::default()
+                .with_grid([Pt(50.0); 2])
+                .with_props(fixed_props())
+                .with_rows(rows);
+            let (columns, bands) = laid(&document, &table, (400.0, &[]));
+            let mut top = 0.0;
+            let mut steps = Vec::new();
+            for band in &bands {
+                for (x, y, to_x, to_y, width) in drawn_lines(band) {
+                    if (to_x - x) + (to_y - y) < 5.0 {
+                        steps.push((
+                            x - columns[1],
+                            top + y,
+                            to_x - columns[1],
+                            top + to_y,
+                            width,
+                        ));
+                    }
+                }
+                top += band.height.0;
+            }
+            steps
+        };
+        let across = [
+            vec![
+                make(none.with_bottom(double(1.0))),
+                make(none.with_bottom(double(4.0))),
+            ],
+            vec![make(none), make(none)],
+        ];
+        // In the room of the line, 40 to 52.
+        assert_eq!(
+            steps(across),
+            [(0.0, 47.0, 0.0, 50.0, 1.0), (0.0, 42.0, 0.0, 45.0, 1.0)]
+        );
+        let down = [
+            vec![make(none.with_end(double(1.0))), make(none)],
+            vec![make(none.with_end(double(4.0))), make(none)],
+        ];
+        assert_eq!(
+            steps(down),
+            [(-4.0, 40.0, -1.0, 40.0, 1.0), (1.0, 40.0, 4.0, 40.0, 1.0)]
+        );
     }
 
     #[test]
