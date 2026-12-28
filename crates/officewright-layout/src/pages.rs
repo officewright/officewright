@@ -22,7 +22,7 @@ use crate::ir::{
     SectionStart, Table, VerticalReference, Wrap,
 };
 use crate::itemize::{self, FieldValues, Item};
-use crate::lines::{LineEnd, PieceKind, inline_at};
+use crate::lines::{Line, LineEnd, PieceKind, inline_at};
 use crate::lists::{Counters, Label};
 use crate::notes::NoteNumbers;
 use crate::paragraph::{self, ParagraphLayout};
@@ -197,8 +197,9 @@ pub(crate) fn report_list_formats(counters: &Counters, fonts: &mut Fonts<'_>) {
             ReportKind::ValueClamped,
             location,
             format!(
-                "list labels, and the templates they are written from, longer than {} \
-                 characters are cut there",
+                "list labels longer than {} characters are cut to that length, and the templates \
+                 they are written from are read up to {} characters",
+                crate::lists::MAX_SHOWN_CHARS,
                 crate::lists::MAX_LABEL_CHARS
             ),
         );
@@ -376,7 +377,7 @@ fn report_note_numbers(notes: &NoteNumbers, fonts: &mut Fonts<'_>) {
     let departures = [
         (
             notes.departures.unsupported,
-            "numbers in a format the layout does not write are written as decimal",
+            "note numbers in a format the layout does not write are written as decimal",
         ),
         (
             notes.departures.unrepresentable,
@@ -433,7 +434,6 @@ fn paginate_wrapping<S: PageSink>(
 ) -> Result<Laid<S>> {
     let flow = flow(document, fonts)?;
     let mut notes = Arc::new(NoteNumbers::new(document));
-    report_note_numbers(&notes, fonts);
     // `NUMPAGES` and `SECTIONPAGES` depend on the layout they are part of: each pass lays
     // out with the counts the one before found, until they agree.
     let counted = counts_pages(document);
@@ -441,8 +441,15 @@ fn paginate_wrapping<S: PageSink>(
         pages: 1,
         sections: vec![1; document.sections().len()],
     };
+    // Only the last pass's pages are kept, and only what it reports: each pass reports
+    // from what the report held before the first (#607).
+    let before = fonts.mark();
     let mut pass = 1;
     loop {
+        if pass > 1 {
+            fonts.rewind(&before);
+        }
+        report_note_numbers(&notes, fonts);
         let mut pager = Pager {
             document,
             fonts: &mut *fonts,
@@ -477,7 +484,7 @@ fn paginate_wrapping<S: PageSink>(
             footnotes: Vec::new(),
             placed: HashSet::new(),
             note_layouts: HashMap::new(),
-            specials: HashMap::new(),
+            specials: Specials::new(document),
             pending: Vec::new(),
             noted: Vec::new(),
         };
@@ -554,17 +561,21 @@ struct Totals {
 
 impl Totals {
     /// The counts of a document of `pages` pages, `by_section` of them in each section of
-    /// `document`: all of them, but one less when the first section has a title page and
-    /// numbers its pages from 0 (MS-OI29500 2.1.489 a). A section counts the page it starts
+    /// `document`: all of them, but one less when the first section has a title page numbered
+    /// 0 (MS-OI29500 2.1.489 a; an odd start raises that number to 1, and the title page then
+    /// counts, a hypothesis like the raise itself). A section counts the page it starts
     /// on when it is continuous, as the section before does (Word's render of
     /// `E-section-continuous-title.docx`; that a section whose first text goes on to the
-    /// next page starts there is a hypothesis, see `add_page`), and the blank page of its
-    /// odd or even start, a hypothesis until Word shows it (#298).
+    /// next page starts there is a hypothesis, see `add_page`). The blank page of an odd or
+    /// even start counts in the pages of the document but in no section's (Word's render
+    /// of `E-section-restart-parity.docx`).
     fn of(pages: usize, by_section: &[u32], document: &Document) -> Self {
         let count = |section: usize| by_section.get(section).copied().unwrap_or(0);
         let all = u32::try_from(pages).unwrap_or(u32::MAX);
         let less = document.sections().first().is_some_and(|section| {
-            section.title_page() && section.page_numbering().start() == Some(0)
+            section.title_page()
+                && section.page_numbering().start() == Some(0)
+                && section.start() != SectionStart::OddPage
         });
         Self {
             pages: all.saturating_sub(u32::from(less)),
@@ -611,7 +622,12 @@ fn drawn(item: &DisplayItem) -> usize {
             .iter()
             .map(|cluster| cluster.glyphs.len().max(cluster.text.chars().count()))
             .fold(1, usize::saturating_add),
-        DisplayItem::Leader(leader) => leader.most().saturating_add(1),
+        // Its dots, and a space on each side of them, each a run of one glyph.
+        DisplayItem::Leader(leader) => {
+            leader
+                .most()
+                .saturating_add(if leader.space.is_some() { 5 } else { 1 })
+        }
         _ => 1,
     }
 }
@@ -957,7 +973,8 @@ struct Repeats {
 }
 
 /// Header rows laid out: each band, the height of all with the border below the last,
-/// and what drawing them costs by [`drawn`].
+/// and what drawing them costs by [`drawn`], with the line below them
+/// ([`Prepared::header_line_cells`]).
 struct LaidHeader {
     bands: Vec<Drawn>,
     height: f64,
@@ -1132,14 +1149,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     break;
                 };
                 if self.start_section(next, section, pending_break)? {
-                    // Word 2013 and later keep the space above the first paragraph of a
-                    // section that starts a page (`E-space-before-top.docx`, mode 15);
-                    // Word 2010 drops it, as at the top of any other page
-                    // (contract-ec-data-processing-clauses-el, mode 14: the first
-                    // paragraph after its cover's next-page section break sits at the
-                    // top margin). Modes 11 and 12 as mode 14: a hypothesis until Word
-                    // renders them.
-                    kept_top = self.document.settings().compat_mode() >= CompatMode::Word2013;
+                    // The first paragraph of a section that starts a page keeps its space
+                    // above there (`E-space-before-top.docx`, `-11`, `-12` and `-14`), before
+                    // Word 2013 less the space below the paragraph before it
+                    // (`paragraph::space_at_page_start`).
+                    kept_top = true;
                     broke_page = true;
                     pending_break = false;
                 }
@@ -1307,11 +1321,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 None => break,
             };
             // Before Word 2013, a paragraph whose page break before starts a new page keeps
-            // its space above there; Word 2013 and later drop it, as at the top of any other
-            // page (`E-table-vmerge-heights-14.docx`, mode 14, against `-heights.docx`, mode
-            // 15: pages 2 and 3, each after a table, #714). Modes 11 and 12 as mode 14, and a
-            // page break before that makes no new page (at a section's start, or after a page
-            // break) dropping the space as before: hypotheses until Word renders them.
+            // its space above there, less the space below the paragraph before it
+            // (`paragraph::space_at_page_start`); Word 2013 and later drop it, as at the top
+            // of any other page (`E-space-before-top.docx` case 3 against `-11`, `-12` and
+            // `-14`; `E-table-vmerge-heights.docx` against `-14`, #714). That a page break
+            // before after a page break, which makes no new page, drops the space in every
+            // mode is a hypothesis until a Word render.
             let break_kept =
                 break_before_made && self.document.settings().compat_mode() < CompatMode::Word2013;
             let keeps_space = (kept_top || index == 0 || break_kept) && !moved_on;
@@ -1625,22 +1640,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // An odd or even start whose first page would have a number of the wrong parity
         // raises the number by one. The skipped number becomes a blank page only when the
         // section continues the numbering of the one before; the first section, and one
-        // that starts its numbering again, start on the next page, numbered one more
-        // (Word's renders of `E-section-odd.docx` and `E-section-odd-first.docx`, #301).
-        // Numbering that starts again at 0 is laid out as before those renders until Word
-        // shows it (#298): its number is not raised, and after the first section the
-        // skipped number is a blank page.
-        let raises = section
-            .page_numbering()
-            .start()
-            .is_some_and(|start| start > 0);
+        // that starts its numbering again, at 0 too, start on the next page, numbered one
+        // more (Word's renders of `E-section-odd.docx`, `E-section-odd-first.docx` and
+        // `E-section-restart-parity.docx`; that a first section numbered from 0 does so is
+        // a hypothesis).
+        let restarts = section.page_numbering().start().is_some();
         let wrong_parity = match section.start() {
             SectionStart::OddPage => self.next_number % 2 == 0,
             SectionStart::EvenPage => self.next_number % 2 == 1,
             _ => false,
         };
         let Some(current) = self.pages.last() else {
-            if wrong_parity && (raises || section.page_numbering().start().is_none()) {
+            if wrong_parity {
                 self.next_number = self.next_number.saturating_add(1);
             }
             self.new_page(index, section.page())?;
@@ -1667,7 +1678,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             }
             SectionStart::EvenPage | SectionStart::OddPage => {
                 if wrong_parity {
-                    if raises {
+                    if restarts {
                         self.next_number = self.next_number.saturating_add(1);
                     } else {
                         self.add_page(index, section.page(), true)?;
@@ -1749,9 +1760,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // hypothesis, see `footnotes`).
             let bare = empty && !self.holds_continued_notes();
             // Space above: between this paragraph and the one above it on the page, or
-            // its own below a table; at the top of a page only at the start of the
-            // document, or of a section in mode 15 (`keeps_space`). Word's render of
-            // `E-space-before-top.docx`: dropped after flowing and after page breaks alike.
+            // its own below a table; at the top of a page only at the start of the document
+            // or of a section, or after a page break before in modes before 15
+            // (`keeps_space`). Word's renders of `E-space-before-top.docx` in each mode:
+            // dropped after flowing and after page breaks alike.
             // The space above a paragraph that begins with a page or column break goes with its
             // text, to the top of the next page: from Word 2013 on it is dropped there, as after
             // any page break, and before it is kept, as that of a paragraph with a page break
@@ -1759,7 +1771,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // mode 15, whose heading with 24 pt above it leaves its break on a page with 26.5 pt
             // to go and starts the next at its top; `business/report-hhs-usability-test-plan` and
             // `-report`, mode 12, whose headings are 4 and 10 pt below it (#791). Modes 11 and 14
-            // as mode 12: a hypothesis until a Word render.
+            // as mode 12: a hypothesis until a Word render. It is kept whole, whatever the space
+            // below the paragraph before the break, which comes off that of a page break before
+            // (#804): a hypothesis too.
             let at_text = beside_text(layout, first);
             let gap = if at_text.is_some_and(Ordering::is_le) {
                 let above = self.above.filter(|_| !empty);
@@ -1781,8 +1795,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     Some(above) => paragraph::space_between(self.document, above.props(), props).0,
                     None => paragraph::space_before(self.document, props).0,
                 }
+            } else if keeps_space && index == 0 {
+                paragraph::first_space_before(self.document, props).0
             } else if keeps_space {
-                paragraph::space_before(self.document, props).0
+                let above = index.checked_sub(1).and_then(|i| flow.get(i));
+                let above = above.and_then(Flowed::paragraph).map(Paragraph::props);
+                paragraph::space_at_page_start(self.document, above, props).0
             } else {
                 0.0
             };
@@ -1896,10 +1914,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         .filter(|line| {
                             // The bottom of its glyphs: the room below the text of a line of
                             // multiple spacing, or the box of a line of exact spacing, may pass
-                            // the edge while all its text is on the page. A line's descent is
-                            // never below its baseline, so a line whose every run is raised
-                            // is measured down to its baseline, lower than its glyphs (#676).
-                            let text_bottom = top + line.above.0 + line.baseline.0 + line.descent.0;
+                            // the edge while all its text is on the page; raised text, and
+                            // superscripts, end above the line's descent (#676).
+                            let text_bottom =
+                                top + line.above.0 + line.baseline.0 + line.glyph_descent.0;
                             line.above.0 > EPSILON
                                 && text_bottom > section.size().height().0 + EPSILON
                         })
@@ -2020,8 +2038,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// from `limit` on, if any, after line `first`, or with `first_too` in line `first` too
     /// (see `Pager::place`). Its lines before
     /// `first` stay as they are. A layout whose lines from `first` on meet none of them, and
-    /// went around none where they were placed before, stays as it is: a document without
-    /// floating objects that text wraps around is laid out as without this.
+    /// went around none or met none past their end (`Line::objects`) where they were placed
+    /// before, stays as it is: a document without floating objects that text wraps around
+    /// is laid out as without this.
     ///
     /// An object positioned from its line, or across from its character, is not where
     /// its paragraph's lines are yet: it is taken to be at the paragraph's first line, at
@@ -2056,8 +2075,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let page_box = page_box(&setup, page.number);
         let height = layout.lines.get(first).map_or(0.0, |line| line.height.0);
         let mut guessed = false;
-        // Past the most a page wraps around, the paragraph's own objects are left out.
-        let mut left_out = false;
+        // Past the most a page wraps around, the paragraph's own objects are left out. That is
+        // reported where the page takes their lines (`put`), not here: lines this lays out
+        // again may go on to later pages with their objects (#654).
         for (index, line) in layout.lines.iter().enumerate().skip(first) {
             // The lines from the one that starts at `limit` on hold no object to go around.
             let after = index > first || first_too;
@@ -2084,27 +2104,25 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 // where the page draws the object (`Painting::paint_with_space_before`).
                 let anchor = (body.left.0, (top - space, top + height), top - space);
                 let at = display::float_position(object, &page_box, anchor);
-                if let Some(exclusion) = Exclusion::within(object, at, points) {
-                    if exclusions.len() < MAX_EXCLUSIONS {
+                if exclusions.len() < MAX_EXCLUSIONS {
+                    if let Some(exclusion) = Exclusion::within(object, at, points) {
                         points = points.saturating_sub(exclusion.outline_points());
                         exclusions.push(exclusion);
-                    } else {
-                        left_out = true;
                     }
                 }
             }
         }
         // Whether the lines from `first` on, as they are, meet an object, or went around one
-        // where they were laid out before: those that can be on the page, up to a page or
-        // column break, and the first that cannot, which a gap or a room from where it was
-        // laid out before may keep off the page only until it is laid out again for it. The
-        // lines after it are measured where they go.
+        // or met one past their end where they were laid out before: those that can be on
+        // the page, up to a page or column break, and the first that cannot, which a gap or
+        // a room from where it was laid out before may keep off the page only until it is
+        // laid out again for it. The lines after it are measured where they go.
         let mut y = top;
         let mut stale = false;
         let mut meets = false;
         for line in layout.lines.iter().skip(first) {
             count_walked();
-            stale |= line.above.0 != 0.0 || !line.parts.is_empty();
+            stale |= line.above.0 != 0.0 || !line.parts.is_empty() || !line.objects.is_empty();
             let line_top = y + line.above.0;
             if line_top >= body.bottom.0 - EPSILON && y > top {
                 break;
@@ -2120,11 +2138,17 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         if !meets && !stale {
             return;
         }
-        if left_out {
-            self.report_exclusions_left_out(&flowed.location);
-        }
         let cost = paragraph_cost(self.document, paragraph, true);
         if cost > self.wrap_budget {
+            // A first line that keeps, from where it was laid out before, room above it that
+            // would put its glyphs past the page's bottom edge, starts at the page's top
+            // instead, over or under the objects, so that its text is on the page (#667).
+            if let Some(line) = layout.lines.get_mut(first) {
+                let text_bottom = top + line.above.0 + line.baseline.0 + line.glyph_descent.0;
+                if line.above.0 > EPSILON && text_bottom > setup.size().height().0 + EPSILON {
+                    line.above = Pt(0.0);
+                }
+            }
             self.fonts.report_once(
                 ReportKind::Overflow,
                 &flowed.location,
@@ -2148,12 +2172,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
         }
         let around = Around {
-            kept: layout
-                .lines
-                .iter()
-                .take(first)
-                .map(|line| (line.above, line.rooms()))
-                .collect(),
+            kept: layout.lines.iter().take(first).map(Line::kept).collect(),
             exclusions: &exclusions,
             origin: (body.left.0, top),
             estimate: height,
@@ -2247,6 +2266,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let setup = section.map_or_else(PageSetup::default, |section| *section.page());
             page_box(&setup, page.number)
         });
+        if let Some(page) = page {
+            let placed = layout.lines.get(lines.clone()).unwrap_or(&[]);
+            report_glyphs_past_edge(self.fonts, &flowed.location, placed, (top, page.height));
+        }
         // Bar tabs run through the paragraph's own space before and after, as far as the page
         // lays them out: above, within the gap its lines are placed under, which is none for
         // those that go on after a page; below, within the body, after its last line; neither
@@ -2358,6 +2381,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .to_owned(),
             );
         }
+        // The objects of the lines the page takes past the most it wraps around, which the
+        // lines laid out around its objects (`wrap`) left out too: text runs over or under
+        // them.
         let room = self.pages.last().map_or(0, |page| {
             MAX_EXCLUSIONS.saturating_sub(page.exclusions.len())
         });
@@ -2512,6 +2538,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     };
                     laid.get_or_insert_with(|| prepared.lay_out(band, &mut context))
                 };
+                let above = if closing.is_some() {
+                    band.checked_sub(1)
+                } else {
+                    header.checked_sub(1).filter(|_| repeated)
+                };
+                prepared.put_under(current, above.and_then(|above| prepared.last_row(above)));
                 // The footnotes its cells reference take room from the piece.
                 let mut piece_room = room;
                 if cell_notes {
@@ -2667,7 +2699,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .iter()
             .flat_map(|band| &band.items)
             .map(drawn)
-            .fold(0, usize::saturating_add);
+            .fold(prepared.header_line_cells(), usize::saturating_add);
         repeats.laid = Some(LaidHeader {
             bands,
             height,
@@ -2708,6 +2740,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             repeats.too_tall = true;
             return Ok(false);
         }
+        // Past what table rows may draw again, the row is not measured under them either.
+        if repeats
+            .laid
+            .as_ref()
+            .is_some_and(|laid| laid.drawn > self.table_budget)
+        {
+            self.table_budget = 0;
+            self.report_header_rows_left_out();
+            return Ok(false);
+        }
         let values = self.field_values(section);
         let mut measured = tables::Measured::new();
         let mut context = Context {
@@ -2723,14 +2765,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // that stays on one page, and fits a page alone, is kept whole: below the header
         // rows, or on the page without them (a hypothesis until a Word render).
         let above = height - prepared.header_below();
-        let whole = (prepared.cant_split(band) && !next.started())
-            .then(|| prepared.whole_height(next))
-            .filter(|&whole| whole <= room);
-        let least = match whole {
-            Some(whole) => whole,
-            None => prepared.least(next),
+        prepared.put_under(next, None);
+        let whole =
+            prepared.cant_split(band) && !next.started() && prepared.whole_height(next) <= room;
+        prepared.put_under(next, prepared.last_row(header - 1));
+        let least = if whole {
+            prepared.whole_height(next)
+        } else {
+            prepared.least(next)
         };
         if above + least > room {
+            // The line below the header rows was found through their cells all the same.
+            self.table_budget = self
+                .table_budget
+                .saturating_sub(prepared.header_line_cells());
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
                 prepared.location(),
@@ -2741,7 +2789,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok(false);
         }
         let Some(bands) = self.copy_header(repeats) else {
-            self.report_header_rows_left_out();
             return Ok(false);
         };
         if repeats.page_field {
@@ -2764,11 +2811,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// still draw again; `None` past it.
     fn copy_header(&mut self, repeats: &Repeats) -> Option<Vec<Drawn>> {
         let laid = repeats.laid.as_ref()?;
-        if laid.drawn > self.table_budget {
-            self.table_budget = 0;
-            return None;
-        }
-        self.table_budget -= laid.drawn;
+        self.table_budget = self.table_budget.checked_sub(laid.drawn)?;
         self.headers_copied += 1;
         Some(laid.bands.clone())
     }
@@ -3050,14 +3093,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         for mut page in pages {
             // A page counts for its own section, and for every continuous one that starts
             // on it: Word's render of `E-section-continuous-title.docx` counts the page a
-            // continuous section starts on in that section's SECTIONPAGES as well.
+            // continuous section starts on in that section's SECTIONPAGES as well. A blank
+            // page before an odd or even start counts for none
+            // (`E-section-restart-parity.docx`).
             let last = self.last_section(&page);
-            for taken in self
-                .taken_by_section
-                .get_mut(page.section..=last)
-                .unwrap_or_default()
-            {
-                *taken = taken.saturating_add(1);
+            if !page.blank {
+                for taken in self
+                    .taken_by_section
+                    .get_mut(page.section..=last)
+                    .unwrap_or_default()
+                {
+                    *taken = taken.saturating_add(1);
+                }
             }
             self.taken += 1;
             // Its footnotes, now that nothing can add to them; their layouts are not needed
@@ -3550,8 +3597,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             (top_border, bottom_border, joined),
                             items,
                         );
-                        painting.paint_with_space_before(lines, at, space, items);
+                        painting.paint_with_space_before(lines.clone(), at, space, items);
                         anchored = painting.floats;
+                        let drawn = layout.lines.get(lines).unwrap_or(&[]);
+                        report_glyphs_past_edge(
+                            self.fonts,
+                            &part.location,
+                            drawn,
+                            (at.y.0, page.height),
+                        );
                     }
                     (FramePart::Table(drawn, ends), _) => {
                         // The bands of a table the cut crosses, closed by the line below the
@@ -3903,13 +3957,13 @@ fn line_from(layout: &ParagraphLayout, from: usize, item: usize) -> usize {
     layout.lines.len()
 }
 
-/// Whether `line` starts at item `item` or after it, so that every floating object in it
-/// and after it has an item from `item` on.
 /// The outline points a page with `exclusions` has left of [`MAX_PAGE_OUTLINE_POINTS`].
 fn outline_points_left(exclusions: &[Exclusion]) -> usize {
     MAX_PAGE_OUTLINE_POINTS.saturating_sub(exclusions.iter().map(Exclusion::outline_points).sum())
 }
 
+/// Whether `line` starts at item `item` or after it, so that every floating object in it
+/// and after it has an item from `item` on.
 fn starts_from(line: &crate::lines::Line, item: usize) -> bool {
     line.pieces
         .first()
@@ -3989,6 +4043,53 @@ fn fitting(lines: &[crate::lines::Line], first: usize, top: f64, bottom: f64) ->
         }
     }
     (count, false)
+}
+
+/// Reports, once, a line of `lines`, the first with its top at `top`, whose glyphs reach
+/// below `edge`, the bottom edge of its page, where no page shows them: the layout keeps
+/// such a line where it is until a Word render shows what Word does with it (#677). The
+/// lowest glyph of a line is its room above, its baseline and the depth of its glyphs
+/// (`Line::glyph_descent`) below its top, so a line counts even where its box ends within
+/// the body, as one of exact spacing whose text is lowered does. Lines that draw nothing,
+/// such as that of an empty paragraph, whose depth is its mark's, or of one that only
+/// anchors a floating object, which is drawn at a place of its own, are not measured.
+///
+/// The body's lines are measured (`Pager::put`), and those of the paragraphs of headers,
+/// footers and notes (`Pager::paint_frame`, `Pager::paint_note`); not yet those of table
+/// cells and text boxes, which are drawn from the top of their row or box, where the page
+/// is not known.
+fn report_glyphs_past_edge(
+    fonts: &mut Fonts<'_>,
+    location: &Location,
+    lines: &[crate::lines::Line],
+    (top, edge): (f64, f64),
+) {
+    let mut line_top = top;
+    let past = lines.iter().any(|line| {
+        let glyphs_bottom = line_top + line.above.0 + line.baseline.0 + line.glyph_descent.0;
+        line_top += line.advance();
+        let draws = line.pieces.iter().any(|piece| {
+            matches!(
+                piece.kind,
+                PieceKind::Text { .. }
+                    | PieceKind::Hyphen { .. }
+                    | PieceKind::Object {
+                        height: Some(_),
+                        ..
+                    }
+            )
+        });
+        draws && glyphs_bottom > edge + EPSILON
+    });
+    if past {
+        fonts.report_once(
+            ReportKind::Overflow,
+            location,
+            "a line's text or picture is drawn past the bottom edge of its page, where no page \
+             shows it"
+                .to_owned(),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5257,6 +5358,571 @@ mod tests {
     }
 
     #[test]
+    fn the_borders_below_repeated_header_rows_are_those_below_the_header_rows() {
+        // Double borders below a header row, all round the cells or only round the table:
+        // on page 2 they meet the borders of the header row repeated above them as on page 1
+        // they meet those of the header row, also where only the header row's cells have them,
+        // and at the top of a page without header rows they are the frame of what the page
+        // shows.
+        use crate::ir::{Border, BorderSide, BorderStyle, CellBorders, TableBorders};
+        let side =
+            |style| BorderSide::Line(Border::default().with_style(style).with_width(Pt(1.0)));
+        let (single, double) = (side(BorderStyle::Single), side(BorderStyle::Double));
+        let borders = |lines: &Page, below: f64| -> Vec<[f64; 4]> {
+            let mut lines: Vec<_> = lines
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Line(line) => {
+                        Some([line.from.x.0, line.from.y.0, line.to.x.0, line.to.y.0])
+                    }
+                    _ => None,
+                })
+                .filter(|[_, _, _, to]| *to < below)
+                .collect();
+            lines.sort_by(|a, b| a.partial_cmp(b).expect("numbers"));
+            lines
+        };
+        for (inside, own) in [(single, false), (double, false), (single, true)] {
+            let on_pages = |header: bool| {
+                let document = document(|style| {
+                    let framed = CellBorders::default()
+                        .with_top(double)
+                        .with_start(double)
+                        .with_bottom(double)
+                        .with_end(double);
+                    let row = |header| {
+                        let row = row_of(style, &[1, 1], false).with_header(header);
+                        let cells = row.cells().iter().map(|cell| {
+                            let borders = if own && header {
+                                framed
+                            } else {
+                                CellBorders::default()
+                            };
+                            cell.clone().with_borders(borders)
+                        });
+                        let cells: Vec<_> = cells.collect();
+                        row.with_cells(cells)
+                    };
+                    let rows = (0..12).map(|index| row(header && index == 0)).collect();
+                    let table = table_with(rows, 0.0);
+                    let outside = if own { single } else { double };
+                    let props = table.props().clone().with_borders(
+                        TableBorders::default()
+                            .with_top(outside)
+                            .with_start(outside)
+                            .with_bottom(outside)
+                            .with_end(outside)
+                            .with_inside_horizontal(inside)
+                            .with_inside_vertical(inside),
+                    );
+                    one_section(vec![table.with_props(props).into()])
+                });
+                laid(&document, 100).0.expect("pages").pages
+            };
+            // The header row and the row after it, on each page.
+            let pages = on_pages(true);
+            let first = borders(&pages[0], 60.0);
+            assert!(first.len() > 6, "{first:?}");
+            assert_eq!(borders(&pages[1], 60.0), first);
+            // Without header rows double borders at the top of page 2 are the frame's at the
+            // top of page 1.
+            if inside == double {
+                let pages = on_pages(false);
+                let first = borders(&pages[0], 60.0);
+                assert!(first.len() > 6, "{first:?}");
+                assert_eq!(borders(&pages[1], 60.0), first);
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_under_repeated_header_rows_is_the_page_under_the_header_rows() {
+        // A header row with a border below it 9 pt thick over shaded rows with none between
+        // them: page 2, with the header row repeated, is page 1 again before Word 2013,
+        // borders, shading, text and all, for rows of a line, whether pages may cut them or
+        // not, and for one row of many lines that two pages cut. So it is where every line of
+        // the rows has a footnote, but for the notes' numbers.
+        use crate::ir::{
+            Border, BorderSide, BorderStyle, CellBorders, ColorValue, NotePosition, Shading,
+        };
+        let below = Border::default()
+            .with_style(BorderStyle::Double)
+            .with_width(Pt(3.0));
+        let grey = ColorValue::Rgb(officewright_core::Color::rgb(200, 200, 200));
+        let shaded = |blocks: Vec<Block>| {
+            Cell::default()
+                .with_shading(Some(Shading::default().with_fill(grey)))
+                .with_blocks(blocks)
+        };
+        for (rows, count, whole) in [(30, 1, false), (30, 1, true), (1, 30, false)] {
+            for noted in [false, true] {
+                let document = with_notes_in(
+                    CompatMode::Word2010,
+                    setup(),
+                    NotePosition::PageBottom,
+                    Inline::separator,
+                    |document, style, mark| {
+                        // With notes, the room left on each page takes no line more.
+                        let after = if noted { 14.0 } else { 0.0 };
+                        let header = shaded(vec![lines(style, 1, spacing(0.0, after))])
+                            .with_borders(
+                                CellBorders::default().with_bottom(BorderSide::Line(below)),
+                            );
+                        let mut all = vec![Row::default().with_header(true).with_cells([header])];
+                        for _ in 0..rows {
+                            let line = |_| {
+                                let note = noted.then(|| {
+                                    footnote(document, (style, mark), 1, spacing(0.0, 0.0))
+                                });
+                                referencing(style, (0, 0), note.as_slice(), spacing(0.0, 0.0))
+                            };
+                            let text = (0..count).map(line).collect();
+                            all.push(
+                                Row::default()
+                                    .with_cant_split(whole)
+                                    .with_cells([shaded(text)]),
+                            );
+                        }
+                        vec![table_with(all, 0.0).into()]
+                    },
+                );
+                let pages = laid(&document, 100).0.expect("pages").pages;
+                assert!(pages.len() > 2, "{rows} {count} {noted}");
+                let drawn = |page: &Page| -> Vec<String> {
+                    let of = |item: &DisplayItem| match item {
+                        DisplayItem::Glyphs(run) if noted => format!("text at {:?}", run.origin),
+                        item => format!("{item:?}"),
+                    };
+                    page.items.iter().map(of).collect()
+                };
+                assert_eq!(drawn(&pages[1]), drawn(&pages[0]), "{rows} {count} {noted}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_word_2013_the_line_below_repeated_header_rows_takes_the_room_of_the_row_s_own() {
+        // Word's renders of `E-table-style-header-rows-3-on`, `-off` and `-14`: on page 2 the
+        // line of 3 pt below the header rows stands under them again, but in mode 15 the row
+        // after them starts where it would below a line of its own, here of 1 pt, and before
+        // it where it does on page 1.
+        use crate::ir::{Border, BorderSide, CellBorders};
+        let drawn = |mode: CompatMode| {
+            let document = with_notes_in(
+                mode,
+                setup(),
+                crate::ir::NotePosition::PageBottom,
+                Inline::separator,
+                |_, style, _| {
+                    let thick = BorderSide::Line(Border::default().with_width(Pt(3.0)));
+                    let header = Cell::default()
+                        .with_borders(CellBorders::default().with_bottom(thick))
+                        .with_blocks([lines(style, 1, spacing(0.0, 0.0))]);
+                    let mut rows = vec![Row::default().with_header(true).with_cells([header])];
+                    rows.extend((0..12).map(|_| row_of(style, &[1], false)));
+                    vec![table_with(rows, 1.0).into()]
+                },
+            );
+            let pages = laid(&document, 10).0.expect("pages").pages;
+            // The baselines of the first three rows, and the lines across between them.
+            [0, 1].map(|page: usize| {
+                let mut texts = Vec::new();
+                let mut across = Vec::new();
+                for item in &pages[page].items {
+                    match item {
+                        DisplayItem::Glyphs(run) => texts.push(run.origin.y.0),
+                        DisplayItem::Line(line) if line.from.y == line.to.y => {
+                            across.push((line.from.y.0, line.width.0));
+                        }
+                        _ => {}
+                    }
+                }
+                texts.truncate(3);
+                across.truncate(3);
+                (texts, across)
+            })
+        };
+        // From the body's top at 20: a line of 1 pt, a row of 20, the line of 3 pt, ...
+        let first = (
+            vec![37.0, 60.0, 81.0],
+            vec![(20.5, 1.0), (42.5, 3.0), (64.5, 1.0)],
+        );
+        assert_eq!(drawn(CompatMode::Word2010), [first.clone(), first.clone()]);
+        let second = (
+            vec![37.0, 58.0, 79.0],
+            vec![(20.5, 1.0), (42.5, 3.0), (62.5, 1.0)],
+        );
+        assert_eq!(drawn(CompatMode::Word2013), [first, second]);
+    }
+
+    /// The lines across at the top of page 2 of a table of one column in `mode`, each with its
+    /// middle and width: a header row over `row(index)` for 12 rows, `below` the header row's
+    /// bottom border.
+    fn lines_under_repeated_header(
+        mode: CompatMode,
+        below: crate::ir::BorderSide,
+        row: impl Fn(RunStyleId, usize) -> Row,
+    ) -> Vec<(f64, f64)> {
+        use crate::ir::CellBorders;
+        let document = with_notes_in(
+            mode,
+            setup(),
+            crate::ir::NotePosition::PageBottom,
+            Inline::separator,
+            |_, style, _| {
+                let header = Cell::default()
+                    .with_borders(CellBorders::default().with_bottom(below))
+                    .with_blocks([lines(style, 1, spacing(0.0, 0.0))]);
+                let mut rows = vec![Row::default().with_header(true).with_cells([header])];
+                rows.extend((0..12).map(|index| row(style, index)));
+                vec![table_with(rows, 0.0).into()]
+            },
+        );
+        let pages = laid(&document, 10).0.expect("pages").pages;
+        let across = pages[1].items.iter().filter_map(|item| match item {
+            DisplayItem::Line(line) if line.from.y == line.to.y => {
+                Some((line.from.y.0, line.width.0))
+            }
+            _ => None,
+        });
+        across.collect()
+    }
+
+    #[test]
+    fn a_row_keeps_its_own_border_under_repeated_header_rows_that_have_none() {
+        // Rows with a line of 1 pt above them, but for the first after the header row: below
+        // the header row, which has no border, page 1 shows no line, but page 2 the one of the
+        // row there. Of two lines the thicker stands there, as between any two rows.
+        use crate::ir::{Border, BorderSide, CellBorders};
+        let line = |width| BorderSide::Line(Border::default().with_width(Pt(width)));
+        let row =
+            |style, index| {
+                let borders = if index == 0 {
+                    CellBorders::default()
+                } else {
+                    CellBorders::default().with_top(line(1.0))
+                };
+                Row::default().with_cells([Cell::default()
+                    .with_borders(borders)
+                    .with_blocks([lines(style, 1, spacing(0.0, 0.0))])])
+            };
+        for mode in [CompatMode::Word2010, CompatMode::Word2013] {
+            for (below, width) in [
+                (BorderSide::Inherit, 1.0),
+                (line(0.5), 1.0),
+                (line(3.0), 3.0),
+            ] {
+                // The header row, of a line, is from 20 to 40.
+                let first = lines_under_repeated_header(mode, below, row)[0];
+                assert_eq!(first, (40.0 + width / 2.0, width), "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_of_exact_height_keeps_it_under_repeated_header_rows() {
+        // Rows of exactly 20 pt with lines of 1 pt between them, below a header row with one
+        // of 3 pt: the height runs from the top of the line above a row to the top of the next
+        // line, also where the line above it is the header row's.
+        use crate::ir::{Border, BorderSide, CellBorders, RowHeight};
+        let line = |width| BorderSide::Line(Border::default().with_width(Pt(width)));
+        let row = |style, _| {
+            Row::default()
+                .with_height(RowHeight::Exact(Pt(20.0)))
+                .with_cells([Cell::default()
+                    .with_borders(CellBorders::default().with_top(line(1.0)))
+                    .with_blocks([lines(style, 1, spacing(0.0, 0.0))])])
+        };
+        for mode in [CompatMode::Word2010, CompatMode::Word2013] {
+            let across = lines_under_repeated_header(mode, line(3.0), row);
+            assert_eq!(
+                across[..3],
+                [(41.5, 3.0), (60.5, 1.0), (80.5, 1.0)],
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cut_row_under_repeated_header_rows_is_drawn_as_one_right_below_them_in_the_table() {
+        // A shaded row cut over pages, below header rows with a double border of 3 pt, its
+        // own of 1 pt. Page 2 has the same lines and shading whether the row is right below
+        // the header row in the table, where the double border is its own, or below another
+        // row: also where it is drawn down to the page's bottom to fill its least height.
+        use crate::ir::{Border, BorderSide, BorderStyle, CellBorders, ColorValue, Shading};
+        let double = Border::default()
+            .with_style(BorderStyle::Double)
+            .with_width(Pt(3.0));
+        let single = Border::default().with_width(Pt(1.0));
+        let grey = ColorValue::Rgb(officewright_core::Color::rgb(200, 200, 200));
+        let cell = |style, count, borders| {
+            Cell::default()
+                .with_shading(Some(Shading::default().with_fill(grey)))
+                .with_borders(borders)
+                .with_blocks([lines(style, count, spacing(0.0, 0.0))])
+        };
+        for (count, height) in [(30, RowHeight::Auto), (10, RowHeight::AtLeast(Pt(400.0)))] {
+            let drawn = |between: bool| {
+                let document = with_notes_in(
+                    CompatMode::Word2010,
+                    setup(),
+                    crate::ir::NotePosition::PageBottom,
+                    Inline::separator,
+                    |_, style, _| {
+                        let below = CellBorders::default().with_bottom(BorderSide::Line(double));
+                        let own = CellBorders::default().with_top(BorderSide::Line(single));
+                        let header = Row::default().with_header(true);
+                        let mut rows = vec![header.with_cells([cell(style, 1, below)])];
+                        if between {
+                            rows.push(Row::default().with_cells([cell(style, 1, own)]));
+                        }
+                        let cut = Row::default().with_height(height);
+                        rows.push(cut.with_cells([cell(style, count, own)]));
+                        vec![table_with(rows, 0.0).into()]
+                    },
+                );
+                let pages = laid(&document, 10).0.expect("pages").pages;
+                let shapes = pages[1]
+                    .items
+                    .iter()
+                    .filter(|item| matches!(item, DisplayItem::Line(_) | DisplayItem::Rect { .. }));
+                shapes.map(|item| format!("{item:?}")).collect::<Vec<_>>()
+            };
+            let right_below = drawn(false);
+            assert!(right_below.len() > 3, "{right_below:?}");
+            assert_eq!(drawn(true), right_below, "{count}");
+        }
+    }
+
+    #[test]
+    fn the_line_below_header_rows_counts_in_the_room_they_leave_the_row_after_them() {
+        // Rows that stay on one page, each 138 pt high between lines of 1 pt, below a header
+        // row of 20 pt: on a page of 160 pt the header row stands above each with a line of
+        // 1 pt below it, but with one of 3 pt they leave the row no room.
+        use crate::ir::{Border, BorderSide, CellBorders};
+        let line = |width| BorderSide::Line(Border::default().with_width(Pt(width)));
+        for (width, copied) in [(1.0, 2), (3.0, 0)] {
+            let document = with_notes_in(
+                CompatMode::Word2010,
+                setup(),
+                crate::ir::NotePosition::PageBottom,
+                Inline::separator,
+                |_, style, _| {
+                    let header = Cell::default()
+                        .with_borders(CellBorders::default().with_bottom(line(width)))
+                        .with_blocks([lines(style, 1, spacing(0.0, 0.0))]);
+                    let own = CellBorders::default()
+                        .with_top(line(1.0))
+                        .with_bottom(line(1.0));
+                    let row =
+                        |_| {
+                            Row::default()
+                                .with_cant_split(true)
+                                .with_cells([Cell::default()
+                                    .with_borders(own)
+                                    .with_blocks([lines(style, 6, spacing(0.0, 18.0))])])
+                        };
+                    let mut rows = vec![Row::default().with_header(true).with_cells([header])];
+                    rows.extend((0..3).map(row));
+                    vec![table_with(rows, 0.0).into()]
+                },
+            );
+            let book = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let laid = paginate_with(
+                &document,
+                &mut fonts,
+                &mut shaper,
+                100,
+                (MAX_FRAME_DRAWN, MAX_FRAME_LAID, tables::MAX_TABLE_REDRAWN),
+                Vec::new,
+            )
+            .expect("pages");
+            let noted = messages(&fonts.into_report())
+                .iter()
+                .any(|message| message.starts_with("table header rows are not repeated on a page"));
+            assert_eq!(
+                (laid.headers_copied, noted),
+                (copied, copied == 0),
+                "{width}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_line_below_repeated_header_rows_is_worked_out_once_a_page_within_the_budget() {
+        // Header rows of ten empty cells, which draw nothing. Finding the line below them
+        // goes through their cells, so that is done once for each page that repeats them,
+        // also where the row below has many cells and is cut, and their cells count in what
+        // table rows may draw again: past it nothing is worked out any more.
+        let laid = |cut: bool, budget: usize| {
+            let document = document(|style| {
+                let mut rows = vec![row_of(style, &[0; 10], false).with_header(true)];
+                rows.push(row_of(style, &[1], false));
+                if cut {
+                    rows.push(row_of(style, &[30; 10], false));
+                } else {
+                    rows.extend((0..30).map(|_| row_of(style, &[1], false)));
+                }
+                one_section(vec![table_with(rows, 0.0).into()])
+            });
+            let book = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            tables::HEADER_LINES.with(|lines| lines.set(0));
+            let laid = paginate_with(
+                &document,
+                &mut fonts,
+                &mut shaper,
+                100,
+                (MAX_FRAME_DRAWN, MAX_FRAME_LAID, budget),
+                Vec::new,
+            )
+            .expect("pages");
+            let noted = messages(&fonts.into_report())
+                .iter()
+                .any(|message| message.starts_with("table header rows are not repeated past"));
+            let found = tables::HEADER_LINES.with(std::cell::Cell::get);
+            (laid.sink.len(), laid.headers_copied, found, noted)
+        };
+        for cut in [false, true] {
+            assert_eq!(
+                laid(cut, tables::MAX_TABLE_REDRAWN),
+                (5, 4, 4, false),
+                "{cut}"
+            );
+        }
+        // Two pages of ten cells each, also where the budget holds them exactly.
+        for budget in [20, 29] {
+            let (_, copied, found, noted) = laid(false, budget);
+            assert_eq!((copied, found, noted), (2, 2, true), "{budget}");
+        }
+    }
+
+    #[test]
+    fn header_rows_that_leave_the_next_row_no_room_count_in_the_budget_too() {
+        use crate::ir::RowHeight;
+        // A header row of ten empty cells, 120 pt high, fits a page of 160 alone but not
+        // with a row of 60 pt: it is repeated nowhere. Finding that goes through its cells
+        // on every page, so they count in what table rows may draw again.
+        let laid = |budget: usize| {
+            let document = document(|style| {
+                let header = row_of(style, &[0; 10], false)
+                    .with_header(true)
+                    .with_height(RowHeight::Exact(Pt(120.0)));
+                let row = |_| row_of(style, &[1], false).with_height(RowHeight::Exact(Pt(60.0)));
+                let mut rows = vec![header];
+                rows.extend((0..12).map(row));
+                one_section(vec![table_with(rows, 0.0).into()])
+            });
+            let book = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            tables::HEADER_LINES.with(|lines| lines.set(0));
+            let laid = paginate_with(
+                &document,
+                &mut fonts,
+                &mut shaper,
+                100,
+                (MAX_FRAME_DRAWN, MAX_FRAME_LAID, budget),
+                Vec::new,
+            )
+            .expect("pages");
+            let messages = messages(&fonts.into_report());
+            let past = messages
+                .iter()
+                .any(|message| message.starts_with("table header rows are not repeated past"));
+            let found = tables::HEADER_LINES.with(std::cell::Cell::get);
+            (laid.sink.len(), laid.headers_copied, found, past)
+        };
+        assert_eq!(laid(tables::MAX_TABLE_REDRAWN), (7, 0, 5, false));
+        // Two pages of ten cells each; on the first of them the row is the one under the
+        // header row in the table, whose line is that of the two rows as they are.
+        assert_eq!(laid(29), (7, 0, 1, true));
+    }
+
+    #[test]
+    fn past_the_budget_no_later_table_repeats_its_header_rows() {
+        // A table with a header row of ten cells, then one with a header row of one, which
+        // what is left of a budget of 15 would still draw. Once a header row is left out,
+        // nothing of the budget is left.
+        let document = document(|style| {
+            let table = |cells: usize| -> Block {
+                let header = row_of(style, &vec![0; cells], false).with_header(true);
+                let mut rows = vec![header];
+                rows.extend((0..30).map(|_| row_of(style, &[1], false)));
+                table_with(rows, 0.0).into()
+            };
+            one_section(vec![table(10), table(1)])
+        });
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let laid = paginate_with(
+            &document,
+            &mut fonts,
+            &mut shaper,
+            100,
+            (MAX_FRAME_DRAWN, MAX_FRAME_LAID, 15),
+            Vec::new,
+        )
+        .expect("pages");
+        assert_eq!(laid.headers_copied, 1);
+    }
+
+    #[test]
+    fn the_room_below_two_header_rows_is_that_below_the_last() {
+        // Header rows of 20 pt, the first with a line of 1 pt below it, over rows that stay
+        // on one page and leave room for a line of 1 pt below the last header row, not for
+        // one of 3 pt.
+        use crate::ir::{Border, BorderSide, CellBorders};
+        let line = |width| BorderSide::Line(Border::default().with_width(Pt(width)));
+        for (width, copied) in [(1.0, 2), (3.0, 0)] {
+            let document = document_in(CompatMode::Word2010, |style| {
+                let cell = |borders, count, after| {
+                    Cell::default().with_borders(borders).with_blocks([lines(
+                        style,
+                        count,
+                        spacing(0.0, after),
+                    )])
+                };
+                let below = |width| CellBorders::default().with_bottom(line(width));
+                let own = CellBorders::default()
+                    .with_top(line(1.0))
+                    .with_bottom(line(1.0));
+                let header = |width| {
+                    Row::default()
+                        .with_header(true)
+                        .with_cells([cell(below(width), 1, 0.0)])
+                };
+                let row = |_| {
+                    Row::default()
+                        .with_cant_split(true)
+                        .with_cells([cell(own, 5, 16.0)])
+                };
+                let mut rows = vec![header(1.0), header(width)];
+                rows.extend((0..3).map(row));
+                one_section(vec![table_with(rows, 0.0).into()])
+            });
+            let book = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let laid = paginate_with(
+                &document,
+                &mut fonts,
+                &mut shaper,
+                100,
+                (MAX_FRAME_DRAWN, MAX_FRAME_LAID, tables::MAX_TABLE_REDRAWN),
+                Vec::new,
+            )
+            .expect("pages");
+            assert_eq!(laid.headers_copied, copied, "{width}");
+        }
+    }
+
+    #[test]
     fn a_table_that_ends_without_its_header_rows_too_tall_for_a_page_ends_the_page() {
         // Word's render of `E-table-header-repeat-tall.docx`: the paragraph after a table
         // that ends on a page it went on to without its header rows, which alone take more
@@ -5993,14 +6659,12 @@ mod tests {
     }
 
     #[test]
-    fn numbers_written_otherwise_and_references_that_show_no_number_are_reported() {
+    fn note_numbers_written_otherwise_are_reported_and_references_in_headers_are_not() {
         use crate::ir::{
             InlineObject, Note, NoteKind, NoteProps, NoteRestart, NumberFormat, ObjectContent, Size,
         };
         const DECIMAL: &str =
-            "numbers in a format the layout does not write are written as decimal";
-        const FRAMES: &str =
-            "note references in headers and footers show no number, and their notes are left out";
+            "note numbers in a format the layout does not write are written as decimal";
         // A section whose footnotes are numbered in a format the layout does not write and
         // start again on each page, with its one footnote referenced nowhere, in the
         // body, in a text box of the body, in a field's result in that box, in the header,
@@ -6057,37 +6721,42 @@ mod tests {
             let (laid, report) = laid(&document, 10);
             let mut texts = texts(&laid.expect("pages").pages[0]);
             texts.sort();
-            let messages = messages(&report);
-            let reported = [DECIMAL, FRAMES].map(|m| messages.iter().any(|r| r == m));
-            (texts, reported)
+            let unsupported: Vec<String> = report
+                .iter()
+                .filter(|entry| entry.kind() == ReportKind::FeatureUnsupported)
+                .map(|entry| entry.message().to_owned())
+                .collect();
+            (texts, unsupported)
         };
+        let none: Vec<String> = Vec::new();
         // Numbered in the body, in decimal, which is reported, from the start on its page;
         // the number in the text's style is one run with it.
         assert_eq!(
             lay(Place::Body),
-            (vec!["A1".into(), "Z".into()], [true, false])
+            (vec!["A1".into(), "Z".into()], vec![DECIMAL.to_owned()])
         );
         // A footnote referenced nowhere numbers nothing, and nothing is reported; nor is
         // one in a text box, which Word ignores, even in a field's result there.
         assert_eq!(
             lay(Place::Nowhere),
-            (vec!["A".into(), "Z".into()], [false; 2])
+            (vec!["A".into(), "Z".into()], none.clone())
         );
         for place in [Place::TextBox, Place::TextBoxField] {
             assert_eq!(
                 lay(place),
-                (vec!["A".into(), "B".into(), "Z".into()], [false; 2])
+                (vec!["A".into(), "B".into(), "Z".into()], none.clone())
             );
         }
-        // One in the header shows no number, which is reported, also when a text box
-        // references the note too.
+        // One in the header shows no number and its note is left out, also when a text
+        // box references the note too: as Word's render of `E-footnote-header.docx`
+        // shows, so nothing is reported (#549).
         assert_eq!(
             lay(Place::Header),
-            (vec!["A".into(), "Z".into()], [false, true])
+            (vec!["A".into(), "Z".into()], none.clone())
         );
         assert_eq!(
             lay(Place::HeaderAndTextBox),
-            (vec!["A".into(), "B".into(), "Z".into()], [false, true])
+            (vec!["A".into(), "B".into(), "Z".into()], none)
         );
     }
 
@@ -7502,13 +8171,12 @@ mod tests {
 
     #[test]
     fn space_above_at_the_top_of_a_page_is_kept_by_the_mode_and_what_starts_the_page() {
-        // Word's render of `E-space-before-top.docx` (mode 15): kept at the start of the
-        // document and of a section on a new page; dropped after flowing, after a page
-        // break, and for a page break before. Before mode 15 it is dropped at the start of
-        // a section too (contract-ec-data-processing-clauses-el, mode 14), and kept for a
-        // page break before that starts a new page, here after a table as in
-        // `E-table-vmerge-heights-14.docx` (mode 14, #714). A page break before that makes
-        // no new page, after a page break or at a section's start, drops it as before.
+        // Word's renders of `E-space-before-top.docx` in modes 11, 12, 14 and 15: kept at the
+        // start of the document and of a section on a new page; dropped after flowing and
+        // after a page break, and for a page break before in mode 15. Before mode 15 it is
+        // kept for a page break before that starts a new page, here after a table as in
+        // `E-table-vmerge-heights-14.docx` (#714), and dropped for one that makes no new page
+        // after a page break.
         let sections = |style| {
             let mut first = vec![lines(style, 1, spacing(24.0, 0.0))];
             first.extend((0..7).map(|_| lines(style, 1, spacing(0.0, 0.0))));
@@ -7544,11 +8212,11 @@ mod tests {
                 )]),
             ]
         };
-        for (mode, break_top, section_top) in [
-            (CompatMode::Word2003, 44.0, 20.0),
-            (CompatMode::Word2007, 44.0, 20.0),
-            (CompatMode::Word2010, 44.0, 20.0),
-            (CompatMode::Word2013, 20.0, 44.0),
+        for (mode, break_top) in [
+            (CompatMode::Word2003, 44.0),
+            (CompatMode::Word2007, 44.0),
+            (CompatMode::Word2010, 44.0),
+            (CompatMode::Word2013, 20.0),
         ] {
             let mut document =
                 Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode));
@@ -7564,12 +8232,132 @@ mod tests {
             let tops: Vec<f64> = laid.iter().map(|page| page[0].2).collect();
             assert_eq!(
                 tops,
-                [44.0, 20.0, break_top, 20.0, section_top],
+                [44.0, 20.0, break_top, 20.0, 44.0],
                 "{mode:?}: {laid:?}"
             );
             // The paragraph that ends in a page break shares page 3 with the one before it.
             assert_eq!(laid[2].iter().map(|f| f.0).collect::<Vec<_>>(), [10, 11]);
         }
+    }
+
+    #[test]
+    fn before_mode_15_the_space_above_a_page_takes_off_the_space_below_the_page_before() {
+        // #804: before mode 15 the space above a paragraph that starts a page by a page break
+        // before or by its section is what its space before has more than the space after of
+        // the paragraph before it: none of 6 pt after 6 (contract-ec-data-processing-clauses,
+        // mode 14) and of 12 after 12 (`E-wrap-parts-tab-12` case 03), 24 after none
+        // (`E-space-before-top-14`); 14 of 24 after 10, and none of 10 after 24. In mode 15 a
+        // section's first paragraph keeps all of it, and a page break before drops it.
+        let tops = |mode, after: f64, before: f64| {
+            let mut document =
+                Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode));
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let broken = spacing(before, after).with_page_break_before(true);
+            document.add_section(Section::new(setup()).with_blocks(vec![
+                lines(style, 1, spacing(0.0, after)),
+                lines(style, 1, broken),
+            ]));
+            document.add_section(Section::new(setup()).with_blocks(vec![lines(
+                style,
+                1,
+                spacing(before, 0.0),
+            )]));
+            let laid = pages(&document);
+            assert_eq!(laid.len(), 3, "{laid:?}");
+            [laid[1][0].2, laid[2][0].2]
+        };
+        for (after, before, space) in [
+            (6.0, 6.0, 0.0),
+            (0.0, 24.0, 24.0),
+            (10.0, 24.0, 14.0),
+            (24.0, 10.0, 0.0),
+        ] {
+            for mode in [
+                CompatMode::Word2003,
+                CompatMode::Word2007,
+                CompatMode::Word2010,
+            ] {
+                let top = 20.0 + space;
+                assert_eq!(
+                    tops(mode, after, before),
+                    [top; 2],
+                    "{mode:?} {after} {before}"
+                );
+            }
+            let kept = [20.0, 20.0 + before];
+            assert_eq!(
+                tops(CompatMode::Word2013, after, before),
+                kept,
+                "{after} {before}"
+            );
+        }
+    }
+
+    #[test]
+    fn before_mode_15_contextual_spacing_counts_for_the_space_above_a_page() {
+        // A hypothesis until a Word render (#804): contextual spacing leaves the space
+        // between two paragraphs of one style out, at a page break before too. 12 pt
+        // before after 20 pt after: with both contextual nothing stands above the second;
+        // with only the first, its own 12 pt do, as between the two on one page, less the
+        // 0 the first keeps below it.
+        for (second_contextual, top) in [(true, 20.0), (false, 32.0)] {
+            let mut document = Document::new(
+                crate::ir::DocumentSettings::default().with_compat_mode(CompatMode::Word2010),
+            );
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let first = spacing(0.0, 20.0).with_contextual_spacing(true);
+            let second = spacing(12.0, 0.0)
+                .with_page_break_before(true)
+                .with_contextual_spacing(second_contextual);
+            document.add_section(
+                Section::new(setup())
+                    .with_blocks(vec![lines(style, 1, first), lines(style, 1, second)]),
+            );
+            let laid = pages(&document);
+            assert_eq!(laid.len(), 2, "{laid:?}");
+            assert_eq!(laid[1][0].2, top, "{second_contextual}");
+        }
+    }
+
+    #[test]
+    fn no_automatic_space_stands_above_the_document_s_first_paragraph() {
+        // Word's render of `business/letter-cfo-controller-alert` (mode 14, #833): its first
+        // paragraph, with automatic spacing over 5 pt before, starts at the top margin. The
+        // paragraph after it has its automatic space, 14 pt, and so has the first of a
+        // section on a new page. Where the document turns automatic spacing off, the 5 pt
+        // stand.
+        let tops = |mode, flags: Vec<crate::ir::CompatFlag>| {
+            let settings = crate::ir::DocumentSettings::default()
+                .with_compat_mode(mode)
+                .with_compat_flags(flags);
+            let mut document = Document::new(settings);
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let auto = Spacing::default()
+                .with_before(Pt(5.0))
+                .with_before_auto(true)
+                .with_line(LineSpacing::Exact(Pt(20.0)));
+            let line = || lines(style, 1, ParagraphProps::default().with_spacing(auto));
+            document.add_section(Section::new(setup()).with_blocks(vec![line(), line()]));
+            document.add_section(Section::new(setup()).with_blocks(vec![line()]));
+            let tops = pages(&document).concat().into_iter().map(|f| f.2);
+            tops.collect::<Vec<f64>>()
+        };
+        let off = vec![crate::ir::CompatFlag::DoNotUseHTMLParagraphAutoSpacing];
+        assert_eq!(tops(CompatMode::Word2010, vec![]), [20.0, 54.0, 34.0]);
+        assert_eq!(tops(CompatMode::Word2013, vec![]), [20.0, 54.0, 34.0]);
+        assert_eq!(tops(CompatMode::Word2013, off), [25.0, 50.0, 25.0]);
     }
 
     #[test]
@@ -8480,8 +9268,14 @@ mod tests {
                 .map(|run| (run.origin.x.0, run.clusters.len()))
                 .collect::<Vec<_>>()
         };
-        for nested in [false, true] {
-            for (start, expected) in [(0.0, (24.0, 6)), (7.0, (30.0, 7))] {
+        // The text of a nested table's cell starts a cell margin, 5.4 pt, farther in, since no
+        // mode pulls a nested table out by that margin: six cells from 30, and from 36.
+        let cases = [
+            (false, [(0.0, (24.0, 6)), (7.0, (30.0, 7))]),
+            (true, [(0.0, (30.0, 6)), (7.0, (36.0, 6))]),
+        ];
+        for (nested, places) in cases {
+            for (start, expected) in places {
                 assert_eq!(leaders(start, nested, true), [expected], "nested: {nested}");
                 // In a header row, which is drawn again on each page the table goes on to.
                 let repeated = leaders(start, nested, false);
@@ -9699,15 +10493,55 @@ mod tests {
             let odd = document(|style| vec![section(style, SectionStart::OddPage, restart)]);
             assert_eq!(summary(&odd), [(0, number, false)], "{restart:?}");
         }
-        // Numbering that starts again at 0 is laid out as before #301 until Word shows it
-        // (#298): not raised in the first section, a blank page in a later one.
+        // Numbering that starts again at 0 is raised like any other, with no blank page
+        // (E-section-restart-parity).
         let zero = document(|style| {
             vec![
                 section(style, SectionStart::OddPage, Some(0)),
                 section(style, SectionStart::OddPage, Some(0)),
             ]
         });
-        assert_eq!(summary(&zero), [(0, 0, false), (1, 0, true), (1, 1, false)]);
+        assert_eq!(summary(&zero), [(0, 1, false), (1, 1, false)]);
+    }
+
+    #[test]
+    fn a_blank_page_counts_in_the_document_s_pages_and_in_no_section_s() {
+        use crate::ir::FieldKind;
+        // E-section-restart-parity: "page PAGE of NUMPAGES, SECTIONPAGES in this section"
+        // after a section restarted at 5 on an even page, then one that continues the
+        // numbering on an even page, behind a blank page.
+        let document = document(|style| {
+            let section = |start, restart, pages: usize| {
+                let footer = vec![fields(
+                    style,
+                    vec![
+                        FieldKind::Page,
+                        FieldKind::NumPages,
+                        FieldKind::SectionPages,
+                    ],
+                )];
+                let blocks = (0..pages)
+                    .map(|_| lines(style, 1, spacing(0.0, 0.0).with_page_break_before(true)));
+                Section::new(close_frames())
+                    .with_start(start)
+                    .with_page_numbering(crate::ir::PageNumbering::default().with_start(restart))
+                    .with_footers(HeaderFooterSet::default().with_primary(footer))
+                    .with_blocks(blocks.collect::<Vec<_>>())
+            };
+            vec![
+                section(SectionStart::NextPage, None, 1),
+                section(SectionStart::EvenPage, Some(5), 1),
+                section(SectionStart::EvenPage, None, 2),
+            ]
+        });
+        let (laid, _) = laid(&document, 100);
+        let footers: Vec<String> = laid
+            .expect("pages")
+            .pages
+            .iter()
+            .map(|page| texts(page).first().cloned().unwrap_or_default())
+            .collect();
+        assert_eq!(footers, ["151", "651", "", "852", "952"]);
     }
 
     #[test]
@@ -11444,7 +12278,7 @@ mod tests {
                 "list numbers that their format cannot represent are written in decimal",
                 "list numbers in words and ordinals in languages other than English and German \
                  are written in English",
-                "numbers in a format the layout does not write are written as decimal",
+                "note numbers in a format the layout does not write are written as decimal",
                 "note numbers that their format cannot represent are written as decimal",
                 "note numbers in words and ordinals in languages other than English and German \
                  are written in English",
@@ -11463,7 +12297,7 @@ mod tests {
                     unsupported: true,
                     ..none
                 },
-                "numbers in a format the layout does not write are written as decimal",
+                "note numbers in a format the layout does not write are written as decimal",
             ),
             (
                 Departures {
@@ -11488,6 +12322,48 @@ mod tests {
             report_note_numbers(&notes, &mut fonts);
             assert_eq!(messages(&fonts.into_report()), [message]);
         }
+    }
+
+    #[test]
+    fn note_numbers_and_fields_in_a_format_the_layout_does_not_write_are_reported_apart() {
+        use crate::ir::{Field, FieldKind, NoteKind, NoteProps, NumberFormat};
+        const NOTES: &str =
+            "note numbers in a format the layout does not write are written as decimal";
+        const FIELDS: &str = "numbers in a format the layout does not write are written as decimal";
+        // A paragraph with a footnote's reference, a PAGE field, or both, in a section that
+        // numbers its footnotes, and a field that writes the page number, in Hebrew letters
+        // (`hebrew1`), which the layout writes in decimal (#556).
+        let report = |note: bool, field: bool| {
+            let mut document = Document::default();
+            let style = document
+                .add_run_style(RunStyle::default().with_fonts(RunFonts::new("Officewright Test")));
+            let hebrew = || NumberFormat::Other("hebrew1".into());
+            let mut inlines = vec![Inline::text("A", style)];
+            if note {
+                let note = document.add_note(crate::ir::Note::new(NoteKind::Footnote, []));
+                inlines.push(Inline::note_reference(note, false, style));
+            }
+            if field {
+                inlines.push(Inline::Field(
+                    Field::new(FieldKind::Page, style).with_format(Some(hebrew())),
+                ));
+            }
+            let paragraph = Paragraph::new(style).with_inlines(inlines);
+            document.add_section(
+                Section::new(setup())
+                    .with_footnotes(NoteProps::footnotes().with_format(hebrew()))
+                    .with_blocks([paragraph.into()]),
+            );
+            let (_, report) = laid(&document, 10);
+            let mut decimal = messages(&report);
+            decimal.retain(|message| message.contains("decimal"));
+            decimal
+        };
+        // Each gets its own entry, which names notes for the notes.
+        assert_eq!(report(true, true), [NOTES, FIELDS]);
+        assert_eq!(report(true, false), [NOTES]);
+        assert_eq!(report(false, true), [FIELDS]);
+        assert!(report(false, false).is_empty());
     }
 
     #[test]
@@ -12925,9 +13801,15 @@ mod tests {
             width: Pt(40.0),
             character: '.',
             glyph: officewright_font::GlyphId::new(1),
+            space: None,
             pitch: 6.0,
         });
         assert_eq!(drawn(&leader), 7);
+        let DisplayItem::Leader(mut spaced) = leader else {
+            unreachable!("a leader");
+        };
+        spaced.space = Some(officewright_font::GlyphId::new(2));
+        assert_eq!(drawn(&DisplayItem::Leader(spaced)), 11);
     }
 
     #[test]
@@ -13243,39 +14125,45 @@ mod tests {
     #[test]
     fn numpages_leaves_out_a_title_page_numbered_0() {
         use crate::ir::{Field, FieldKind, PageNumbering};
-        let document = document(|style| {
-            let footer = vec![
-                Paragraph::new(style)
-                    .with_inlines([Inline::Field(Field::new(FieldKind::NumPages, style))])
-                    .into(),
-            ];
-            vec![
-                Section::new(close_frames())
-                    .with_title_page(true)
-                    .with_page_numbering(PageNumbering::default().with_start(Some(0)))
-                    .with_footers(
-                        HeaderFooterSet::default()
-                            .with_first(footer.clone())
-                            .with_primary(footer),
-                    )
-                    .with_blocks(
-                        (0..3)
-                            .map(|_| {
-                                lines(style, 1, spacing(0.0, 0.0).with_page_break_before(true))
-                            })
-                            .collect::<Vec<Block>>(),
-                    ),
-            ]
-        });
-        let (laid, _) = laid(&document, 100);
-        let laid = laid.expect("pages");
-        let numbers: Vec<u32> = laid.pages.iter().map(|page| page.number).collect();
-        assert_eq!(numbers, [0, 1, 2]);
-        assert!(
-            laid.pages
+        let pages = |start: SectionStart| {
+            let document = document(|style| {
+                let footer = vec![
+                    Paragraph::new(style)
+                        .with_inlines([Inline::Field(Field::new(FieldKind::NumPages, style))])
+                        .into(),
+                ];
+                vec![
+                    Section::new(close_frames())
+                        .with_start(start)
+                        .with_title_page(true)
+                        .with_page_numbering(PageNumbering::default().with_start(Some(0)))
+                        .with_footers(
+                            HeaderFooterSet::default()
+                                .with_first(footer.clone())
+                                .with_primary(footer),
+                        )
+                        .with_blocks(
+                            (0..3)
+                                .map(|_| {
+                                    lines(style, 1, spacing(0.0, 0.0).with_page_break_before(true))
+                                })
+                                .collect::<Vec<Block>>(),
+                        ),
+                ]
+            });
+            let (laid, _) = laid(&document, 100);
+            let shown = |page: &Page| (page.number, texts(page).first().cloned());
+            laid.expect("pages")
+                .pages
                 .iter()
-                .all(|page| texts(page).first().map(String::as_str) == Some("2"))
-        );
+                .map(shown)
+                .collect::<Vec<_>>()
+        };
+        let of = |numbers: [u32; 3], total: &str| numbers.map(|n| (n, Some(total.to_owned())));
+        assert_eq!(pages(SectionStart::NextPage), of([0, 1, 2], "2"));
+        assert_eq!(pages(SectionStart::EvenPage), of([0, 1, 2], "2"));
+        // An odd start numbers the title page 1, so it counts, and no number is past the total.
+        assert_eq!(pages(SectionStart::OddPage), of([1, 2, 3], "3"));
     }
 
     #[test]
@@ -13431,7 +14319,10 @@ mod tests {
         let places: Vec<String> = report
             .iter()
             .filter(|entry| {
-                entry.kind() == ReportKind::ValueClamped && entry.message().contains("list labels")
+                entry.kind() == ReportKind::ValueClamped
+                    && entry.message()
+                        == "list labels longer than 31 characters are cut to that length, and the \
+                            templates they are written from are read up to 256 characters"
             })
             .map(|entry| entry.location().to_string())
             .collect();
@@ -13546,6 +14437,27 @@ mod tests {
                 "line 49.5 100 150.5 100 1",
                 "line 50 40 50 100 1",
                 "line 150 40 150 100 1",
+            ]
+        );
+        // A double outline is as wide as all its strokes together, and drawn as one line.
+        let doubled = document(|style| {
+            let outline = Border::default()
+                .with_style(crate::ir::BorderStyle::Double)
+                .with_width(Pt(6.0));
+            let text_box = text_box(Vec::new()).with_outline(Some(outline));
+            one_section(vec![holding(
+                style,
+                vec![floating_box(text_box, (100.0, 60.0), (50.0, 40.0))],
+            )])
+        });
+        let (pages, _) = laid(&doubled, 10);
+        assert_eq!(
+            drawing(&pages.expect("pages").pages[0]),
+            [
+                "line 47 40 153 40 6",
+                "line 47 100 153 100 6",
+                "line 50 40 50 100 6",
+                "line 150 40 150 100 6",
             ]
         );
         // Automatic text is white on a dark fill, as on dark shading.
@@ -14263,8 +15175,8 @@ mod tests {
             [
                 "text A1 20 36".to_owned(),
                 format!("line 20 153.75 {end} 153.75 0.5"),
-                "text 1 20 173".to_owned(),
-                "text N 23.25 176".to_owned(),
+                "text 1 20 172.5".to_owned(),
+                "text N 23 176".to_owned(),
             ]
         };
         let newer = CompatMode::Word2013;
@@ -14516,7 +15428,6 @@ mod tests {
             .map(separators_and_texts)
             .collect();
         let text = |text: &str, y: f64| (text.to_owned(), y);
-        let raised = |line: f64| line - 3.0;
         assert_eq!(
             pages,
             [
@@ -14558,10 +15469,10 @@ mod tests {
         (text.to_owned(), y)
     }
 
-    /// The baseline of a note's number in a line whose baseline is at `line`: 3 pt above
+    /// The baseline of a note's number in a line whose baseline is at `line`: 3.5 pt above
     /// it, the rise of a superscript of the test font at 10 pt (`display::rise_at`).
     fn raised(line: f64) -> f64 {
-        line - 3.0
+        line - 3.5
     }
 
     #[test]
@@ -17918,6 +18829,109 @@ mod tests {
     }
 
     #[test]
+    fn only_the_layout_pass_whose_pages_are_kept_is_reported() {
+        use crate::ir::{
+            Field, FieldKind, NoteKind, NotePosition, NoteProps, NoteRestart, NoteSeparators,
+            NumberFormat, VerticalPosition,
+        };
+        // Issue #607: a section that numbers its footnotes again on each page, two on page
+        // 1, which shows NUMPAGES, and one after a page break. The first layout pass numbers
+        // the notes through the section, 1 to 3, and counts 1 page; the second, whose pages
+        // are kept, numbers them on their pages, 1, 2 and 1, and counts 2. The report gives
+        // what the second does: in decimal, in the test font, which has no digits, only 1
+        // and 2 are drawn with the missing-glyph shape; in hexadecimal from FFFE, FFFE and
+        // FFFF are written, and 10000, which hexadecimal cannot represent for Word, is not.
+        let lay = |format: NumberFormat, start: u16| {
+            let mut document = Document::default();
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let mark = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0))
+                    .with_vertical(VerticalPosition::Superscript),
+            );
+            document.set_note_separators(
+                NoteKind::Footnote,
+                NoteSeparators::default()
+                    .with_separator([holding(style, vec![Inline::separator(style)])]),
+            );
+            let notes =
+                [(); 3].map(|()| footnote(&mut document, (style, mark), 1, spacing(0.0, 0.0)));
+            let count = Paragraph::new(style)
+                .with_props(spacing(0.0, 0.0))
+                .with_inlines([Inline::Field(Field::new(FieldKind::NumPages, style))]);
+            let blocks = vec![
+                referencing(style, (0, 0), &[notes[0], notes[1]], spacing(0.0, 0.0)),
+                count.into(),
+                referencing(
+                    style,
+                    (0, 0),
+                    &[notes[2]],
+                    spacing(0.0, 0.0).with_page_break_before(true),
+                ),
+            ];
+            let paged = NoteProps::footnotes()
+                .with_position(NotePosition::PageBottom)
+                .with_restart(NoteRestart::EachPage)
+                .with_format(format)
+                .with_start(start);
+            document.add_section(
+                Section::new(setup())
+                    .with_footnotes(paged)
+                    .with_blocks(blocks),
+            );
+            noted_pages(&document)
+        };
+        let (pages, reported) = lay(NumberFormat::Decimal, 1);
+        let texts = |page: &Separated| -> Vec<String> {
+            page.1.iter().map(|(text, _)| text.clone()).collect()
+        };
+        assert_eq!(pages.len(), 2);
+        assert_eq!(texts(&pages[0]), ["A1", "2", "2", "1", "N", "2", "N"]);
+        assert_eq!(texts(&pages[1]), ["A1", "1", "N"]);
+        let common: Vec<&String> = reported
+            .iter()
+            .filter(|m| m.contains("of the Common script"))
+            .collect();
+        assert_eq!(
+            common,
+            [
+                "no font has 2 characters of the Common script, such as U+0031 '1'; the \
+              missing-glyph shape is drawn"
+            ],
+            "{reported:?}"
+        );
+        let (_, reported) = lay(NumberFormat::Hex, 0xFFFE);
+        assert!(
+            !reported.iter().any(|m| m.contains("cannot represent")),
+            "{reported:?}"
+        );
+        // Nor are the digits of 10000 reported: the hexadecimal numbers are letters, and
+        // NUMPAGES writes 2.
+        assert!(
+            reported
+                .iter()
+                .any(|m| m.starts_with("no font has 1 character of the Common script")),
+            "{reported:?}"
+        );
+        // What holds for every pass is reported too, though the first pass's report goes
+        // with its pages: a format the layout does not write.
+        let (_, reported) = lay(NumberFormat::Other("hebrew1".into()), 1);
+        assert_eq!(
+            reported
+                .iter()
+                .filter(|m| m.starts_with("note numbers in a format"))
+                .count(),
+            1,
+            "{reported:?}"
+        );
+    }
+
+    #[test]
     fn note_numbers_that_never_settle_on_their_pages_are_reported() {
         use crate::ir::{Note, NoteKind, NotePosition, NoteProps, NoteRestart, NoteSeparators};
         // Numbers that start again on each page, in the test font, whose digits are its
@@ -18455,4 +19469,382 @@ mod tests {
 
     /// The longest the references of the test above may take in all.
     const LINEAR_NOTES: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// What the report says of footnotes' separators and notices past their budget.
+    const SEPARATORS_LEFT_OUT: &str = "separators and continuation notices of footnotes are left \
+                                       out past 1048576 glyphs, characters, shapes and pieces on \
+                                       all pages together";
+
+    /// The texts of each page a sink took, without the page.
+    #[derive(Default)]
+    struct PageTexts(Vec<Vec<String>>);
+
+    impl PageSink for PageTexts {
+        fn take(&mut self, page: Page, _: usize, _: &mut Fonts<'_>) -> Result<()> {
+            let (_, texts) = separators_and_texts(&page);
+            self.0
+                .push(texts.into_iter().map(|(text, _)| text).collect());
+            Ok(())
+        }
+    }
+
+    /// The messages of `report` on what is left out or runs over.
+    fn overflows(report: &LayoutReport) -> Vec<String> {
+        report
+            .entries()
+            .iter()
+            .filter(|entry| entry.kind() == ReportKind::Overflow)
+            .map(|entry| entry.message().to_owned())
+            .collect()
+    }
+
+    /// The special notes of footnotes that repeat on pages.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Repeated {
+        Separator,
+        Continuation,
+        Notice,
+    }
+
+    /// A document in which a line of 1 pt of what `long` gives, in a style of 0.01 pt, is the
+    /// `repeated` note of footnotes, and the others are the usual ones of 20 pt, without a
+    /// notice; then the blocks `make` gives.
+    fn with_long_separator(
+        repeated: Repeated,
+        long: impl FnOnce(RunStyleId) -> Vec<Inline>,
+        make: impl FnOnce(&mut Document, RunStyleId, RunStyleId) -> Vec<Block>,
+    ) -> Document {
+        use crate::ir::{NoteKind, NotePosition, NoteSeparators};
+        with_notes(
+            setup(),
+            NotePosition::PageBottom,
+            Inline::separator,
+            |document, style, mark| {
+                let small = document.add_run_style(
+                    RunStyle::default()
+                        .with_fonts(RunFonts::new("Officewright Test"))
+                        .with_size(Pt(0.01)),
+                );
+                let height = Spacing::default()
+                    .with_line(LineSpacing::Exact(Pt(1.0)))
+                    .with_before(Pt(0.0))
+                    .with_after(Pt(0.0));
+                let long: Block = Paragraph::new(small)
+                    .with_props(ParagraphProps::default().with_spacing(height))
+                    .with_inlines(long(small))
+                    .into();
+                let line = |inline: Inline| [holding(style, vec![inline])];
+                let usual = NoteSeparators::default()
+                    .with_separator(line(Inline::separator(style)))
+                    .with_continuation_separator(line(Inline::continuation_separator(style)));
+                let separators = match repeated {
+                    Repeated::Separator => usual.with_separator([long]),
+                    Repeated::Continuation => usual.with_continuation_separator([long]),
+                    Repeated::Notice => usual.with_continuation_notice([long]),
+                };
+                document.set_note_separators(NoteKind::Footnote, separators);
+                make(document, style, mark)
+            },
+        )
+    }
+
+    /// `count` paragraphs, each at the top of a page, of a line that references a footnote of
+    /// one line.
+    fn noted_lines(
+        document: &mut Document,
+        styles: (RunStyleId, RunStyleId),
+        count: usize,
+    ) -> Vec<Block> {
+        (0..count)
+            .map(|_| {
+                let note = footnote(document, styles, 1, spacing(0.0, 0.0));
+                let props = spacing(0.0, 0.0).with_page_break_before(true);
+                referencing(styles.0, (0, 0), &[note], props)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn footnote_separators_and_notices_too_long_for_any_page_cost_no_time() {
+        // Of more characters than all pages together may draw, in notes over about 100 pages:
+        // never laid out, while the notes stay. Laid out and drawn on every page, each of the
+        // three alone takes over a minute (#889).
+        let started = std::time::Instant::now();
+        for repeated in [
+            Repeated::Separator,
+            Repeated::Continuation,
+            Repeated::Notice,
+        ] {
+            let document = with_long_separator(
+                repeated,
+                |small| vec![Inline::text("B".repeat((1 << 20) + 1), small)],
+                |document, style, mark| match repeated {
+                    Repeated::Separator => noted_lines(document, (style, mark), 100),
+                    _ => {
+                        let note = footnote(document, (style, mark), 700, spacing(0.0, 0.0));
+                        vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+                    }
+                },
+            );
+            let book = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let pages = paginate_into(&document, &mut fonts, &mut shaper, 1000, PageTexts::default)
+                .expect("pages")
+                .0;
+            assert!(pages.len() >= 88, "{repeated:?}: {} pages", pages.len());
+            let texts = || pages.iter().flatten();
+            assert!(!texts().any(|text| text.starts_with('B')), "{repeated:?}");
+            let lines = texts().filter(|text| *text == "N").count();
+            let expected = if repeated == Repeated::Separator {
+                100
+            } else {
+                700
+            };
+            assert_eq!(lines, expected, "{repeated:?}");
+            assert_eq!(overflows(&fonts.into_report()), [SEPARATORS_LEFT_OUT]);
+        }
+        assert!(
+            started.elapsed() < NEVER_LAID_OUT,
+            "took {:?}: separators past their budget are laid out",
+            started.elapsed()
+        );
+    }
+
+    /// The longest the documents of the test above may take in all.
+    const NEVER_LAID_OUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// The pages of `document` that draw text of `B`, each page's lines of notes and how many
+    /// lines it draws for separators, and what the report says is left out.
+    fn repeated_on(document: &Document) -> (Vec<usize>, Vec<(usize, usize)>, Vec<String>) {
+        let (result, report) = laid(document, 1000);
+        let pages: Vec<Separated> = result
+            .expect("pages")
+            .pages
+            .iter()
+            .map(separators_and_texts)
+            .collect();
+        let long = (0..pages.len())
+            .filter(|&page| pages[page].1.iter().any(|(text, _)| text.starts_with('B')))
+            .collect();
+        let shown = pages
+            .iter()
+            .map(|(lines, texts)| {
+                let notes = texts.iter().filter(|(text, _)| text == "N").count();
+                (notes, lines.len())
+            })
+            .collect();
+        (long, shown, overflows(&report))
+    }
+
+    #[test]
+    fn long_footnote_separators_are_left_out_past_their_budget() {
+        // One of 30,000 characters is laid out once and drawn on 33 pages within 2^20: the
+        // pages after have none, and their notes stay.
+        let document = with_long_separator(
+            Repeated::Separator,
+            |small| vec![Inline::text("B".repeat(30_000), small)],
+            |document, style, mark| noted_lines(document, (style, mark), 40),
+        );
+        let (long, shown, overflows) = repeated_on(&document);
+        assert_eq!(long, (0..33).collect::<Vec<_>>());
+        assert_eq!(shown, [(1, 0); 40]);
+        assert_eq!(overflows, [SEPARATORS_LEFT_OUT]);
+    }
+
+    #[test]
+    fn long_continuation_separators_of_footnotes_are_left_out_past_their_budget() {
+        // One of 30,000 characters is laid out for each of two widths of pages and drawn 32
+        // times within 2^20: on 9 narrow pages, then on 23 of the wide ones. The next page
+        // keeps its room in vain, and the one after has a line of the note there. The usual
+        // separators stay to the end.
+        let mut later = Vec::new();
+        let mut document = with_long_separator(
+            Repeated::Continuation,
+            |small| vec![Inline::text("B".repeat(30_000), small)],
+            |document, style, mark| {
+                let mut noted = |count| {
+                    let note = footnote(document, (style, mark), count, spacing(0.0, 0.0));
+                    let props = spacing(0.0, 0.0).with_page_break_before(true);
+                    referencing(style, (0, 0), &[note], props)
+                };
+                let narrow = vec![noted(6 + 7 * 9), noted(1)];
+                later = vec![noted(6 + 7 * 24 + 8), noted(1)];
+                narrow
+            },
+        );
+        let wide =
+            PageSetup::new(PageSize::new(Pt(320.0), Pt(200.0))).with_margins(setup().margins());
+        document.add_section(Section::new(wide).with_blocks(later));
+        let (long, shown, overflows) = repeated_on(&document);
+        assert_eq!(long, (1..10).chain(12..35).collect::<Vec<_>>());
+        let expected: Vec<_> = std::iter::once((6, 1))
+            .chain([(7, 0); 9])
+            .chain([(1, 1), (6, 1)])
+            .chain([(7, 0); 24])
+            .chain([(8, 0), (1, 1)])
+            .collect();
+        assert_eq!(shown, expected);
+        assert_eq!(overflows, [SEPARATORS_LEFT_OUT]);
+    }
+
+    #[test]
+    fn long_continuation_notices_of_footnotes_are_left_out_past_their_budget() {
+        // One of 30,000 characters is laid out once and drawn under 33 parts of a note within
+        // 2^20. The 34th page keeps its room in vain, those after have a line of the note
+        // there, and the usual separators stay. Where the note ends on the page after the
+        // 34th, nothing asks for the notice again, and its loss is reported all the same.
+        for after in [vec![7, 7], vec![5]] {
+            let count = 5 + 6 * 33 + after.iter().sum::<usize>();
+            let document = with_long_separator(
+                Repeated::Notice,
+                |small| vec![Inline::text("B".repeat(30_000), small)],
+                |document, style, mark| {
+                    let note = footnote(document, (style, mark), count, spacing(0.0, 0.0));
+                    vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+                },
+            );
+            let (long, shown, overflows) = repeated_on(&document);
+            assert_eq!(long, (0..33).collect::<Vec<_>>());
+            let expected: Vec<_> = std::iter::once(5)
+                .chain([6; 33])
+                .chain(after)
+                .map(|lines| (lines, 1))
+                .collect();
+            assert_eq!(shown, expected);
+            assert_eq!(overflows, [SEPARATORS_LEFT_OUT]);
+        }
+    }
+
+    /// `count` `PAGE` fields in words after a `B`, in `small`: "one" for each on the first page,
+    /// three letters where laying a field out costs one.
+    fn numbers_in_words(small: RunStyleId, count: usize) -> Vec<Inline> {
+        let words = crate::ir::Field::new(FieldKind::Page, small)
+            .with_format(Some(crate::ir::NumberFormat::CardinalText));
+        let mut inlines = vec![Inline::text("B", small)];
+        inlines.extend(std::iter::repeat_n(Inline::Field(words), count));
+        inlines
+    }
+
+    #[test]
+    fn footnote_separators_cost_what_they_lay_out_or_what_they_draw() {
+        // A separator of 30,000 empty texts, which are laid out and draw nothing, and one
+        // character goes on as many pages as one of 30,001 characters. One of 30,000 numbers
+        // in words goes on 11 pages, in its paragraph or in a text box it anchors.
+        let shown = |long: &dyn Fn(RunStyleId) -> Vec<Inline>| {
+            let document =
+                with_long_separator(Repeated::Separator, long, |document, style, mark| {
+                    noted_lines(document, (style, mark), 40)
+                });
+            let (long, _, overflows) = repeated_on(&document);
+            (long, overflows)
+        };
+        let empty = shown(&|small| {
+            let mut inlines = vec![Inline::text("", small); 30_000];
+            inlines.push(Inline::text("B", small));
+            inlines
+        });
+        let left_out = vec![SEPARATORS_LEFT_OUT.to_owned()];
+        assert_eq!(empty, ((0..33).collect(), left_out.clone()));
+        let fields = shown(&|small| numbers_in_words(small, 30_000));
+        assert_eq!(fields, ((0..11).collect(), left_out.clone()));
+        let boxed = shown(&|small| {
+            let text = Paragraph::new(small)
+                .with_props(spacing(0.0, 0.0))
+                .with_inlines(numbers_in_words(small, 30_000));
+            let text_box = text_box(vec![text.into()]);
+            vec![floating_box(text_box, (260.0, 20.0), (20.0, 20.0))]
+        });
+        assert_eq!(boxed, ((0..11).collect(), left_out));
+    }
+
+    #[test]
+    fn a_footnote_notice_that_draws_more_than_is_left_takes_no_other_separator_with_it() {
+        use crate::ir::{NoteKind, NoteSeparators};
+        // The separator above the note, of 500,000 characters laid out and drawn once, leaves
+        // about 48,000. The notice of 20,000 numbers in words is laid out within that and
+        // draws 60,000 letters, so it is drawn on no page. The first page keeps its room, and
+        // so does the second, laid out before the first is drawn; the continuation separators
+        // stay. A note that ends on the second page asks for no other notice, and the loss is
+        // reported all the same.
+        let lay = |count: usize| {
+            let document = with_long_separator(
+                Repeated::Separator,
+                |small| vec![Inline::text("C".repeat(500_000), small)],
+                |document, style, mark| {
+                    let small = document.add_run_style(
+                        RunStyle::default()
+                            .with_fonts(RunFonts::new("Officewright Test"))
+                            .with_size(Pt(0.01)),
+                    );
+                    let height = Spacing::default()
+                        .with_line(LineSpacing::Exact(Pt(1.0)))
+                        .with_before(Pt(0.0))
+                        .with_after(Pt(0.0));
+                    let notice = Paragraph::new(small)
+                        .with_props(ParagraphProps::default().with_spacing(height))
+                        .with_inlines(numbers_in_words(small, 20_000));
+                    let separators: NoteSeparators = document
+                        .note_separators(NoteKind::Footnote)
+                        .clone()
+                        .with_continuation_notice([notice.into()]);
+                    document.set_note_separators(NoteKind::Footnote, separators);
+                    let note = footnote(document, (style, mark), count, spacing(0.0, 0.0));
+                    vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+                },
+            );
+            let (long, shown, overflows) = repeated_on(&document);
+            assert_eq!(long, Vec::<usize>::new());
+            assert_eq!(overflows, [SEPARATORS_LEFT_OUT]);
+            shown
+        };
+        assert_eq!(lay(40), [(6, 0), (6, 1), (7, 1), (7, 1), (7, 1), (7, 1)]);
+        assert_eq!(lay(10), [(6, 0), (4, 1)]);
+    }
+
+    #[test]
+    fn a_footnote_keeps_its_place_under_the_room_of_a_separator_left_out() {
+        // A note of 40 paragraphs, one on a page, each with a picture at the top of its space
+        // before, 10 pt above its first line: under the usual separator, under the 33
+        // continuation separators drawn, and on the next page, which keeps the room of one in
+        // vain. The paragraphs after are the first in their room, where their space before is
+        // not counted.
+        let document = with_long_separator(
+            Repeated::Continuation,
+            |small| vec![Inline::text("B".repeat(30_000), small)],
+            |document, style, _| {
+                let pictures = from_paragraph_and_line(document, 13);
+                let paragraph = |count: usize| -> Block {
+                    let mut inlines = pictures.to_vec();
+                    for line in 0..count {
+                        if line > 0 {
+                            inlines.push(Inline::line_break(BreakClear::None, style));
+                        }
+                        inlines.push(Inline::text("N", style));
+                    }
+                    Paragraph::new(style)
+                        .with_props(spacing(10.0, 0.0))
+                        .with_inlines(inlines)
+                        .into()
+                };
+                let paragraphs = (0..40).map(|page| paragraph(if page == 0 { 5 } else { 7 }));
+                let note = document.add_note(crate::ir::Note::new(
+                    crate::ir::NoteKind::Footnote,
+                    paragraphs,
+                ));
+                vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+            },
+        );
+        let pages = laid(&document, 1000).0.expect("pages").pages;
+        let tops: Vec<_> = pages
+            .chunks(1)
+            .flat_map(paragraph_tops_above_lines)
+            .map(|(_, top)| top)
+            .collect();
+        let expected = [[10.0; 35].as_slice(), &[0.0; 5]].concat();
+        assert_eq!(tops.len(), expected.len());
+        for (page, (top, expected)) in tops.iter().zip(expected).enumerate() {
+            assert!((top - expected).abs() < 0.01, "page {page}: {top}");
+        }
+    }
 }

@@ -33,7 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from xml.dom import minidom
+from xml.parsers import expat
 from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -9807,7 +9807,8 @@ def char_scale_zero() -> Doc:
 
 
 # Paragraph values outside the schema or the range of its prose (#41), one document per row
-# of the issue's table, so that a document Word refuses costs no other row.
+# of the issue's table, so that a document Word refuses costs no other row. Word does not open
+# a document with w:outlineLvl of -3, -2 and 25.
 VALUE_TEXT = ("text long enough to run onto a third line, so that the spacing between the "
               "lines of the paragraph shows in its lines and its shading; " * 2)
 
@@ -9849,24 +9850,6 @@ def value_ilvl_high() -> Doc:
         "and 8",
         body,
         numbering=numbering,
-    )
-
-
-def value_outline_level() -> Doc:
-    # Nothing in the render shows an outline level (the export writes no bookmarks): the
-    # re-saved copy shows the level Word keeps of each. Open XML SDK reports 25, above the
-    # maximum of 9 it checks, but not the negative ones.
-    cases = [0, -3, -2, 25, 9]
-    body = "".join(
-        f'<w:p><w:pPr><w:outlineLvl w:val="{value}"/></w:pPr>'
-        f"{run(f'Case {n:02d}: w:outlineLvl {value}')}</w:p>"
-        for n, value in enumerate(cases, 1)
-    )
-    return Doc(
-        "E-value-outline-level",
-        "Which outline level Word keeps of a w:outlineLvl of -3, -2 and 25, outside 0 to 9, "
-        "beside 0 and 9: its re-saved copy shows it, since the render does not",
-        body,
     )
 
 
@@ -10091,97 +10074,9 @@ def color_hash() -> Doc:
     )
 
 
-def sectpr_in_cell() -> Doc:
-    # #33: Word never writes a w:sectPr in a cell; the cell's section is Letter in landscape,
-    # so that a page of that size shows that Word took it.
-    landscape = section(size=(LETTER[1], LETTER[0]))
-    rows = [
-        [cell(para(run("Row 1, cell 1: its paragraph holds a w:sectPr of a page 792 x 612 pt"),
-                   sect=landscape)),
-         cell(para(run("Row 1, cell 2")))],
-        [cell(para(run("Row 2, cell 1"))), cell(para(run("Row 2, cell 2")))],
-    ]
-    body = (para(run("Case 01: the paragraph before the table, whose first cell ends a section "
-                     "of Letter in landscape (792 x 612 pt); the last section is A4 portrait"))
-            + rule_table(rows, [TEXT_W // 2] * 2, tbl_w=(TEXT_W, "dxa"), fixed=True)
-            + para(run("Case 02: the paragraph after the table, in the last section")))
-    return Doc(
-        "E-sectpr-in-cell",
-        "What Word does with a section break (w:sectPr) in a table cell's paragraph that "
-        "ends a section of Letter in landscape before the last section, A4 portrait: the "
-        "page sizes show whether Word takes it",
-        body,
-    )
-
-
-# Whitespace around atomic values (#243; [MS-OI29500] 2.1.1 a: Office accepts only atomic
-# content with its white space already normalised), written from ECMA-376's markup.
-WHITESPACE_PICTURE = ("image1.png", grey_png(72, 72))
-
-
-def placed_picture(n: int, across: tuple[str, float | str], down: tuple[str, float | str],
-                   *replacements: tuple[str, str]) -> str:
-    """A 72 pt picture in front of the text, placed across and down, its markup with each
-    (old, new) of replacements made once."""
-    drawing = anchored_drawing(n, 72, 72, drawing_picture("image1.png", 72, 72),
-                               across=across, down=down)
-    for old, new in replacements:
-        if drawing.count(old) != 1:
-            raise ValueError(f"{old!r} is not in the drawing once")
-        drawing = drawing.replace(old, new)
-    return picture_run(drawing)
-
-
-def offset(points: float) -> str:
-    return f"<wp:posOffset>{emu(points)}</wp:posOffset>"
-
-
-def whitespace_pos_offset() -> Doc:
-    lf = (offset(144), f"<wp:posOffset>\n{emu(144)}</wp:posOffset>"), (
-        offset(216), f"<wp:posOffset>\n{emu(216)}</wp:posOffset>")
-    body = para(run("Case 01: a 72 pt picture 144 pt from the page's left edge and 216 pt from "
-                    "its top, a line feed before each number of wp:posOffset")
-                + placed_picture(1, ("page", 144), ("page", 216), *lf))
-    body += para(run("Case 02: the same picture with no whitespace in wp:posOffset (to "
-                     "compare)") + placed_picture(2, ("page", 144), ("page", 216)),
-                 page_break_before=True)
-    return Doc(
-        "E-whitespace-pos-offset",
-        "Whether Word opens a document whose picture offsets (wp:posOffset) have a line feed "
-        "before the number, and where it puts the picture, beside the same offsets without",
-        body,
-        media=(WHITESPACE_PICTURE,),
-    )
-
-
-def whitespace_align() -> Doc:
-    # Open XML SDK reports both values with line feeds as outside ST_AlignH and ST_AlignV;
-    # wp:posOffset's xsd:int collapses whitespace, so it reports nothing there.
-    body = para(run("Case 01: a 72 pt picture centred across the margins, wp:align with a "
-                    "line feed before and after center; 216 pt from the page's top")
-                + placed_picture(1, ("margin", "center"), ("page", 216),
-                                 ("<wp:align>center</wp:align>",
-                                  "<wp:align>\ncenter\n</wp:align>")))
-    body += para(run("Case 02: a 72 pt picture at the bottom of the margins, wp:align with a "
-                     "line feed before and after bottom; 144 pt from the page's left edge")
-                 + placed_picture(2, ("page", 144), ("margin", "bottom"),
-                                  ("<wp:align>bottom</wp:align>",
-                                   "<wp:align>\nbottom\n</wp:align>")),
-                 page_break_before=True)
-    body += para(run("Case 03: a 72 pt picture centred across the margins and at their bottom, "
-                     "no whitespace in wp:align (to compare)")
-                 + placed_picture(3, ("margin", "center"), ("margin", "bottom")),
-                 page_break_before=True)
-    return Doc(
-        "E-whitespace-align",
-        "Whether Word opens a document whose picture alignments (wp:align) have a line feed "
-        "before and after the value, and where it puts the pictures, beside the same "
-        "alignments without",
-        body,
-        media=(WHITESPACE_PICTURE,),
-    )
-
-
+# Whitespace around values (#243). Word opens no document with a line feed before the number of
+# wp:posOffset, nor one with a line feed before and after the values of wp:align ([MS-OI29500]
+# 2.1.1 a: Office accepts only atomic content with its white space already normalised).
 def whitespace_compat() -> Doc:
     # #243's comment of 2026-10-19: w:compatSetting's w:val is ST_String, which keeps the
     # whitespace, so [MS-OI29500] 2.1.1 a does not say Word refuses it; Open XML SDK reports
@@ -13499,8 +13394,8 @@ def table_vmerge_rows() -> Doc:
 # reaches no higher than 4 pt and no lower than 184 pt, so it stays below the case's label, and
 # whether it takes the lines of 12.65 pt above its frame shows which of those readings Word
 # follows. Only if the effect extent of cases 15 and 16 is added to the turned box, as
-# LibreOffice does, does the picture start 32 pt above its paragraph and move the label, which
-# tells that reading.
+# LibreOffice does, does that box start 32 pt above its paragraph, 36 pt above the picture in
+# it, and move the label, which tells that reading.
 TURNED_DOWN = 40
 TURNED_ACROSS = 72
 # The effect extent Word writes for a turn by 90 degrees of a picture of 144 x 72 pt.
@@ -14230,7 +14125,6 @@ def documents() -> list[Doc]:
         char_scale_zero(),
         value_line_negative(),
         value_ilvl_high(),
-        value_outline_level(),
         value_hanging_negative(),
         value_spacing_minus_one(),
         value_theme_tint_short(),
@@ -14239,9 +14133,6 @@ def documents() -> list[Doc]:
         style_id_missing(),
         style_type_unknown(),
         color_hash(),
-        sectpr_in_cell(),
-        whitespace_pos_offset(),
-        whitespace_align(),
         whitespace_compat(),
         tab_leader_no_underscore(),
         *(theme_font_lang(*language) for language in THEME_LANGUAGES),
@@ -15229,7 +15120,8 @@ def parts(doc: Doc) -> list[tuple[str, bytes]]:
                for n, font in enumerate(doc.embedded_fonts, 1)]
     for name, data in xml_parts:
         try:
-            minidom.parseString(data)
+            # The separator has the parser resolve namespaces, and so refuse unknown prefixes.
+            expat.ParserCreate(namespace_separator=" ").Parse(data, True)
         except Exception as error:  # any parse failure is a bug in this script
             raise ValueError(f"{doc.name}: {name} is not well-formed XML: {error}") from error
     return result

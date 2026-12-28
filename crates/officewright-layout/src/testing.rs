@@ -188,10 +188,24 @@ pub(crate) fn with_low_symbol_cmap(mut font: Vec<u8>) -> Vec<u8> {
 }
 
 /// `font` (the test font) as a symbol font, as [`with_symbol_cmap`] makes it, with its
+/// glyph of `A` at code F061, the code of `a`, and none at F041: a symbol font with a
+/// lower-case letter.
+pub(crate) fn with_symbol_small_a(font: Vec<u8>) -> Vec<u8> {
+    // The second segment is F041 alone once the codes are raised.
+    with_low_symbol_cmap(remapped(with_codes_raised(font), 1, 0xF041, 0xF061))
+}
+
+/// `font` (the test font) as a symbol font, as [`with_symbol_cmap`] makes it, with its
 /// glyph of `A` at code F02D: a symbol font with a code 2D and no U+2011.
 pub(crate) fn with_symbol_hyphen(font: Vec<u8>) -> Vec<u8> {
+    with_low_symbol_cmap(with_raised_hyphen(font))
+}
+
+/// `font` (the test font) as [`with_symbol_hyphen`] makes it, but no symbol font: its
+/// `cmap` stays a Unicode one, with its glyph of `A` at code F02D.
+pub(crate) fn with_raised_hyphen(font: Vec<u8>) -> Vec<u8> {
     // The second segment is F041 alone once the codes are raised.
-    with_low_symbol_cmap(remapped(with_codes_raised(font), 1, 0xF041, 0xF02D))
+    remapped(with_codes_raised(font), 1, 0xF041, 0xF02D)
 }
 
 /// `font` (the test font) with its glyph of `Á` mapped from the non-breaking hyphen
@@ -206,6 +220,13 @@ pub(crate) fn with_non_breaking_hyphen(font: Vec<u8>) -> Vec<u8> {
 pub(crate) fn with_combining_acute(font: Vec<u8>) -> Vec<u8> {
     // The fourth segment is `Á` alone.
     remapped(font, 3, 0xC1, 0x301)
+}
+
+/// `font` (the test font) with its glyph of the acute mapped from the middle dot instead,
+/// as [`with_period`] does: a font with a leader's character that is not its glyph of `A`.
+pub(crate) fn with_middle_dot(font: Vec<u8>) -> Vec<u8> {
+    // The third segment is the acute alone.
+    remapped(font, 2, 0xB4, 0xB7)
 }
 
 /// `font` (the test font) with its glyph of `Á` mapped from the dotted circle (U+25CC)

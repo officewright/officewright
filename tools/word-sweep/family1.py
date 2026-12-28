@@ -32,6 +32,7 @@ the advances of the nominal size.
 
 import unicodedata
 
+import sweep
 from sweep import ROOT, Group, Page, case, rules
 
 NUMBER = 1
@@ -385,3 +386,14 @@ def measure(params: dict, pages: list[Page]) -> dict:
         "last": words[-1][1],
         "second": [lines[1].words()[0][1], round(lines[1].x, 2)],
     }
+
+
+def agree(a: dict, b: dict) -> bool:
+    """Whether two copies measured the same: the places along the line, after its start, drift
+    in the PDF."""
+    def parted(measured: dict) -> tuple[dict, list]:
+        rest = dict(measured, x=measured["x"][:1])
+        return rest, [measured["x"][1:], rest.pop("end")]
+
+    (rest_a, drift_a), (rest_b, drift_b) = parted(a), parted(b)
+    return sweep.agree(rest_a, rest_b) and sweep.agree(drift_a, drift_b, sweep.ALONG_LINE)
