@@ -4,7 +4,9 @@
 //!
 //! The parts of each table (which rows and cells are its first row, its bands, its
 //! corners) are worked out once per table, for all its rows and cells at once, so asking
-//! about every cell of a table costs one pass over the table.
+//! about every cell of a table costs one pass over the table. Tables that Word joins into
+//! one count their rows together where they have one style ([`CountedRows`]); their rows
+//! are counted once for all of them.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -218,6 +220,49 @@ fn cell_of(document: &Document, node: &Node) -> Option<u32> {
     None
 }
 
+/// Where a table's rows are among those its style's formats for the first row, the last
+/// row and the row bands count: its own, or, for tables that Word joins into one
+/// ([`JoinedTables`](crate::model::JoinedTables)), those of the tables of its style that
+/// follow each other. Word's reference of `word-rules/E-tables-joined-formats.docx` shows
+/// it, in the fills and in the `w:cnfStyle` of the copy Word saved (#758):
+///
+/// - two tables of one style have one first row, one last row and bands that run on
+///   through both (cases 01, 05, 07 and 09), while a table of another style, or without
+///   one beside a table that has one, counts by itself (cases 02 and 06);
+/// - each row takes the options of its own table's `w:tblLook`, so the last row is
+///   formatted when the last table's options say so, whatever the first table's do (case
+///   03), and nothing formats the first row of a table after the first, whose options do
+///   not move the bands either (case 04).
+///
+/// Word saves two tables without a `w:tblStyle` as one table
+/// (`word-rules/E-table-header-repeat-off.docx`, case 03), as it does two of one style and
+/// not two of different styles.
+///
+/// Hypotheses, which no reference shows yet (#1042):
+///
+/// - the first table's options say whether the bands start below the first row: bands that
+///   start again in the second table would look the same in case 04, whose first table has
+///   four rows;
+/// - the style compared is the one in effect: a table without a `w:tblStyle` counts together
+///   with one that names the default table style, or a style the document does not have;
+/// - three tables or more count as two do, and tables of one style with one of another
+///   between them do not count together;
+/// - the header rows at the top (`w:tblHeader`) may go on in the next table;
+/// - the groups of cells whose edges a format's borders follow go on from table to table, as
+///   its rows do;
+/// - rows that a tracked change deletes count, as they are drawn.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct CountedRows {
+    /// How many rows the tables before it have.
+    before: usize,
+    /// How many rows all these tables have.
+    all: usize,
+    /// How many rows at the top take the first row's format, and lie above the bands.
+    header: usize,
+    /// Whether the last row takes the last row's format, and lies below the bands.
+    last_apart: bool,
+}
+
 /// Word's options when a table has no `w:tblLook`: 0x04A0, the first row and the first
 /// column, no vertical bands (MS-OI29500 §17.4.55(a)).
 fn default_look() -> TableLook {
@@ -229,6 +274,40 @@ fn default_look() -> TableLook {
         no_horizontal_bands: Some(false),
         no_vertical_bands: Some(true),
     }
+}
+
+/// The options in effect of a table whose `w:tblLook` is `written`.
+fn look_in_effect(written: Option<TableLook>) -> TableLook {
+    // Once one of the six options is written, Word ignores the mask of w:val (MS-OI29500
+    // §17.4.55(c)) and takes each option not written as on:
+    // word-rules/E-table-style-look.docx, cases 05 and 06, and the copy Word saved of it
+    // (#300). A w:tblLook with neither is taken as all off, which no render shows yet.
+    written.map_or_else(default_look, |look| {
+        let written = [
+            look.first_row,
+            look.last_row,
+            look.first_column,
+            look.last_column,
+            look.no_horizontal_bands,
+            look.no_vertical_bands,
+        ]
+        .iter()
+        .any(Option::is_some);
+        let option = |option: Option<bool>| Some(option.unwrap_or(written));
+        TableLook {
+            first_row: option(look.first_row),
+            last_row: option(look.last_row),
+            first_column: option(look.first_column),
+            last_column: option(look.last_column),
+            no_horizontal_bands: option(look.no_horizontal_bands),
+            no_vertical_bands: option(look.no_vertical_bands),
+        }
+    })
+}
+
+/// Whether an option of a look in effect is on.
+fn on(option: Option<bool>) -> bool {
+    option.unwrap_or(false)
 }
 
 /// The band of `size` items, counted from 0, that holds the item at `at` among `count`,
@@ -322,8 +401,9 @@ impl<'a> Formats<'a> {
 
     /// The row properties in effect: the table style's, those of the conditional
     /// formats for the parts of the table the row is in (its bands, the first or the
-    /// last row), then the row's own. A style gives no grid or widths before or after
-    /// the cells, no height and no hidden mark (MS-OI29500 §17.7.6.10, §17.7.6.11).
+    /// last row; see [`cell_conditions`](Self::cell_conditions) for tables that Word
+    /// joins into one), then the row's own. A style gives no grid or widths before or
+    /// after the cells, no height and no hidden mark (MS-OI29500 §17.7.6.10, §17.7.6.11).
     pub fn row_properties(&mut self, row: TableRow<'a>) -> TableRowProperties {
         let (document, index) = row.place();
         if !std::ptr::eq(document, self.document) {
@@ -351,7 +431,9 @@ impl<'a> Formats<'a> {
 
     /// The cell properties in effect: the table style's, those of the conditional
     /// formats for the parts of the table the cell is in, in the order Word applies them
-    /// (MS-OI29500 §17.7.6.6(a)), then the cell's own.
+    /// (MS-OI29500 §17.7.6.6(a)), then the cell's own. The parts are those
+    /// [`cell_conditions`](Self::cell_conditions) gives, counted through the tables that
+    /// Word joins into one.
     ///
     /// - A conditional format's borders belong to its group of cells, such as the first
     ///   column: the cell takes the group's outer borders on the sides that lie on the
@@ -419,6 +501,14 @@ impl<'a> Formats<'a> {
 
     /// The parts of its table a cell is in, which select the table style's conditional
     /// formats, in the order Word applies them; the whole table is not listed.
+    ///
+    /// Tables that follow each other with nothing between them are laid out as one, unless
+    /// one of them floats. Of those, the tables in a row that have one style count as one
+    /// table for the first row, the last row and the row bands, as Word counts them: only
+    /// the first of them has a first row and only the last a last row, and the bands run on
+    /// from table to table. They start below the first row when the first table's options
+    /// ([`TableLook`]) turn its format on, a rule no page of Word's shows yet. Each row
+    /// takes the options of its own table, and columns are counted in each table on its own.
     pub fn cell_conditions(&mut self, cell: TableCell<'a>) -> Vec<TableStyleCondition> {
         let (document, index) = cell.place();
         if !std::ptr::eq(document, self.document) {
@@ -521,10 +611,7 @@ impl<'a> Formats<'a> {
             self.work.tables += 1;
         }
         let own = table.properties();
-        let style_index = own
-            .style()
-            .and_then(|id| style_index(document, id, StyleKind::Table))
-            .or_else(|| self.default_table_style());
+        let style_index = self.table_style_index(&own);
         let style = style_index.map(|style| {
             self.table_styles
                 .level(document, style, &TableStyleLevel::default())
@@ -534,33 +621,7 @@ impl<'a> Formats<'a> {
             .map(|style| style.whole.table.clone())
             .unwrap_or_default();
         properties.overlay(&own.without_band_sizes());
-        // Once one of the six options is written, Word ignores the mask of w:val
-        // (MS-OI29500 §17.4.55(c)) and takes each option not written as on:
-        // word-rules/E-table-style-look.docx, cases 05 and 06, and the copy Word saved
-        // of it (#300). A w:tblLook with neither is taken as all off, which no render
-        // shows yet.
-        let look = properties.look.map_or_else(default_look, |look| {
-            let written = [
-                look.first_row,
-                look.last_row,
-                look.first_column,
-                look.last_column,
-                look.no_horizontal_bands,
-                look.no_vertical_bands,
-            ]
-            .iter()
-            .any(Option::is_some);
-            let option = |option: Option<bool>| Some(option.unwrap_or(written));
-            TableLook {
-                first_row: option(look.first_row),
-                last_row: option(look.last_row),
-                first_column: option(look.first_column),
-                last_column: option(look.last_column),
-                no_horizontal_bands: option(look.no_horizontal_bands),
-                no_vertical_bands: option(look.no_vertical_bands),
-            }
-        });
-        let on = |option: Option<bool>| option.unwrap_or(false);
+        let look = look_in_effect(properties.look);
         let (first_row, last_row) = (on(look.first_row), on(look.last_row));
         let (first_column, last_column) = (on(look.first_column), on(look.last_column));
         // MS-OI29500 §17.7.6.5(a) and §17.7.6.7(c) say Word keeps a band size within 0
@@ -571,31 +632,21 @@ impl<'a> Formats<'a> {
         };
         let row_band = band_size(look.no_horizontal_bands, properties.row_band_size);
         let column_band = band_size(look.no_vertical_bands, properties.column_band_size);
-        let rows: Vec<TableRow<'a>> = table.rows().collect();
-        // With the first row's format on, every header row (w:tblHeader) at the top of
-        // the table takes it, and the row bands start after the last of them:
-        // word-rules/E-table-style-header-rows-on.docx, with differentiateMultirowTableHeaders
-        // on (#300). With the setting off this is unverified: Word dropped the setting from
-        // the copy it rendered E-table-style-header-rows-off.docx from, so that render shows
-        // it absent, not off (#343). E-table-style-header-rows-3-off of #321 asks again, but
-        // Word may drop the setting there too. The header rows make one group for the
-        // format's borders, and each takes the corner formats; no render shows those yet
-        // (#298).
-        let header_rows = if first_row {
-            rows.iter()
-                .take_while(|row| row.properties().header() == Some(true))
-                .count()
-                .max(1)
-        } else {
-            0
-        };
+        let counted = self.counted_rows(index);
         let mut row_conditions = HashMap::new();
         let mut cell_places = HashMap::new();
-        for (at, row) in rows.iter().enumerate() {
+        for (at, row) in table.rows().enumerate() {
+            let at = counted.before + at;
             let top = at == 0;
-            let bottom = at + 1 == rows.len();
-            let header = at < header_rows;
-            let row_band = band(at, rows.len(), row_band, header_rows, last_row);
+            let bottom = at + 1 == counted.all;
+            let header = first_row && at < counted.header;
+            let row_band = band(
+                at,
+                counted.all,
+                row_band,
+                counted.header,
+                counted.last_apart,
+            );
             let mut conditions = 0;
             if header {
                 conditions |= bit(TableStyleCondition::FirstRow);
@@ -658,7 +709,7 @@ impl<'a> Formats<'a> {
                 if header {
                     place.meets(
                         TableStyleCondition::FirstRow,
-                        edge_bits(top, at + 1 == header_rows, left, right),
+                        edge_bits(top, at + 1 == counted.header, left, right),
                     );
                 }
                 if last_row && bottom {
@@ -717,6 +768,90 @@ impl<'a> Formats<'a> {
         });
         self.tables.insert(index, Arc::clone(&context));
         Some(context)
+    }
+
+    /// The place among the styles of the style of a table with these properties of its own:
+    /// the one it names, else the default table style.
+    fn table_style_index(&mut self, own: &TableProperties) -> Option<usize> {
+        own.style()
+            .and_then(|id| style_index(self.document, id, StyleKind::Table))
+            .or_else(|| self.default_table_style())
+    }
+
+    /// Where the rows of the table at `index` are among those its conditional formats
+    /// count. Worked out the first time for every table it is joined with, so that a
+    /// table's rows are counted once however many tables follow each other.
+    fn counted_rows(&mut self, index: u32) -> CountedRows {
+        if let Some(&counted) = self.counted_rows.get(&index) {
+            return counted;
+        }
+        let document = self.document;
+        let alone = [index];
+        let run = document.joined_tables.run(index).unwrap_or(&alone);
+        // The tables of one style that follow each other, with their options and how many
+        // rows they have.
+        let mut together: Vec<(Table<'a>, TableLook, usize)> = Vec::new();
+        let mut style = None;
+        for table in run.iter().filter_map(|&table| Table::at(document, table)) {
+            let rows = table.rows().count();
+            #[cfg(test)]
+            {
+                self.work.counted_rows += rows;
+            }
+            // A table without rows is no part of the joined table.
+            if rows == 0 {
+                let (_, index) = table.place();
+                self.counted_rows.insert(index, CountedRows::default());
+                continue;
+            }
+            let own = table.properties();
+            let own_style = self.table_style_index(&own);
+            if style != Some(own_style) {
+                self.count_together(&together);
+                together.clear();
+                style = Some(own_style);
+            }
+            together.push((table, look_in_effect(own.look), rows));
+        }
+        self.count_together(&together);
+        self.counted_rows.get(&index).copied().unwrap_or_default()
+    }
+
+    /// Keeps where the rows of each of `tables`, which count as one, are among theirs.
+    fn count_together(&mut self, tables: &[(Table<'a>, TableLook, usize)]) {
+        let (Some((_, first, _)), Some((_, last, _))) = (tables.first(), tables.last()) else {
+            return;
+        };
+        // With the first row's format on, every header row (w:tblHeader) at the top of
+        // the table takes it, and the row bands start after the last of them:
+        // word-rules/E-table-style-header-rows-on.docx, with differentiateMultirowTableHeaders
+        // on (#300). With the setting off this is unverified: Word dropped the setting from
+        // the copy it rendered E-table-style-header-rows-off.docx from, so that render shows
+        // it absent, not off (#343). E-table-style-header-rows-3-off of #321 asks again, but
+        // Word may drop the setting there too. The header rows make one group for the
+        // format's borders, and each takes the corner formats; no render shows those yet
+        // (#298).
+        let header = if on(first.first_row) {
+            tables
+                .iter()
+                .flat_map(|(table, _, _)| table.rows())
+                .take_while(|row| row.properties().header() == Some(true))
+                .count()
+                .max(1)
+        } else {
+            0
+        };
+        let mut counted = CountedRows {
+            before: 0,
+            all: tables.iter().map(|(_, _, rows)| rows).sum(),
+            header,
+            last_apart: on(last.last_row),
+        };
+        for (table, _, rows) in tables {
+            let (_, index) = table.place();
+            self.counted_rows.insert(index, counted);
+            counted.before += rows;
+        }
     }
 
     /// The index of the default table style, once looked up: the last, as

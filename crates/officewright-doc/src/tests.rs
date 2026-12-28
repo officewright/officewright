@@ -4762,6 +4762,7 @@ mod form_fields;
 mod format;
 #[cfg(feature = "pdf")]
 mod hidden_layout;
+mod joined_formats;
 #[cfg(feature = "pdf")]
 mod joined_tables;
 #[cfg(feature = "pdf")]

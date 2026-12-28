@@ -29,7 +29,7 @@ impl<'a> Translator<'a> {
     /// grids; and the rows of each later table keep that table's borders, cell margins
     /// and shading, which Word's copy writes as their row exceptions (`w:tblPrEx`). Other
     /// table properties of a later table that differ from the first's are listed. The
-    /// caller passes no table that floats: Word keeps one apart.
+    /// caller passes the tables Word joins ([`crate::model::JoinedTables`]), or one.
     pub(super) fn tables(&mut self, tables: &[Table<'a>]) -> Option<ir::Table> {
         if self.table_depth >= ir::MAX_TABLE_DEPTH {
             self.leave_out(ReportKind::FeatureUnsupported, || {
@@ -229,18 +229,10 @@ impl<'a> Translator<'a> {
             .with_bidi_visual(properties.right_to_left().unwrap_or(false))
     }
 
-    /// Whether a table floats here; built in a function of its own, so that the properties
-    /// it reads take no room in the frame of the blocks that nest tables (#187).
-    #[inline(never)]
-    pub(super) fn table_floats(&mut self, table: Table<'a>) -> bool {
-        let properties = self.formats.table_properties(table);
-        self.floats_here(&properties)
-    }
-
     /// Whether a table of these properties floats here: Word ignores a `w:tblpPr` in a
     /// note (MS-OI29500 §17.4.57(b)).
     fn floats_here(&self, properties: &TableProperties) -> bool {
-        !self.in_note && floats(properties.position())
+        !self.in_note && properties.position().is_some_and(TablePosition::floats)
     }
 
     /// A row, or none when it has no cells; that is listed. `starts` are where the columns
@@ -826,31 +818,6 @@ fn alignment(justification: Option<TableJustification>) -> ir::TableAlignment {
 /// §17.4.87(d)), so a negative one is 0.
 fn spacing(width: Option<TableWidth>) -> Pt {
     length(width).map_or(Pt(0.0), |length| Pt(length.0.max(0.0)))
-}
-
-/// Whether a table floats. Word ignores a `w:tblpPr` with `tblpX` and `tblpY` 0 whose
-/// horizontal anchor is the text and vertical anchor is not; without anchors it takes
-/// the text horizontally and the margin vertically, so a `w:tblpPr` without attributes,
-/// which Word ignores too, is such a one (MS-OI29500 §17.4.57(b), (c)). Word also
-/// ignores one in a note, which the caller sees to, and in a text box or a comment,
-/// whose tables this translation does not reach yet.
-fn floats(position: Option<&TablePosition>) -> bool {
-    let Some(position) = position else {
-        return false;
-    };
-    // A distance as written, 0 when it is not: Word writes 1 twip for 0 to avoid this
-    // case (§17.4.57(e)). A position given as an alignment (`tblpXSpec`, `tblpYSpec`),
-    // which wins over the distance, is no distance of 0: Word 2007 writes tables placed
-    // at the bottom of the margin so (n779642.docx of LibreOffice's tests), the margin
-    // being what Word measures from without a vertical anchor (§17.4.57(c)).
-    let at_zero = |distance: Option<Pt>, aligned: bool| {
-        !aligned && distance.is_none_or(|distance| distance.0 == 0.0)
-    };
-    let ignored = at_zero(position.x(), position.horizontal_alignment().is_some())
-        && at_zero(position.y(), position.vertical_alignment().is_some())
-        && position.horizontal_anchor().unwrap_or(PositionAnchor::Text) == PositionAnchor::Text
-        && position.vertical_anchor().unwrap_or(PositionAnchor::Margin) != PositionAnchor::Text;
-    !ignored
 }
 
 /// Where a floating table is. Without anchors Word measures from the text across and from

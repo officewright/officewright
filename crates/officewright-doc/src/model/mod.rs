@@ -6,6 +6,7 @@ pub(crate) mod drawing;
 mod field;
 pub(crate) mod fonts;
 pub(crate) mod format;
+mod joined_tables;
 #[cfg(feature = "pdf")]
 mod nested_fields;
 pub(crate) mod numbering;
@@ -38,6 +39,7 @@ pub use fonts::{
     EmbeddedFontReference, EmbeddedFontStyle, FontDeclaration, FontFamily, FontPitch, FontSignature,
 };
 pub use format::{CharacterFormat, FontFamilies, ListFormat, ParagraphFormat};
+pub(crate) use joined_tables::JoinedTables;
 #[cfg(feature = "pdf")]
 pub(crate) use nested_fields::nested_form_fields;
 pub use numbering::{
@@ -149,6 +151,8 @@ pub struct Document {
     pub(crate) images: Vec<ImageData>,
     /// The content of each text box read, in document order.
     pub(crate) text_boxes: Vec<TextBoxData>,
+    /// The tables Word joins into one, found once the stories are read.
+    pub(crate) joined_tables: JoinedTables,
     /// The values of the VML shape types (`v:shapetype`) of the document by their ids, the
     /// first of each: Word defines one once, in the first drawing that names it. Each is
     /// read once, as it is registered, however many shapes name it.
@@ -271,6 +275,7 @@ impl Document {
             images: Vec::new(),
             image_parts: HashMap::new(),
             text_boxes: Vec::new(),
+            joined_tables: JoinedTables::default(),
             vml_shape_types: HashMap::new(),
             kind: DocumentKind::Document,
             conformance: Conformance::Transitional,
