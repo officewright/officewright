@@ -2109,6 +2109,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let mut objects = Vec::new();
         let mut on_baseline = false;
         let mut breaks = Vec::new();
+        // Those of the list label's pieces, with their descent.
+        let mut labels = Vec::new();
         // The list label and its suffix add no descent to the line: a 20 pt label on 11 pt
         // text makes a line of 21.96 pt, the ascent of 20 pt Calibri and the descent of
         // 11 pt, whether the label takes its size from its level (`E-list-label-height`,
@@ -2120,10 +2122,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // rule that puts each run's leading on its own ascent gives too (#657). The label is
         // not the line's text, so a line of a label alone takes the height an empty line
         // takes, its break's or else the paragraph mark's; a line of a label and an inline
-        // picture takes what a line of the picture alone takes, raised to the label's ascent
-        // and leading where they reach higher (`E-label-picture-line`: labels of 11, 12 and
-        // 20 pt beside pictures of 5 to 20 pt, in mode 15; for a text box, and for the height
-        // of a line of a label alone, hypotheses until a Word render).
+        // picture takes what a line of the picture alone takes, raised in mode 15 to the
+        // label's ascent and leading where they reach higher, and before to its whole line,
+        // the descent too (`E-label-picture-line` and `-14`: labels of 11, 12 and 20 pt
+        // beside pictures of 5 to 20 pt; for a text box, and for the height of a line of a
+        // label alone, hypotheses until a Word render).
         let label_end = self.label_end();
         let no_descent = |metrics: LineMetrics| LineMetrics {
             descent: Pt(0.0),
@@ -2140,6 +2143,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 PieceKind::Text { item, .. } if *item < label_end => {
                     label = true;
                     let metrics = self.text_metrics(*item);
+                    labels.push(metrics);
                     let glyphs = self.glyph_descent(*item);
                     extent.add(no_descent(metrics), self.position(*item), glyphs);
                 }
@@ -2162,8 +2166,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     if let Some(style) = style {
                         if *item < label_end {
                             label = true;
-                            let metrics = no_descent(self.style_metrics(style));
-                            extent.add_undrawn(metrics);
+                            let metrics = self.style_metrics(style);
+                            labels.push(metrics);
+                            extent.add_undrawn(no_descent(metrics));
                         }
                         // The glyphs of a leader are raised with the tab's text.
                         if *leader != TabLeader::None {
@@ -2204,10 +2209,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // and 20 pt); in modes 11 and 12 too, and on a line of text with an inline picture
         // or text box in a cell, hypotheses until Word renders them. A line with none of
         // them has the height of its break, and the last line of a paragraph that of the
-        // mark too, such as an empty line.
+        // mark too, such as an empty line. Before mode 15 a line of pictures alone is no
+        // lower than those two (below).
         if !text && objects.is_empty() {
             let broken = !breaks.is_empty();
-            for metrics in breaks {
+            for &metrics in &breaks {
                 extent.add_undrawn(metrics);
             }
             if last || extent.empty || (label && !broken) {
@@ -2215,17 +2221,28 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 extent.add_undrawn(metrics);
             }
         }
-        // A line of inline objects alone is as tall as the tallest of them, and no lower than
-        // an empty line in the font of the run that holds them: Word's reference of
+        // A line of inline objects alone is as tall as the tallest of them, and in mode 15 no
+        // lower than an empty line in the font of the run that holds them: Word's reference of
         // E-object-line-height gives pictures of 1 to 12.6 pt the 12.65 pt of Liberation Sans
         // 11 pt, and those of 13 pt and more their own height; that of E-cell-mark-height-picture
         // gives pictures of 20 pt in runs of 11 pt their own height beside marks of 9, 11 and
         // 20 pt, whose empty line is 23 pt, in the body and in a cell (#729). With
         // `w:noLeading` in the modes that read it the empty line has no leading
-        // (E-object-line-height-noleading-14, #684). Not laid out yet: in mode 14 Word takes the
-        // empty line in the font of the paragraph mark, on the paragraph's last line only
-        // (E-line-multiple-mixed-14, cases 5 and 6; E-label-picture-line-14, cases 37 and 39),
-        // and the whole line of a list label, its descent too (cases 7 and 13 there).
+        // (E-object-line-height-noleading-14, #684).
+        //
+        // In mode 14 the runs of the pictures add nothing. The empty line is that of the
+        // paragraph mark, on the paragraph's last line only: a 12 pt picture in a run of 36 pt
+        // before a mark of 11 pt makes a line of 12.65 pt, one in a run of 11 pt before a mark
+        // of 36 pt one of 41.4 pt (E-line-multiple-mixed-14, cases 5 and 6), and pictures of 5
+        // and 10 pt that wrap a first line of 5 and 10 pt (E-label-picture-line-14, cases 37
+        // and 39). A line that a break ends has the break's empty line (cases 38, 40 and 42),
+        // and one with a list label the label's whole line: 13.8 pt for 12 pt and 23 pt for
+        // 20 pt (cases 7 to 18 and 25 to 36). Hypotheses until a Word render: that modes 11
+        // and 12 do the same (E-line-multiple-picture-11 and -12 have runs and marks of one
+        // font), and lines with a DrawingML text box; that a line with one of the other
+        // objects below keeps the rule of mode 15; that a break counts in its own font where
+        // that is not the mark's; and that multiple line spacing grows the label's line, and
+        // adds nothing to a line that wraps without a label.
         //
         // Pictures stand at the bottom of that line, which is its baseline: nothing of the line
         // is below them, and the room they leave is above them (#802). Word draws pictures of
@@ -2249,8 +2266,15 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // that one of these keeps the pictures of its line from the bottom, and that in lines
         // of at least a height the room the minimum adds is above a picture, as above text.
         let mut least: f64 = 0.0;
-        if !text {
-            for metrics in objects {
+        if !text && !objects.is_empty() {
+            let by_mark = self.document.settings().compat_mode() < CompatMode::Word2013;
+            let empty_lines = if by_mark && !on_baseline {
+                let mark = last.then(|| self.style_metrics(self.paragraph.mark()));
+                labels.into_iter().chain(breaks).chain(mark).collect()
+            } else {
+                objects
+            };
+            for metrics in empty_lines {
                 let leading = if no_leading { 0.0 } else { metrics.leading.0 };
                 least = least.max(metrics.ascent.0 + metrics.descent.0 + leading);
                 if on_baseline && extent.objects <= metrics.ascent.0 {
@@ -3921,12 +3945,20 @@ mod tests {
         use crate::testing::patched;
         // Word's render of E-object-line-height-noleading-14 (#684): with `noLeading` the line
         // of a low picture is 12.29 pt in Liberation Sans 11 pt, as an empty one; with the
-        // leading both are 12.65 pt. The test font with a line gap of 300, at 10 pt: ascent
-        // 9 pt, descent 2.5 pt, leading 1.5 pt.
+        // leading both are 12.65 pt. In mode 14 the empty line is the mark's, in mode 15 that
+        // of the picture's run, and the 20 pt mark adds nothing. The test font with a line gap
+        // of 300, at 10 pt: ascent 9 pt, descent 2.5 pt, leading 1.5 pt.
         let book = book(vec![patched(minimal(), b"hhea", 8, &300i16.to_be_bytes())]);
-        for (flags, empty) in [(vec![], 13.0), (vec![CompatFlag::NoLeading], 11.5)] {
-            let mut document =
-                Document::new(DocumentSettings::default().with_compat_flags(flags.clone()));
+        for (mode, flags, empty) in [
+            (CompatMode::Word2013, vec![], 13.0),
+            (CompatMode::Word2010, vec![], 13.0),
+            (CompatMode::Word2010, vec![CompatFlag::NoLeading], 11.5),
+        ] {
+            let mut document = Document::new(
+                DocumentSettings::default()
+                    .with_compat_mode(mode)
+                    .with_compat_flags(flags.clone()),
+            );
             let style = |size| {
                 RunStyle::default()
                     .with_fonts(RunFonts::new("Officewright Test"))
@@ -3952,7 +3984,12 @@ mod tests {
                     ObjectContent::Picture(Picture::new(image)),
                     Size::new(Pt(40.0), Pt(height)),
                 );
-                let paragraph = Paragraph::new(big)
+                let mark = if mode == CompatMode::Word2013 {
+                    big
+                } else {
+                    small
+                };
+                let paragraph = Paragraph::new(mark)
                     .with_inlines([Inline::Object(object.with_style(Some(small)))]);
                 let location = Location::default();
                 let layout = lay_out(
@@ -3968,10 +4005,80 @@ mod tests {
                     (line.height.0 - expected).abs() < 1e-6
                         && (line.baseline.0 - expected).abs() < 1e-6
                         && line.descent == Pt(0.0),
-                    "{flags:?}, {height} pt: {line:?}"
+                    "{mode:?}, {flags:?}, {height} pt: {line:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn before_mode_15_only_the_mark_and_breaks_give_a_line_of_pictures_an_empty_line() {
+        use crate::ir::{
+            BreakClear, DocumentSettings, ImageData, ImageFormat, InlineObject, ObjectContent,
+            Picture, Shape, ShapeGeometry, Size,
+        };
+        // Four pictures 40 pt wide and 5 pt high in a column of 100 pt, two to a line, or
+        // each on a line that a break ends but the last, in runs and with a mark of the test
+        // font, whose empty line is 11.5 pt at 10 pt and 23 pt at 20 pt. The break is 10 pt.
+        let book = book(vec![minimal()]);
+        let heights = |mode: CompatMode, (run, mark): (f64, f64), broken: bool, shape: bool| {
+            let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
+            let mut style = |size: f64| {
+                document.add_run_style(
+                    RunStyle::default()
+                        .with_fonts(RunFonts::new("Officewright Test"))
+                        .with_size(Pt(size)),
+                )
+            };
+            let (run, mark, small) = (style(run), style(mark), style(10.0));
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let mut inlines = Vec::new();
+            for index in 0..4 {
+                if broken && index > 0 {
+                    inlines.push(Inline::line_break(BreakClear::None, small));
+                }
+                let content = if shape {
+                    ObjectContent::Shape(Shape::new(ShapeGeometry::LineDown))
+                } else {
+                    ObjectContent::Picture(Picture::new(image))
+                };
+                let object = InlineObject::new(content, Size::new(Pt(40.0), Pt(5.0)));
+                inlines.push(Inline::Object(object.with_style(Some(run))));
+            }
+            let layout = lay_out(
+                &document,
+                &Paragraph::new(mark).with_inlines(inlines),
+                Pt(100.0),
+                &mut Fonts::new(&book),
+                &mut Shaper::new(),
+                &Location::default(),
+            );
+            let heights: Vec<f64> = layout.lines.iter().map(|line| line.height.0).collect();
+            // The pictures stand at the bottom of each line, in every mode.
+            if !shape {
+                let baselines: Vec<f64> = layout.lines.iter().map(|line| line.baseline.0).collect();
+                assert_eq!(baselines, heights);
+            }
+            heights
+        };
+        let (old, new) = (CompatMode::Word2010, CompatMode::Word2013);
+        // E-label-picture-line-14, case 37: the first line is as tall as its pictures. The
+        // mark gives the last its empty line, whatever the runs (E-line-multiple-mixed-14,
+        // cases 5 and 6).
+        assert_eq!(heights(old, (20.0, 10.0), false, false), [5.0, 11.5]);
+        assert_eq!(heights(old, (10.0, 20.0), false, false), [5.0, 23.0]);
+        // Case 38: a break gives its line an empty line, here of its own font (a hypothesis).
+        assert_eq!(
+            heights(old, (20.0, 20.0), true, false),
+            [11.5, 11.5, 11.5, 23.0]
+        );
+        // In mode 15 the runs give each line theirs (E-label-picture-line, cases 37 and 38;
+        // E-line-multiple-mixed, cases 5 and 6).
+        assert_eq!(heights(new, (20.0, 10.0), false, false), [23.0, 23.0]);
+        assert_eq!(heights(new, (10.0, 20.0), false, false), [11.5, 11.5]);
+        assert_eq!(heights(new, (20.0, 10.0), true, false), [23.0; 4]);
+        // Lines and rules keep to that in every mode, a hypothesis.
+        assert_eq!(heights(old, (20.0, 10.0), false, true), [23.0, 23.0]);
     }
 
     #[test]
