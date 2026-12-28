@@ -13,9 +13,10 @@ use crate::fonts::Fonts;
 use crate::ir::{
     AnchorHorizontalAlign, AnchoredObject, Block, Cell, Document, HeaderFooterSet,
     HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, Inline,
-    Insets, LineSpacing, ListItem, Margins, ObjectContent, PageSetup, Paragraph, ParagraphProps,
-    Picture, Row, RunFonts, RunStyle, RunStyleId, Section, Size, Spacing, TabLeader, TabStop,
-    Table, VerticalAnchor, VerticalPlacement, VerticalPosition, VerticalReference, Wrap, WrapSide,
+    InlineObject, Insets, LineSpacing, ListItem, Margins, ObjectContent, PageSetup, Paragraph,
+    ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section, Size, Spacing,
+    TabLeader, TabStop, Table, VerticalAnchor, VerticalPlacement, VerticalPosition,
+    VerticalReference, Wrap, WrapSide,
 };
 use crate::report::LayoutReport;
 use crate::shape::Shaper;
@@ -3776,4 +3777,48 @@ fn the_outline_points_of_a_page_are_spent_across_its_paragraphs() {
             "own {own}: text in the U's opening at {in_opening:?}"
         );
     }
+}
+
+#[test]
+fn a_picture_turned_by_a_quarter_that_keeps_its_upright_room_is_reported() {
+    let said = "text leaves pictures turned by about 90 or 270 degrees the room of their upright \
+                frame, not of the turned one: they may cover text";
+    // The report of a picture of `size` turned by `rotation` degrees: floating, wrapped as
+    // `wrap` says, or in line.
+    let report = |size: (f64, f64), rotation: f64, wrap: Option<Wrap>| {
+        let document = document(|style, document| {
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let content = ObjectContent::Picture(Picture::new(image).with_rotation(rotation));
+            let size = Size::new(Pt(size.0), Pt(size.1));
+            let object = match wrap {
+                Some(wrap) => Inline::anchored(
+                    AnchoredObject::new(
+                        content,
+                        size,
+                        HorizontalAnchor::default(),
+                        VerticalAnchor::default(),
+                    )
+                    .with_wrap(wrap),
+                ),
+                None => Inline::Object(InlineObject::new(content, size)),
+            };
+            vec![paragraph(style, vec![object], 3)]
+        });
+        let (_, report) = lay(&document);
+        messages(&report)
+    };
+    let wide = (60.0, 30.0);
+    let placed = [None, Some(Wrap::Square), Some(Wrap::TopAndBottom)];
+    for wrap in placed {
+        for rotation in [45.0, 90.0, 134.9, 225.0, 270.0, 450.0, -90.0, -135.0] {
+            assert_eq!(report(wide, rotation, wrap), [said], "{rotation} {wrap:?}");
+        }
+        // Word gives these the room of the upright frame too, or the two are the same.
+        for rotation in [0.0, 30.0, 44.9, 135.0, 180.0, 315.0, 360.0, -44.9] {
+            assert_eq!(report(wide, rotation, wrap), [""; 0], "{rotation} {wrap:?}");
+        }
+        assert_eq!(report((30.0, 30.0), 90.0, wrap), [""; 0], "{wrap:?}");
+    }
+    // No text goes around it.
+    assert_eq!(report(wide, 90.0, Some(Wrap::None)), [""; 0]);
 }
