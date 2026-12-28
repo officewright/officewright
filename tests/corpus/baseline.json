@@ -800,6 +800,7 @@
     "tests/corpus/word-rules/E-paragraph-units-normal.docx": "opened",
     "tests/corpus/word-rules/E-paragraph-units-sizes.docx": "opened",
     "tests/corpus/word-rules/E-paragraph-units.docx": "opened",
+    "tests/corpus/word-rules/E-picture-crop-metafile.docx": "opened",
     "tests/corpus/word-rules/E-picture-turned-14.docx": "opened",
     "tests/corpus/word-rules/E-picture-turned-angles.docx": "opened",
     "tests/corpus/word-rules/E-picture-turned.docx": "opened",
