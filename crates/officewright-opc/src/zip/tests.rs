@@ -573,6 +573,85 @@ fn rejects_corrupt_and_truncated_deflate_data() {
 }
 
 #[test]
+fn reads_only_so_many_blocks_more_than_the_data_needs() {
+    let too_many = "has far more deflate blocks than its data needs";
+    // Of the 267,352 empty blocks 5,221 are free, one for each 64 of the entry's 334,190
+    // bytes and more, which leaves 262,131 of the archive's 262,144; four more blocks take
+    // three or four of these.
+    let archive = open(&zip(&[TestEntry::deflated("a", TEXT).padded(66_838)])).unwrap();
+    assert_eq!(archive.entry(0).unwrap().read().unwrap(), TEXT);
+    let bytes = zip(&[TestEntry::deflated("a", TEXT).padded(66_845)]);
+    assert_eq!(entry_message(read_first(&bytes)), too_many);
+
+    // The entries share them, and an entry with no more blocks than its data needs is read
+    // when none is left.
+    let half = TestEntry::deflated("half", TEXT).padded(40_000);
+    let other = TestEntry::deflated("other", TEXT).padded(40_000);
+    let plain = TestEntry::deflated("plain", TEXT);
+    let archive = open(&zip(&[half, other, plain])).unwrap();
+    assert_eq!(archive.entry(0).unwrap().read().unwrap(), TEXT);
+    assert_eq!(entry_message(archive.entry(1).unwrap().read()), too_many);
+    assert_eq!(archive.entry(2).unwrap().read().unwrap(), TEXT);
+
+    // A size the entry only declares makes up for no block: 100 MB would for 1.6 million.
+    let mut layout = build(&[TestEntry::deflated("a", TEXT).padded(80_000)], b"");
+    let compressed = central_u32(&layout, 0, 20);
+    set_sizes(&mut layout, 0, compressed, 100_000_000);
+    assert_eq!(entry_message(read_first(&layout.bytes)), too_many);
+}
+
+#[test]
+fn counts_the_blocks_that_the_bytes_read_do_not_make_up_for() {
+    // 400 empty blocks in 500 bytes, which make up for 7 of them.
+    let bytes = zip(&[TestEntry::deflated("a", b"text").padded(100)]);
+    let read = |blocks| {
+        let mut archive = open(&bytes).unwrap();
+        archive.extra_blocks = AtomicI64::new(blocks);
+        let result = archive.entry(0).unwrap().read();
+        (result.is_ok(), archive.extra_blocks.into_inner())
+    };
+    assert_eq!(read(EXTRA_BLOCKS), (true, EXTRA_BLOCKS - 393));
+    assert_eq!(read(393), (true, 0));
+    assert_eq!(read(392), (false, -1));
+
+    // 800 after 64,000 bytes that take few in the file, which make up for 1,000.
+    let spaces = TestEntry::deflated("a", &[b' '; 64_000]).padded_after(200);
+    let archive = open(&zip(&[spaces])).unwrap();
+    assert_eq!(archive.entry(0).unwrap().read().unwrap().len(), 64_000);
+    assert_eq!(archive.extra_blocks.into_inner(), EXTRA_BLOCKS);
+
+    // 800 in 1,000 bytes, which make up for 15: the bytes that follow, as many in the file
+    // as decompressed, are not read yet.
+    let archive = open(&zip(
+        &[TestEntry::deflated("a", &noise(64_000)).padded(200)],
+    ))
+    .unwrap();
+    assert_eq!(archive.entry(0).unwrap().read().unwrap().len(), 64_000);
+    assert_eq!(archive.extra_blocks.into_inner(), EXTRA_BLOCKS - 785);
+}
+
+/// Bytes that DEFLATE does not make smaller.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 1_u32;
+    std::iter::repeat_with(|| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 24) as u8
+    })
+    .take(len)
+    .collect()
+}
+
+#[test]
+fn reads_many_blocks_that_hold_data() {
+    // Each block of random bytes is stored, and holds about 64 KB at most: far fewer
+    // blocks than are free.
+    let noise = noise(1 << 20);
+    let archive = open(&zip(&[TestEntry::deflated("a", &noise)])).unwrap();
+    assert!(archive.entry(0).unwrap().read().unwrap() == noise);
+    assert_eq!(archive.extra_blocks.into_inner(), EXTRA_BLOCKS);
+}
+
+#[test]
 fn rejects_stored_entries_with_two_sizes() {
     let mut layout = build(&[TestEntry::stored("a", b"ab")], b"");
     set_sizes(&mut layout, 0, 2, 1);
