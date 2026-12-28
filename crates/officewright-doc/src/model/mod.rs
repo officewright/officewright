@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use officewright_core::Pt;
+use officewright_opc::PartName;
 
 pub use drawing::{
     Anchor, AnchorHorizontalAlign, AnchorVerticalAlign, Crop, Drawing, HorizontalReference, Image,
@@ -152,9 +153,11 @@ pub struct Document {
     /// first of each: Word defines one once, in the first drawing that names it. Each is
     /// read once, as it is registered, however many shapes name it.
     pub(crate) vml_shape_types: HashMap<Box<str>, text_box::ShapeTypeValues>,
-    /// Each image part read so far, by its name: where its image is among `images`, or
-    /// none when it could not be read, so that it is read and reported once.
-    pub(crate) image_parts: HashMap<Box<str>, Option<u32>>,
+    /// Each image part read so far: where its image is among `images`, or none when it
+    /// could not be read, so that it is read and reported once. By its [`PartName`], which
+    /// is one name however a relationship spells it, in upper or lower case or
+    /// percent-encoded.
+    pub(crate) image_parts: HashMap<PartName, Option<u32>>,
     pub(crate) kind: DocumentKind,
     pub(crate) conformance: Conformance,
     pub(crate) diagnostics: Vec<Diagnostic>,
