@@ -67,6 +67,6 @@ pub use officewright_core::{PageSize, Pt};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
 pub use officewright_font::GlyphId;
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
-pub use path::{GraphicsPath, LineCap, LineJoin, Stroke};
+pub use path::{FillRule, GraphicsPath, LineCap, LineJoin, Stroke};
 pub use stream::Compression;
 pub use text::text_to_pdf;
