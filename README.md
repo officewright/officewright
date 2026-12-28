@@ -147,9 +147,9 @@ Officewright is source-available under the [Business Source License 1.1](LICENSE
   evaluate software.
 - Production use is free for individuals acting for non-commercial purposes,
   non-profits, educational institutions and organizations with less than USD 1M in
-  annual revenue, as long as they do not offer Officewright to others as a document
-  library, SDK, API, command-line tool or hosted service, and the product that uses it
-  credits Officewright.
+  annual revenue, as long as they do not offer Officewright or its functionality to
+  others as a document library, SDK, API, command-line tool or hosted service, and the
+  product that uses it credits Officewright.
 - Everyone else needs a [commercial license](COMMERCIAL.md).
 - Each version becomes available under the Apache License 2.0 four years after its
   first public release.
