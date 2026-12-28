@@ -60,8 +60,9 @@
 //! its text taking what is left; a blank page that an odd or even section start puts in
 //! takes none of it; on a page of another width it is laid out again at that width, going
 //! on from the start of the line its cut falls in, which repeats part of that line where it
-//! starts elsewhere there, and is reported; and a line or a table's row that does not fit
-//! beside the rests of notes moves to the next page, as from a page with text.
+//! starts elsewhere there, and is reported, but from the cut itself where the paragraph is
+//! laid out for the number of that page (`page_numbers`); and a line or a table's row that
+//! does not fit beside the rests of notes moves to the next page, as from a page with text.
 //!
 //! A page that holds the rests of notes is not the top of a page for the text: a paragraph
 //! kept together, or a chain kept with the next, that does not fit beside them moves to the
@@ -1626,17 +1627,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             } else {
                 self.note_layout_going_on(rest, section)?
             };
+            let mut cut = None;
+            let mut repeats = false;
             if let Some(laid) = laid {
                 let (from, exact) = rest.layout.place_in(rest.from, &laid);
-                if !exact {
-                    self.report_note_width(rest.note);
-                }
-                rest.layout = laid;
-                rest.from = from;
+                let before = std::mem::replace(&mut rest.layout, laid);
+                cut = Some((before, std::mem::replace(&mut rest.from, from)));
+                repeats = !exact;
             }
             let layout = Rc::clone(&rest.layout);
-            let place = (rest.note, rest.from);
+            let place = (rest.note, &mut rest.from, &mut cut);
             rest.layout = self.numbered_layout(layout, place, section, (&mut left, index == 0));
+            if repeats && cut.is_some() {
+                self.report_note_width(rest.note);
+            }
         }
         let rules = Rules {
             defer: true,

@@ -17,14 +17,15 @@ use super::{
     MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_WRAP_LAID, NoteNumbers, Page, Paginated,
     paginate_wrapping, tables,
 };
+use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
     Alignment, AnchoredObject, Block, BreakClear, Cell, Columns, Document, Field, FieldKind,
     HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference, Inline,
-    InlineObject, Insets, Ligatures, Margins, Note, NoteKind, NoteSeparators, NumberFormat,
-    ObjectContent, PageNumbering, PageSetup, Paragraph, ParagraphProps, Row, RunFonts, RunStyle,
-    RunStyleId, Section, Size, Table, TableLayout, TableProps, TextBox, TextBoxFit, VerticalAnchor,
-    VerticalPlacement, VerticalReference,
+    InlineObject, Insets, Ligatures, LineSpacing, Margins, Note, NoteKind, NoteSeparators,
+    NumberFormat, ObjectContent, PageNumbering, PageSetup, Paragraph, ParagraphProps, Row,
+    RunFonts, RunStyle, RunStyleId, Section, Size, Spacing, Table, TableLayout, TableProps,
+    TextBox, TextBoxFit, VerticalAnchor, VerticalPlacement, VerticalReference,
 };
 use crate::itemize::{FieldValues, PageNumber};
 use crate::lines::{Line, PieceKind};
@@ -87,7 +88,12 @@ fn noted(
 /// The number of each page of `laid`, and the text of the note `w0 …` on it, without its
 /// spaces, which the ends of lines may hold or not.
 fn note_texts(laid: &Paginated) -> Vec<(u32, String)> {
-    laid.pages
+    numbered_texts(&laid.pages)
+}
+
+/// [`note_texts`] of `pages`.
+fn numbered_texts(pages: &[Page]) -> Vec<(u32, String)> {
+    pages
         .iter()
         .enumerate()
         .map(|(index, page)| {
@@ -542,6 +548,319 @@ fn a_footnote_that_goes_on_at_another_width_shows_the_number_of_its_page() {
         messages.iter().all(|m| !m.starts_with(KEPT)),
         "{messages:?}"
     );
+}
+
+#[test]
+fn a_page_number_that_the_end_of_a_column_takes_apart_ends_as_it_starts() {
+    // A note of a word and the page's number in turn, over columns of two or three widths:
+    // numbers in words, which go on to a second and a third line, and in digits, which a
+    // column narrower than the number takes apart. Where the next column goes on in a number,
+    // it is the one that starts before the cut, not what the layout at that width had there.
+    const WORDS: usize = 120;
+    let mut across = 0;
+    for (format, start) in [
+        (NumberFormat::CardinalText, 18),
+        (NumberFormat::CardinalText, 97),
+        (NumberFormat::UpperRoman, 17),
+        (NumberFormat::Decimal, 98),
+    ] {
+        for widths in [&[80.0, 160.0][..], &[25.0, 200.0], &[110.0, 35.0, 60.0]] {
+            for each in [3, WORDS] {
+                let document = noted((start, format.clone()), wide(widths), |style| {
+                    let blocks = (0..WORDS / each).map(|n| {
+                        let props = exact().with_widow_control(false);
+                        paragraph(style, counted(style, n * each, each, 1), props)
+                    });
+                    blocks.collect()
+                });
+                let (laid, messages) = lay_unchecked(&document);
+                let shown = |page| match written(page, &format, Words::English) {
+                    Written::Text(text) => text.replace([' ', '-'], ""),
+                    other => panic!("{page} in {format:?} is {other:?}"),
+                };
+                stays_in_columns(&laid, widths);
+                let pages = note_texts(&laid);
+                across += ends_as_it_starts(&pages, WORDS, shown).expect("numbers of their pages");
+                assert!(
+                    messages.iter().all(|m| !m.starts_with(KEPT)),
+                    "{messages:?}"
+                );
+            }
+        }
+    }
+    assert!(across > 10, "{across} numbers go on to another page");
+}
+
+/// Checks that every letter on the pages of `laid`, whose text is in columns of the widths
+/// `widths`, 20 apart, stands in the column its line starts in.
+fn stays_in_columns(laid: &Paginated, widths: &[f64]) {
+    for page in &laid.pages {
+        for item in &page.items {
+            let DisplayItem::Glyphs(run) = item else {
+                continue;
+            };
+            let left = run.origin.x.0;
+            let mut right = 0.0;
+            for width in widths {
+                right += 20.0 + width;
+                if left < right {
+                    break;
+                }
+            }
+            // The spaces at the end of a line hang past it.
+            let shown = run.clusters.iter().filter(|c| c.text != " ");
+            for glyph in shown.flat_map(|cluster| &cluster.glyphs) {
+                let at = left + glyph.x.0;
+                assert!(at < right, "page {}: {at}, past {right}", page.number);
+            }
+        }
+    }
+}
+
+/// Checks that every number in brackets on `pages`, a note of `w0[…]` to `w<count>[…]`, is to
+/// its end that of the page it starts on, as `shown` writes it. The line that goes on in a
+/// column of another width may repeat some of the text: whole numbers, or the rest of one that
+/// stands there. Returns how many go on to another page, or the first that is another's.
+fn ends_as_it_starts(
+    pages: &[(u32, String)],
+    count: usize,
+    shown: impl Fn(u32) -> String,
+) -> Result<usize, String> {
+    let mut text = Vec::new();
+    for (number, page) in pages {
+        let letters = page.chars().filter(|letter| *letter != '-');
+        text.extend(letters.map(|letter| (*number, letter)));
+    }
+    let all: String = text.iter().map(|(_, letter)| letter).collect();
+    for word in 0..count {
+        assert!(all.contains(&format!("w{word}[")), "w{word} is lost");
+    }
+    let mut across = 0;
+    // What the last number started as, the page it started on and what of it stands there.
+    let (mut number, mut page, mut here) = (String::new(), 0, String::new());
+    let mut text = text.into_iter().peekable();
+    while let Some((at, letter)) = text.next() {
+        let word = letter == 'w' && text.peek().is_some_and(|(_, next)| next.is_ascii_digit());
+        match letter {
+            '[' => (number, page, here) = (shown(at), at, String::new()),
+            ']' => {
+                let whole = (0..=here.len()).any(|cut| {
+                    let (start, end) = here.split_at(cut);
+                    number.starts_with(start) && number.ends_with(end)
+                });
+                if !whole {
+                    return Err(format!(
+                        "{here} on page {at}, {number} on page {page}: {all}"
+                    ));
+                }
+                across += usize::from(at != page);
+                here.clear();
+            }
+            // The next word, or one repeated before the number has ended.
+            _ if word => {
+                here.clear();
+                while text.next_if(|(_, next)| next.is_ascii_digit()).is_some() {}
+            }
+            _ => here.push(letter),
+        }
+    }
+    Ok(across)
+}
+
+#[test]
+fn page_numbers_that_are_not_laid_out_again_past_the_bound_are_reported() {
+    // Notes of one paragraph over columns of two widths, which each page lays out again: past
+    // the bound the numbers after stay as they are, which the report says of every note with
+    // one, that in which the last number alone is past it too.
+    let shown = |page| match written(page, &NumberFormat::CardinalText, Words::English) {
+        Written::Text(text) => text.replace([' ', '-'], ""),
+        other => panic!("{page} is {other:?}"),
+    };
+    let mut wrong = Vec::new();
+    for count in 5..45 {
+        let format = (97, NumberFormat::CardinalText);
+        let document = noted(format, wide(&[70.0, 170.0]), |style| {
+            let props = exact().with_widow_control(false);
+            vec![paragraph(style, counted(style, 0, count, 1), props)]
+        });
+        let (laid, messages) = laid_within(&document, 0);
+        let pages = numbered_texts(&laid.sink);
+        if let Err(what) = ends_as_it_starts(&pages, count, shown) {
+            let kept = messages.iter().filter(|m| m.starts_with(KEPT)).count();
+            assert_eq!(kept, 1, "{count} words: {what}");
+            wrong.push(count);
+        }
+    }
+    assert!(wrong.len() > 5 && wrong[0] > 5, "{wrong:?}");
+}
+
+#[test]
+fn every_column_takes_a_footnote_further_whatever_its_numbers() {
+    // A note of one paragraph of words, each before the page's number, in columns that hold one
+    // line of it, two or three, of one width and of several, from pages where the number gets
+    // wider or narrower. Its line may break elsewhere with the number of its page, and end
+    // before the cut: the column starts at the cut all the same and goes past it, with no word
+    // lost, and every number that of its page.
+    const WORDS: usize = 60;
+    for (format, start) in [
+        (NumberFormat::Decimal, 1),
+        (NumberFormat::Decimal, 8),
+        (NumberFormat::Decimal, 98),
+        (NumberFormat::LowerRoman, 6),
+        (NumberFormat::LowerRoman, 17),
+        (NumberFormat::CardinalText, 18),
+    ] {
+        for widths in [
+            &[90.0, 150.0][..],
+            &[150.0, 90.0],
+            &[110.0, 130.0],
+            &[80.0, 160.0],
+            &[60.0, 60.0, 60.0],
+            &[50.0, 90.0, 60.0],
+        ] {
+            for height in [100.0, 80.0, 50.0] {
+                let document = noted((start, format.clone()), wide(widths), |style| {
+                    let spacing = Spacing::default().with_line(LineSpacing::Exact(Pt(height)));
+                    let line = ParagraphProps::default()
+                        .with_widow_control(false)
+                        .with_spacing(spacing);
+                    vec![paragraph(style, counted(style, 0, WORDS, 1), line)]
+                });
+                let (laid, _) = lay_unchecked(&document);
+                let what = format!("{format:?} from {start}, {widths:?}, lines of {height}");
+                let shown = |page| match written(page, &format, Words::English) {
+                    Written::Text(text) => text.replace([' ', '-'], ""),
+                    other => panic!("{page} in {format:?} is {other:?}"),
+                };
+                ends_as_it_starts(&note_texts(&laid), WORDS, shown).expect(&what);
+                stays_in_columns(&laid, widths);
+                let columns = reached(&laid, widths);
+                // A number in words may take a column to itself and more.
+                let words = format == NumberFormat::CardinalText;
+                for (before, column) in columns.iter().zip(&columns[1..]) {
+                    let further = column > before || (words && column == before);
+                    assert!(further, "{what}: {before} and then {column}");
+                }
+                assert!(columns.len() < 3 * WORDS, "{what}: {}", columns.len());
+            }
+        }
+    }
+}
+
+/// How far each column of the widths `widths`, 20 apart, that holds text of the note `w0 […]
+/// w1 […]` on the pages of `laid` goes in it: twice the last word on it, and one more where
+/// the number after it ends there too.
+fn reached(laid: &Paginated, widths: &[f64]) -> Vec<usize> {
+    let mut reached = Vec::new();
+    let mut last = 0;
+    for page in &laid.pages {
+        let mut columns = vec![String::new(); widths.len()];
+        // The spaces at the end of a line hang past it, and past the last column too.
+        let shown = texts(page).into_iter();
+        for (text, x, _) in shown.filter(|(text, ..)| !text.trim().is_empty()) {
+            let mut right = 0.0;
+            let column = widths.iter().position(|width| {
+                right += 20.0 + width;
+                x < right
+            });
+            columns[column.expect("a column")] += &text;
+        }
+        for text in columns {
+            let word = text.rmatch_indices('w').find_map(|(at, _)| {
+                let after = &text[at + 1..];
+                let digits = after.find(|letter: char| !letter.is_ascii_digit());
+                let (digits, after) = after.split_at(digits.unwrap_or(after.len()));
+                Some((digits.parse::<usize>().ok()?, after.to_owned()))
+            });
+            // A column without a word holds the number after the last, or some of it.
+            let (word, after) = word.unwrap_or((last / 2, text.clone()));
+            if text.replace(['A', ' '], "").is_empty() {
+                continue;
+            }
+            last = 2 * word + usize::from(after.contains(']'));
+            reached.push(last);
+        }
+    }
+    reached
+}
+
+#[test]
+fn a_page_number_begun_at_the_end_of_a_page_ends_on_the_next_one_of_another_width() {
+    // A note in words from page 97 to the first page of the next section, whose layout at its
+    // width shows the number of that page already: a number that starts on page 97 ends
+    // there, wherever the page ends in it, and none is left without its end. The report says
+    // where words come twice, and only there.
+    let (mut across, mut repeated) = (0, 0);
+    for first in 0..12 {
+        let document = document(|style, document| {
+            let mut inlines = vec![Inline::text("A".repeat(first) + " ", style)];
+            inlines.extend(counted(style, 0, 40, 1));
+            let block = paragraph(style, inlines, exact().with_widow_control(false));
+            let note = document.add_note(Note::new(NoteKind::Footnote, [block]));
+            let numbers = PageNumbering::default().with_format(NumberFormat::CardinalText);
+            let narrow = setup().with_size(PageSize::new(Pt(230.0), Pt(200.0)));
+            vec![
+                Section::new(setup())
+                    .with_page_numbering(numbers.clone().with_start(Some(97)))
+                    .with_blocks(vec![referencing(style, note)]),
+                Section::new(narrow)
+                    .with_page_numbering(numbers)
+                    .with_blocks(vec![paragraph(style, vec![words(1, style)], exact())]),
+            ]
+        });
+        let (laid, messages) = lay_unchecked(&document);
+        let pages: Vec<(u32, String)> = laid
+            .pages
+            .iter()
+            .map(|page| (page.number, text_of(page).replace([' ', 'A'], "")))
+            .collect();
+        let shown = |page| match written(page, &NumberFormat::CardinalText, Words::English) {
+            Written::Text(text) => text.replace([' ', '-'], ""),
+            other => panic!("{page} is {other:?}"),
+        };
+        across += ends_as_it_starts(&pages, 40, shown).expect("numbers of their pages");
+        let all: String = pages.into_iter().map(|(_, text)| text).collect();
+        let (starts, ends) = (all.matches('[').count(), all.matches(']').count());
+        assert_eq!(starts, ends, "{first}: {all}");
+        let twice = starts > 40;
+        let told = messages
+            .iter()
+            .any(|m| m.contains("repeats part of that line"));
+        assert_eq!(twice, told, "{first}: {all}");
+        repeated += usize::from(twice);
+    }
+    assert!(
+        across > 0 && (1..12).contains(&repeated),
+        "{across}, {repeated}"
+    );
+}
+
+#[test]
+fn a_paragraph_with_a_page_number_below_the_one_cut_is_laid_out_whole_at_another_width() {
+    // A note in columns of two widths, cut in the first lines of a paragraph without a number:
+    // the paragraphs below it, of more lines than those, show the number of their page from
+    // their first word on.
+    for above in 0..40 {
+        let document = noted((98, NumberFormat::Decimal), wide(&[80.0, 160.0]), |style| {
+            let line = || exact().with_widow_control(false);
+            let short = (0..above).map(|_| paragraph(style, words_of(style, 1), line()));
+            let cut = paragraph(style, words_of(style, 14), line());
+            let numbered = (0..4).map(|n| paragraph(style, counted(style, n * 12, 12, 1), line()));
+            short.chain([cut]).chain(numbered).collect()
+        });
+        let (laid, _) = lay_unchecked(&document);
+        let pages: Vec<(u32, String)> = note_texts(&laid)
+            .into_iter()
+            .map(|(page, text)| (page, text.replace('A', "")))
+            .collect();
+        ends_as_it_starts(&pages, 48, |page| page.to_string())
+            .unwrap_or_else(|wrong| panic!("{above}: {wrong}"));
+    }
+}
+
+/// `count` words of one letter.
+fn words_of(style: RunStyleId, count: usize) -> Vec<Inline> {
+    vec![Inline::text("AAA ".repeat(count), style)]
 }
 
 #[test]

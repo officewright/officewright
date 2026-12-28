@@ -8,7 +8,9 @@
 //! their numbers, and its text goes on from exactly where they end, so that a number of
 //! another width (9 and 10, or viii and ix) neither loses text nor draws any twice. A field
 //! that a line break takes apart, such as a number in words, shows the number of the page it
-//! starts on to its end.
+//! starts on to its end. In a column or on a page of another width too, a paragraph laid out
+//! for its number goes on from exactly the cut, so every page and column takes the note
+//! further, wherever the numbers end its lines.
 //!
 //! That is a hypothesis until a Word render: no reference has a page number in a footnote
 //! that goes on to another page.
@@ -147,6 +149,22 @@ impl LaidPart {
             None => there.end.min(there.start + (at - here.start)),
         }
     }
+
+    /// Whether line `line` of a paragraph starts inside the number a `PAGE` field shows.
+    fn starts_in_number(&self, line: usize) -> bool {
+        self.lines()
+            .and_then(|lines| lines.get(line))
+            .is_some_and(|line| self.in_number(line.range.start))
+    }
+
+    /// Whether byte `at` of its break text is inside the number a `PAGE` field shows.
+    fn in_number(&self, at: usize) -> bool {
+        let before = self.fields.partition_point(|(field, _)| field.start < at);
+        before
+            .checked_sub(1)
+            .and_then(|last| self.fields.get(last))
+            .is_some_and(|(field, _)| at < field.end)
+    }
 }
 
 /// The bytes of the break text that each `PAGE` field of `itemized` takes, in order.
@@ -214,10 +232,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// ones within `room`, what the rests of notes before this one leave of the page's body,
     /// and those of the first line or table where it is the `first` of them, which goes there
     /// all the same. Takes from `room` what the note goes on with.
+    ///
+    /// On a page of another width than the one before, `layout` is the note at that width, and
+    /// `cut` the layout and the place the note is cut at, whose line `from` starts. Where the
+    /// paragraph cut is laid out again it goes on from the cut itself: `from` is that place
+    /// then, and `cut` taken.
     pub(super) fn numbered_layout(
         &mut self,
         layout: Rc<NoteLayout<'d>>,
-        (note, from): (NoteId, At),
+        (note, from, cut): (NoteId, &mut At, &mut Option<(Rc<NoteLayout<'d>>, At)>),
         section: usize,
         (room, first): (&mut f64, bool),
     ) -> Rc<NoteLayout<'d>> {
@@ -238,7 +261,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 part,
                 line: if part == from.part { from.line } else { 0 },
             };
-            let above = laid.top(at) - laid.top(from);
+            let above = laid.top(at) - laid.top(*from);
             if part > from.part && above >= left {
                 break;
             }
@@ -251,27 +274,39 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 .down
                 .partition_point(|down| down - top + above < left)
                 .max(at.line + 1);
-            if !old.shows_other(at.line..fit, &number) {
+            let before = cut
+                .as_ref()
+                .filter(|_| part == from.part)
+                .and_then(|(layout, cut)| Some((layout.part(part)?.1, cut.line)));
+            // A number taken apart ends as it starts, on the page before.
+            let split = before.is_some_and(|(before, line)| {
+                before.starts_in_number(line) || old.starts_in_number(at.line)
+            });
+            if !split && !old.shows_other(at.line..fit, &number) {
                 continue;
             }
-            let Some(new) = self.part_from(flowed, (old, at.line), (&values, layout.width()))
-            else {
+            let (kept, line) = before.unwrap_or((old, at.line));
+            let Some(new) = self.part_from(flowed, (kept, line), (&values, layout.width())) else {
                 self.report_numbers_kept(note);
                 break;
             };
             let mut next = match again.take() {
                 Some(again) => again,
-                None => layout.going_on(from),
+                None => layout.going_on(*from),
             };
             next.replace(part, Rc::new(new));
             again = Some(next);
+            if part == from.part {
+                from.line = line;
+                *cut = None;
+            }
         }
         let layout = again.map_or(layout, Rc::new);
         #[cfg(test)]
         {
             self.numbered_held = self.numbered_held.max(layout.renumbered());
         }
-        *room = left - layout.between(from, layout.end());
+        *room = left - layout.between(*from, layout.end());
         layout
     }
 
@@ -385,5 +420,22 @@ mod tests {
             assert_eq!(here.byte_in(at, &shorter), in_shorter, "{at}");
             assert_eq!(here.byte_in(at, &longer), in_longer, "{at}");
         }
+    }
+
+    #[test]
+    fn a_place_is_in_a_number_between_its_first_letter_and_its_last() {
+        let number = PageNumber {
+            page: 1,
+            format: NumberFormat::Decimal,
+        };
+        let part = LaidPart {
+            frame: FramePart::Floating(Drawn::default(), (0.0, 0.0)),
+            down: vec![0.0],
+            fields: [5..15, 30..32].map(|field| (field, number.clone())).into(),
+            shown: Vec::new(),
+        };
+        let inside: Vec<usize> = (0..40).filter(|&at| part.in_number(at)).collect();
+        let expected: Vec<usize> = (6..15).chain([31]).collect();
+        assert_eq!(inside, expected);
     }
 }
