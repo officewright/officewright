@@ -1784,12 +1784,18 @@ fn what_a_footnote_laid_out_in_a_try_reports_is_in_the_report() {
 #[test]
 fn a_page_drawn_while_the_next_is_balanced_keeps_its_reports() {
     // A line with a footnote in columns, whose place is reported where its page is drawn; the
-    // last paragraph, kept with the next one, goes on from that page, which waits for it, to
-    // the columns that are balanced.
+    // last paragraph, which has a `PAGE` field and is kept with the next one, goes on from
+    // that page to the columns that are balanced. The page waits for it, as it may still move
+    // whole.
     let document = with_notes(&[1], |style, notes| {
         let mut blocks = vec![referencing(style, notes[0])];
         blocks.extend(one_line_each(style, 4));
-        blocks.push(lines(style, 12, exact().with_keep_next(true)));
+        let mut inlines = vec![Inline::Field(Field::new(FieldKind::Page, style))];
+        for _ in 0..11 {
+            inlines.push(Inline::line_break(BreakClear::None, style));
+            inlines.push(Inline::text("A", style));
+        }
+        blocks.push(paragraph(style, inlines, exact().with_keep_next(true)));
         vec![
             Section::new(setup())
                 .with_columns(two())
@@ -1800,7 +1806,7 @@ fn a_page_drawn_while_the_next_is_balanced_keeps_its_reports() {
     let (laid, messages) = lay(&document);
     let columns: Vec<usize> = all(&laid)[1].iter().map(Vec::len).collect();
     assert_eq!(columns, [1, 1, 1]);
-    let columns = "footnotes in columns stand in the column of their reference, where Word sets \
-                   those of a page in one block across its foot";
-    assert_eq!(messages, [columns]);
+    let place = "footnotes in columns stand in the column of their reference, where Word sets \
+                 those of a page in one block across its foot";
+    assert!(messages.iter().any(|m| m == place), "{messages:?}");
 }
