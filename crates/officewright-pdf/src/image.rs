@@ -2345,16 +2345,11 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// The operators that draw an image resource `/Im<resource>` into the rectangle with its
-/// lower-left corner at (`x`, `y`): an image fills the unit square of its space.
-pub(crate) fn draw_operators(resource: usize, x: f64, y: f64, width: f64, height: f64) -> String {
-    format!(
-        "q\n{} 0 0 {} {} {} cm\n/Im{resource} Do\nQ\n",
-        number(width),
-        number(height),
-        number(x),
-        number(y)
-    )
+/// The operators that draw an image resource `/Im<resource>` where `matrix` takes the unit
+/// square, which an image fills in its own space.
+pub(crate) fn draw_operators(resource: usize, matrix: [f64; 6]) -> String {
+    let matrix = matrix.map(number).join(" ");
+    format!("q\n{matrix} cm\n/Im{resource} Do\nQ\n")
 }
 
 #[cfg(test)]

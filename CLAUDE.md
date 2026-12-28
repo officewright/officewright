@@ -73,8 +73,8 @@ crates/
                         cutting a document's images takes no more than `ImageAllowance` of
                         officewright-pdf allows; past that the rest of a picture stays in the
                         PDF, hidden, and is reported (not yet: what a crop cuts off a JPEG image
-                        stays in the PDF, hidden, and is reported, and turned and mirrored
-                        pictures are drawn upright),
+                        stays in the PDF, hidden, and is reported), turned and mirrored about the
+                        frame's centre,
                         and floating pictures where they are anchored (stacked behind or in
                         front of the text, the body's lines from the anchor paragraph on going
                         around those of the body that wrap text: square around the frame,

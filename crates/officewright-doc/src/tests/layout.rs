@@ -4486,7 +4486,8 @@ fn translates_vml_pictures_as_pictures_are() {
                 .with_bottom(-0.05)
         )
     );
-    assert_eq!(shown.rotation(), -90.0);
+    // Turned by -90 degrees and then mirrored, as Word does VML.
+    assert_eq!(shown.rotation(), 90.0);
     assert!(shown.flip_horizontal() && !shown.flip_vertical());
     assert_eq!(
         ir.image(shown.image()).unwrap().format(),
@@ -4792,6 +4793,38 @@ fn translates_vml_pictures_whose_values_are_out_of_range_into_valid_ir() {
         ir::Insets::default().with_left(Pt(9.0)).with_right(Pt(9.0))
     );
     assert_eq!(floating.z_order(), 0);
+}
+
+#[test]
+fn a_vml_picture_mirrored_one_way_turns_the_other_way_round() {
+    // `word-rules/E-picture-turned.docx`: case 13 shows a VML picture with flip:x and
+    // rotation:30 turned to the left, case 04b a DrawingML one with flipH and 30 degrees
+    // turned to the right.
+    use super::drawing::with_images;
+    use super::vml::vml_picture;
+    for (style, rotation, mirrored) in [
+        ("rotation:30", 30.0, (false, false)),
+        ("rotation:30;flip:x", -30.0, (true, false)),
+        ("rotation:30;flip:y", -30.0, (false, true)),
+        ("rotation:30;flip:x y", 30.0, (true, true)),
+        ("flip:x", 0.0, (true, false)),
+    ] {
+        let style = format!("width:20pt;height:10pt;{style}");
+        let picture = vml_picture("rIdPng", &style, "", "", "");
+        let translation = translate(&with_images(&format!("<w:p>{picture}</w:p>")));
+        let [ir::Inline::Object(object)] = paragraphs(&translation)[0].inlines() else {
+            panic!("one object");
+        };
+        let ir::ObjectContent::Picture(picture) = object.content() else {
+            panic!("a picture");
+        };
+        assert_eq!(picture.rotation(), rotation, "{style}");
+        assert_eq!(
+            (picture.flip_horizontal(), picture.flip_vertical()),
+            mirrored,
+            "{style}"
+        );
+    }
 }
 
 #[test]

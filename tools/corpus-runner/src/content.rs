@@ -2875,10 +2875,6 @@ pub(crate) mod tests {
                 "rows that a vertically merged cell ties together are not split across pages",
             ),
             (
-                "rotated text box",
-                "turned or mirrored pictures are drawn upright and not mirrored",
-            ),
-            (
                 "picture format",
                 "a picture is drawn as a grey box: the PNG data is damaged",
             ),
