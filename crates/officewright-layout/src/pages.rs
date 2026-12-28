@@ -15523,8 +15523,8 @@ mod tests {
             (49.97, vec![2], None, false),
             // A line across the inset is cut through.
             (45.0, vec![2], Some(80.0), true),
-            // Insets that leave no room cut all of it off, below the inset above.
-            (8.0, vec![1], Some(45.0), true),
+            // Insets that leave no room cut nothing off.
+            (8.0, vec![1], None, false),
             // Only an empty paragraph reaches past the inset: no text is cut off.
             (30.0, vec![1, 0], Some(65.0), false),
         ];
@@ -15754,6 +15754,71 @@ mod tests {
         assert_eq!(running, (written.clone(), whole.clone(), 0));
         let (frame, cut, reported) = pages(50.0, TextBoxFit::Cut);
         assert_eq!((frame, cut.len(), reported), (written, whole.len() + 2, 1));
+    }
+
+    #[test]
+    fn a_text_box_whose_insets_leave_no_room_cuts_nothing_off() {
+        // One line of 20 pt in a box of 50 pt; what its insets leave of it, and the clips that
+        // the line is drawn in.
+        for (room, clips) in [(10.0, 1), (0.5, 1), (0.0, 0), (-10.0, 0)] {
+            let document = document(|style| {
+                let insets = crate::ir::Insets::default()
+                    .with_top(Pt(25.0))
+                    .with_bottom(Pt(25.0 - room));
+                let text_box = text_box(vec![lines(style, 1, spacing(0.0, 0.0))]);
+                let text_box = text_box.with_insets(insets);
+                let object = floating_box(text_box, (100.0, 50.0), (50.0, 40.0));
+                one_section(vec![holding(style, vec![object])])
+            });
+            let (laid, report) = laid(&document, 10);
+            let laid = laid.expect("pages");
+            let clip = |item: &&DisplayItem| matches!(item, DisplayItem::PushClip { .. });
+            let found = laid.pages[0].items.iter().filter(clip).count();
+            assert_eq!((found, overflows(&report).len()), (clips, clips), "{room}");
+        }
+    }
+
+    #[test]
+    fn a_text_box_does_not_take_for_cut_off_links_what_is_none_of_its_links() {
+        use crate::ir::{LinkTarget, ObjectContent, Size};
+        let link = || Inline::link_start(LinkTarget::Uri("https://example.com/".to_owned()));
+        // A box of 50 pt in the line, cut off 20 pt above the baseline; the link before it
+        // starts below that.
+        let before = document(|style| {
+            let insets = crate::ir::Insets::default().with_bottom(Pt(20.0));
+            let text_box = text_box(vec![lines(style, 3, spacing(0.0, 0.0))]).with_insets(insets);
+            let object = Inline::Object(crate::ir::InlineObject::new(
+                ObjectContent::text_box(text_box),
+                Size::new(Pt(100.0), Pt(50.0)),
+            ));
+            let text = Inline::text("A", style);
+            let inlines = vec![link(), text, Inline::link_end(), object];
+            let above = lines(style, 3, spacing(0.0, 0.0));
+            one_section(vec![above, holding(style, inlines)])
+        });
+        // Below the cut, a link over a box that is too narrow for one.
+        let narrow = document(|style| {
+            let mut inlines = vec![Inline::text("A", style)];
+            for _ in 0..2 {
+                inlines.push(Inline::line_break(BreakClear::None, style));
+                inlines.push(Inline::text("A", style));
+            }
+            let speck = Inline::Object(crate::ir::InlineObject::new(
+                ObjectContent::text_box(crate::ir::TextBox::new()),
+                Size::new(Pt(0.005), Pt(5.0)),
+            ));
+            inlines.extend([link(), speck, Inline::link_end()]);
+            let text_box = text_box(vec![holding(style, inlines)]);
+            let object = floating_box(text_box, (100.0, 50.0), (50.0, 40.0));
+            one_section(vec![holding(style, vec![object])])
+        });
+        for (name, document) in [("before", before), ("narrow", narrow)] {
+            let (laid, report) = laid(&document, 10);
+            let laid = laid.expect("pages");
+            let link = |item: &DisplayItem| matches!(item, DisplayItem::Link { .. });
+            assert!(laid.pages[0].items.iter().any(link), "{name}");
+            assert_eq!(overflows(&report), [CUT_BOX], "{name}");
+        }
     }
 
     #[test]

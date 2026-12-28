@@ -2012,8 +2012,8 @@ impl Painting<'_, '_, '_> {
         ) {
             (_, None) => {}
             (Some((exclusions, points)), Some(exclusion)) => {
-                let shown = (object.content(), object.size());
-                let kept = exclusion.past_frame((x, y), object.size());
+                let shown = (object.content(), size);
+                let kept = exclusion.past_frame((x, y), size);
                 if kept.is_some_and(|room| turned_past_room(self.document, shown, room)) {
                     self.fonts.report_once(
                         ReportKind::FeatureUnsupported,
@@ -2084,7 +2084,8 @@ impl Painting<'_, '_, '_> {
         let Some(Inline::Object(object)) = inline_at(self.paragraph.inlines(), path) else {
             return;
         };
-        let shown = (object.content(), object.size());
+        let size = self.layout.frame_size(item, object.size());
+        let shown = (object.content(), size);
         if turned_past_room(self.document, shown, object.effect_extent()) {
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
@@ -2102,7 +2103,6 @@ impl Painting<'_, '_, '_> {
             x: Pt(x + extent.left().0),
             y: Pt(top + extent.top().0 - raise),
         };
-        let size = self.layout.frame_size(item, object.size());
         self.content(item, object.content(), (at, size), out);
     }
 
@@ -2140,10 +2140,11 @@ impl Painting<'_, '_, '_> {
     /// `vertOverflow` is `overflow` (ECMA-376 Part 1, §21.1.2.1.1): Word's render of
     /// `word-rules/E-textbox-anchor.docx` shows three of the six lines of a box 48 pt tall,
     /// and its PDF holds the text of all six (cases 04 to 06). The fourth line starts at the
-    /// inset there, so that a cut at the frame or below the last whole line would look the
-    /// same. Hypotheses until a Word render: the inset is where the text is cut, a line
-    /// across it is cut through, `overflow` written out changes nothing, a VML box is cut
-    /// alike, and pictures, shading and borders are cut as the text is.
+    /// inset there, so that a cut below the last whole line would look the same; one at the
+    /// frame would show the tops of its letters. Hypotheses until a Word render: the inset is
+    /// where the text is cut, a line across it is cut through, a box whose insets leave no room
+    /// cuts nothing off, `overflow` written out changes nothing, a VML box is cut alike, and
+    /// pictures, shading and borders are cut as the text is.
     fn text_box(
         &mut self,
         item: usize,
@@ -2169,8 +2170,9 @@ impl Painting<'_, '_, '_> {
             // box where this puts it, to a few tenths of a point (#465, #541), and so does
             // `word-rules/E-textbox-anchor.docx`, case 03, with bottom text.
             let room = height - insets.top().0 - insets.bottom().0;
-            let cut = (text_box.fit() == TextBoxFit::Cut && laid.height > room + CUTS)
-                .then(|| top + insets.top().0 + room.max(0.0));
+            // Insets that leave no room would cut all of the text off.
+            let cuts = text_box.fit() == TextBoxFit::Cut && room > 0.0;
+            let cut = (cuts && laid.height > room + CUTS).then(|| top + insets.top().0 + room);
             let free = (room - laid.height).max(0.0);
             let start = top
                 + insets.top().0

@@ -244,9 +244,11 @@ struct Translator<'a> {
     left_out: Vec<ReportEntry>,
     /// Entries not listed once the list is full.
     omitted: usize,
-    /// How many times something was left out ([`Translator::leave_out`]) or a paragraph kept
-    /// apart that Word joins to the next, listed or not.
+    /// How many times something was left out ([`Translator::leave_out`]), listed or not.
     gaps: usize,
+    /// How many paragraphs were kept apart from the next one that Word joins them to: those
+    /// whose mark is deleted, or hidden while something they hold shows.
+    apart: usize,
     path: Vec<Step>,
     /// How many tables the current block is in.
     table_depth: usize,
@@ -420,6 +422,7 @@ impl<'a> Translator<'a> {
             left_out: Vec::new(),
             omitted: 0,
             gaps: 0,
+            apart: 0,
             path: Vec::new(),
             table_depth: 0,
             open_type_features: open_type_features(document),
@@ -529,6 +532,8 @@ impl<'a> Translator<'a> {
         };
         let mut out = Vec::new();
         let mut ends_deleted = false;
+        // Whether Word joins the paragraph before to one that follows it.
+        let mut joins = false;
         // A paragraph hidden whole, held out of `out` until a block follows it, and whether
         // its mark is deleted.
         let mut held: Option<(ir::Block, bool)> = None;
@@ -548,15 +553,17 @@ impl<'a> Translator<'a> {
                 Block::Paragraph(paragraph) => {
                     held = None;
                     self.joined();
-                    self.gaps += usize::from(ends_deleted);
+                    self.apart += usize::from(joins);
                     let listed = self.listed();
                     let (block, deleted) = self.paragraph_block(paragraph);
                     ends_deleted = deleted;
+                    joins = deleted || self.hides_mark(&block);
                     // Left out, it is joined to nothing, whatever its mark. One that
                     // listed what it leaves out is kept with its entries: what it holds
                     // has no inline that shows whether Word hides it.
                     if self.listed() == listed && self.hidden_whole(&block) {
                         held = Some((block, deleted));
+                        joins = false;
                     } else {
                         if deleted && !self.reported(Once::DeletedMark) {
                             self.deleted_mark = Some(PendingMark::At(out.len()));
@@ -569,6 +576,7 @@ impl<'a> Translator<'a> {
                     held = None;
                     self.joined();
                     ends_deleted = false;
+                    joins = false;
                     // Word joins the tables that follow with nothing between them into one
                     // (#701); which they are is found once, for the formatting in effect
                     // too, when the document is read.
@@ -649,6 +657,15 @@ impl<'a> Translator<'a> {
         }
     }
 
+    /// Whether `block` is a paragraph whose mark is hidden (`w:vanish`).
+    fn hides_mark(&self, block: &ir::Block) -> bool {
+        let ir::Block::Paragraph(paragraph) = block else {
+            return false;
+        };
+        let mark = self.ir.run_style(paragraph.mark());
+        mark.is_some_and(ir::RunStyle::hidden)
+    }
+
     /// Whether `block` is a paragraph hidden whole: its mark hidden (`w:vanish`), and all it
     /// holds hidden too, which Word lays out with no room at all. Word's reference of
     /// `word-rules/E-hidden-pictures.docx`, case 06, puts the line after such a paragraph
@@ -673,7 +690,7 @@ impl<'a> Translator<'a> {
             | ir::Inline::NoBreakHyphen { style, .. } => hidden(*style),
             _ => false,
         };
-        hidden(paragraph.mark())
+        self.hides_mark(block)
             && paragraph.list().is_none()
             && paragraph.inlines().iter().all(|inline| match inline {
                 ir::Inline::Field(field) => {

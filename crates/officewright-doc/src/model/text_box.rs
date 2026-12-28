@@ -26,11 +26,12 @@ const INSETS: [f64; 4] = [91_440.0, 45_720.0, 91_440.0, 45_720.0];
 
 /// The properties of a `v:textbox`'s `style` that Word reads and the readers take
 /// (MS-OI29500, Part 4, §19.1.2.22(h)).
-const TEXT_BOX_STYLE: [&str; 5] = [
+const TEXT_BOX_STYLE: [&str; 6] = [
     "layout-flow",
     "mso-layout-flow-alt",
     "mso-fit-shape-to-text",
     "mso-next-textbox",
+    "mso-wrap-style",
     "v-text-anchor",
 ];
 
@@ -390,6 +391,20 @@ impl<'a> TextBox<'a> {
         }
     }
 
+    /// Whether its text wraps at the width of the box: not where `wps:bodyPr` has `wrap`
+    /// `none`, or the `style` of the VML shape or its `v:textbox` `mso-wrap-style:none`. The
+    /// layout wraps it all the same.
+    // reason: only the translation into the layout IR asks for it.
+    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+    pub(crate) fn wraps_text(self) -> bool {
+        wraps_text(
+            self.shape,
+            self.vml(),
+            &self.document.names,
+            &mut |_, _, _| {},
+        )
+    }
+
     /// Whether it has a shadow, a reflection, a glow, soft edges or a 3-D effect: in its
     /// `wps:spPr`, as a picture has them in its `pic:spPr`, or, in VML, a `v:shadow` that is
     /// on. The effects of the theme's format scheme its style names (`a:effectRef`) are
@@ -666,6 +681,7 @@ pub(crate) fn check(holder: Element<'_>, names: &Names, report: Report<'_>) {
         insets(shape, vml, names, report);
         vertical_anchor(shape, vml, names, report);
         grows_to_fit(shape, vml, names, report);
+        wraps_text(shape, vml, names, report);
         overflow(shape, vml, names, report);
         rotation(shape, vml, names, report);
         text_direction(shape, vml, names, report);
@@ -805,7 +821,7 @@ fn body<'a>(shape: Element<'a>, names: &Names) -> Option<Element<'a>> {
 }
 
 /// The declarations of a `v:textbox`'s `style` that the readers take.
-fn text_box_style<'a>(text_box: Element<'a>) -> Style<'a, 5> {
+fn text_box_style<'a>(text_box: Element<'a>) -> Style<'a, 6> {
     Style::new(
         "textbox",
         text_box.attribute(&[None], "style").unwrap_or_default(),
@@ -916,6 +932,26 @@ fn grows_to_fit(
         None => body(shape, names)
             .is_some_and(|body| child(body, names, &names.a, "spAutoFit").is_some()),
     }
+}
+
+fn wraps_text(
+    shape: Element<'_>,
+    vml: Option<Element<'_>>,
+    names: &Names,
+    report: Report<'_>,
+) -> bool {
+    let wraps = |value: &str| match value {
+        "square" => Some(true),
+        "none" => Some(false),
+        _ => None,
+    };
+    match vml {
+        Some(text_box) => vml::shape_style(shape)
+            .read("mso-wrap-style", wraps, report)
+            .or_else(|| text_box_style(text_box).read("mso-wrap-style", wraps, report)),
+        None => body(shape, names).and_then(|body| value(body, names, "wrap", wraps, report)),
+    }
+    .unwrap_or(true)
 }
 
 /// What a text box asks for where its text is taller than it (ST_TextVertOverflowType).

@@ -294,15 +294,29 @@ fn a_box_whose_text_is_not_laid_out_as_word_does_keeps_its_height_and_all_its_te
             p("x")
         ))
     };
+    // VML says how the text wraps in the style of the shape, as Word writes it, or of the
+    // `v:textbox`.
+    let in_vml = |shape: &str, text_box: &str, fit: &str| {
+        let fit = if fit.is_empty() { "f" } else { "t" };
+        pict(&format!(
+            r#"<v:rect style="width:100pt;height:50pt;{shape}"><v:textbox style="{text_box}mso-fit-shape-to-text:{fit}"><w:txbxContent>{}</w:txbxContent></v:textbox></v:rect>"#,
+            p("x")
+        ))
+    };
+    let vml_shape = |fit: &str| in_vml("mso-wrap-style:none", "", fit);
+    let vml_text_box = |fit: &str| in_vml("", "mso-wrap-style:none;", fit);
     let fit = "<a:spAutoFit/>";
     let with = |attributes: &'static str| move |fit: &str| boxed(&p("x"), attributes, fit);
     let (runs_on, cut) = (ir::TextBoxFit::RunsOn, ir::TextBoxFit::Cut);
     type Box<'a> = &'a dyn Fn(&str) -> String;
-    let cases: [(&str, Box<'_>, ir::TextBoxFit); 5] = [
+    let cases: [(&str, Box<'_>, ir::TextBoxFit); 8] = [
         ("vertical text", &with(r#"vert="vert270""#), runs_on),
         ("columns", &with(r#"numCol="2""#), runs_on),
         ("WordArt", &with(r#"fromWordArt="1""#), runs_on),
         ("a chain", &chained, runs_on),
+        ("one line", &with(r#"wrap="none""#), runs_on),
+        ("one line, by the VML shape", &vml_shape, runs_on),
+        ("one line, by the v:textbox", &vml_text_box, runs_on),
         ("an ellipse", &shaped, cut),
     ];
     for (name, run, unfitted) in cases {
@@ -317,7 +331,7 @@ fn a_box_whose_text_is_not_laid_out_as_word_does_keeps_its_height_and_all_its_te
 }
 
 #[test]
-fn a_fitted_text_box_whose_text_is_not_word_s_keeps_the_height_written() {
+fn a_text_box_that_lacks_text_or_keeps_paragraphs_apart_is_not_fitted_nor_cut_for_it() {
     let fitted = |content: &str| boxed(content, "", "<a:spAutoFit/>");
     let shape = pict(r#"<v:oval style="width:80pt;height:40pt"/>"#);
     let mark = |inside: &str| {
@@ -339,6 +353,33 @@ fn a_fitted_text_box_whose_text_is_not_word_s_keeps_the_height_written() {
     let body: String = cases.iter().map(|(content, _)| fitted(content)).collect();
     let translation = translate(&open(&format!("<w:p>{body}</w:p>")));
     let expected: Vec<ir::TextBoxFit> = cases.iter().map(|&(_, fit)| fit).collect();
+    assert_eq!(fits(&translation), expected, "{:?}", listed(&translation));
+    // Paragraphs that Word joins make fewer lines than ours in a box of a written height too:
+    // those whose mark is deleted, or hidden while their text shows, before another paragraph.
+    // What is left out makes no more lines than Word has.
+    let cut = ir::TextBoxFit::Cut;
+    let hidden = mark("<w:vanish/>");
+    let unseen = "<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr></w:p>";
+    let table = "<w:tbl><w:tblGrid><w:gridCol w:w=\"900\"/></w:tblGrid><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>";
+    let cases = [
+        (p("x"), to_text, cut),
+        (format!("{deleted}{}", p("z")), runs_on, runs_on),
+        (format!("{hidden}{}", p("z")), runs_on, runs_on),
+        (deleted.clone(), to_text, cut),
+        (hidden.clone(), to_text, cut),
+        (format!("{unseen}{}", p("z")), to_text, cut),
+        (format!("{deleted}{table}{}", p("z")), to_text, cut),
+        (format!("<w:p>{shape}</w:p>"), runs_on, cut),
+    ];
+    let body: String = cases
+        .iter()
+        .flat_map(|(content, ..)| [fitted(content), boxed(content, "", "")])
+        .collect();
+    let translation = translate(&open(&format!("<w:p>{body}</w:p>")));
+    let expected: Vec<ir::TextBoxFit> = cases
+        .iter()
+        .flat_map(|&(_, fitted, written)| [fitted, written])
+        .collect();
     assert_eq!(fits(&translation), expected, "{:?}", listed(&translation));
     // Past the most entries the list keeps, what is left out counts all the same.
     let many = format!(

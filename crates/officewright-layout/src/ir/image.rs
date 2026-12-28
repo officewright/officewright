@@ -184,8 +184,9 @@ pub enum TextBoxFit {
     /// The frame is as tall as the object that shows the box says, and text taller than the
     /// room is cut off at the bottom inset. Word's render of
     /// `word-rules/E-textbox-anchor.docx` (cases 04 to 06) shows that text is cut off,
-    /// though the default of `vertOverflow` is `overflow`; that the inset is where, not the
-    /// frame or the last whole line, is a hypothesis.
+    /// though the default of `vertOverflow` is `overflow`, and that the frame is not where;
+    /// that the inset is, not the end of the last whole line, is a hypothesis, and so is that
+    /// a box whose insets leave no room cuts nothing off.
     #[default]
     Cut,
     /// The frame is as tall as the text needs, whatever the object says (`a:spAutoFit`; in
@@ -197,7 +198,7 @@ pub enum TextBoxFit {
     ToText,
     /// The frame is as tall as the object says, and text taller than the room runs on past
     /// its bottom. For a box whose text is not laid out here as Word lays it out, such as
-    /// vertical text drawn across: to cut it off would hide text that Word shows.
+    /// vertical text drawn across or text that Word does not wrap: to cut it off would hide text that Word shows.
     RunsOn,
 }
 

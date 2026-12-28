@@ -347,9 +347,9 @@ impl<'a> Translator<'a> {
         let in_text_box = std::mem::replace(&mut self.in_text_box, true);
         let inside = text_box.width().unwrap_or_default().0 - insets.left().0 - insets.right().0;
         let outer = std::mem::replace(&mut self.text_width, Pt(inside.max(0.0)));
-        let gaps = self.gaps;
+        let (gaps, apart) = (self.gaps, self.apart);
         let blocks = self.blocks(text_box.blocks());
-        let fit = text_box_fit(text_box, self.gaps == gaps);
+        let fit = text_box_fit(text_box, self.gaps == gaps, self.apart != apart);
         self.text_width = outer;
         self.in_text_box = in_text_box;
         self.path.truncate(depth);
@@ -824,13 +824,16 @@ fn wrap_side(side: Option<WrapSide>) -> ir::WrapSide {
 }
 
 /// How tall the frame of `text_box` is, whose text is `whole` in the IR or lacks something of
-/// Word's. Word cuts off or fits the text as it lays it out itself. Where ours is laid out
-/// otherwise, its height says nothing of Word's: the frame keeps the height written, and no
-/// text is cut off. That is so for a chain of boxes, whose text is all in the first, vertical
-/// text, columns and WordArt; and, for a box fitted to its text, where something is left out
-/// or the box is shaped, since Word keeps the text inside the shape.
-fn text_box_fit(text_box: TextBox<'_>, whole: bool) -> ir::TextBoxFit {
-    let otherwise = text_box.is_linked()
+/// Word's, and may keep `apart` paragraphs that Word joins. Word cuts off or fits the text as it
+/// lays it out itself. Where ours is laid out otherwise, its height says nothing of Word's: the
+/// frame keeps the height written, and no text is cut off. That is so for a chain of boxes,
+/// whose text is all in the first, vertical text, columns, WordArt, text that does not wrap and
+/// paragraphs kept apart; and, for a box fitted to its text, where something is left out or the
+/// box is shaped, since Word keeps the text inside the shape.
+fn text_box_fit(text_box: TextBox<'_>, whole: bool, apart: bool) -> ir::TextBoxFit {
+    let otherwise = apart
+        || !text_box.wraps_text()
+        || text_box.is_linked()
         || text_box.text_direction() != TextBoxDirection::Horizontal
         || text_box.columns() > 1
         || text_box.is_word_art();
