@@ -16,8 +16,8 @@ use unicode_script::{Script, UnicodeScript};
 use super::super::{
     Bounds, Drawn, PDF_LIMIT, Painter, SYNTHETIC_BOLD_STROKE, SYNTHETIC_ITALIC_SKEW,
 };
-use super::cut::shape;
-use super::{Place, Reached, shows};
+use super::cut::{Cropped, shape};
+use super::{Notes, Place, Reached, shows};
 use crate::display::{Decoration, decoration};
 use crate::fonts::{Choice, PictureFont};
 use crate::ir::FontDesign;
@@ -92,9 +92,28 @@ struct Sized {
     descent: f64,
 }
 
+/// The ink of a glyph from where it stands, in points along the line and up from it: its least
+/// and its greatest point.
+type Ink = ((f64, f64), (f64, f64));
+
+/// What shows of a letter, or of one with the marks on it: the most of what does of each.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Seen {
+    Nothing,
+    /// Its place, but it has no ink, as a space.
+    Blank,
+    /// Some of its place, and the font does not say where in it its ink is.
+    Perhaps,
+    /// Some of its ink.
+    Ink,
+}
+
+/// What a text draws, and what the report says of its fonts if it is.
+pub(super) type Text<'t> = (Vec<Drawn>, Vec<Said<'t>>);
+
 /// What the report says of the fonts of a text once it is drawn.
 #[derive(Clone)]
-enum Said<'t> {
+pub(super) enum Said<'t> {
     Substituted(Arc<PictureFont>),
     /// Symbols of this family are drawn as Unicode characters.
     Symbols(&'t str),
@@ -104,38 +123,40 @@ enum Said<'t> {
 }
 
 impl Painter<'_, '_, '_> {
-    /// What each text of `picture` at `place` draws, of which only what is in `visible` shows;
-    /// or why one that shows cannot be drawn, with nothing of the others in the report then,
-    /// but for what is wrong with the files of the fonts.
-    pub(super) fn texts(
+    /// What each text of `picture` at `place` draws, of which only what is in `visible` shows,
+    /// and what the painter noted of the files of their fonts; or why one that shows cannot be
+    /// drawn. Nothing of it is in the report yet: that is for [`report`](Self::report).
+    pub(super) fn texts<'t>(
         &mut self,
-        picture: &Metafile,
+        picture: &'t Metafile,
         place: &Place,
         visible: Bounds,
-    ) -> Result<Vec<Vec<Drawn>>, Why> {
+    ) -> Result<(Vec<Text<'t>>, Notes), Why> {
         let before = std::mem::take(&mut self.notes);
-        let mut said = Vec::new();
-        let drawn = self.drawn_texts(picture, place, visible, &mut said);
+        let drawn = self.drawn_texts(picture, place, visible);
         let noted = std::mem::replace(&mut self.notes, before);
-        if drawn.is_ok() {
-            for (kind, location, message) in noted.entries {
-                self.notes.add(kind, &location, message);
-            }
-            let here = Location::default();
-            for said in said {
-                match said {
-                    Said::Substituted(font) => self.fonts.report_picture_font(&font),
-                    Said::Symbols(family) => self.fonts.report_symbols(family, &here),
-                    Said::Other(family, face, ch, true) => {
-                        self.fonts.report_script(family, face, ch, &here);
-                    }
-                    Said::Other(family, face, ch, false) => {
-                        self.fonts.report_fallback(family, face, ch, &here);
-                    }
+        drawn.map(|drawn| (drawn, noted))
+    }
+
+    /// Puts into the report what is `said` of the fonts of the texts that are in the PDF, and what
+    /// was `noted` of the files of the fonts.
+    pub(super) fn report(&mut self, said: Vec<Said<'_>>, noted: Notes) {
+        for (kind, location, message) in noted.entries {
+            self.notes.add(kind, &location, message);
+        }
+        let here = Location::default();
+        for said in said {
+            match said {
+                Said::Substituted(font) => self.fonts.report_picture_font(&font),
+                Said::Symbols(family) => self.fonts.report_symbols(family, &here),
+                Said::Other(family, face, ch, true) => {
+                    self.fonts.report_script(family, face, ch, &here);
+                }
+                Said::Other(family, face, ch, false) => {
+                    self.fonts.report_fallback(family, face, ch, &here);
                 }
             }
         }
-        drawn
     }
 
     fn drawn_texts<'t>(
@@ -143,8 +164,8 @@ impl Painter<'_, '_, '_> {
         picture: &'t Metafile,
         place: &Place,
         visible: Bounds,
-        said: &mut Vec<Said<'t>>,
-    ) -> Result<Vec<Vec<Drawn>>, Why> {
+    ) -> Result<Vec<Text<'t>>, Why> {
+        let shown = (visible, place.cropped(visible));
         let texts = picture.steps().iter().filter_map(|step| match step {
             Step::Text(text) => Some(&**text),
             _ => None,
@@ -160,16 +181,16 @@ impl Painter<'_, '_, '_> {
                 Err(why) if shows(text) => return Err(why),
                 // Nothing to see at a place that is not known, where another may go on.
                 Err(_) => {
-                    all.push(Vec::new());
+                    all.push(Text::default());
                     continue;
                 }
             };
             let at = at.filter(|_| text.follows).unwrap_or(place.of(text.at));
-            let mut drawn = Vec::new();
+            let mut drawn = Text::default();
             end = Ok(None);
             let goes_on = texts.peek().is_some_and(|next| next.follows);
             if let Some(lie) = Lie::new(text, place, at).filter(|_| goes_on || shows(text)) {
-                match self.text(text, &lie, visible, (said, &mut drawn)) {
+                match self.text(text, &lie, shown, &mut drawn) {
                     // One that does not show takes nothing away, unless another goes on where
                     // it would have ended.
                     Err((why, false)) => end = Err(why),
@@ -188,8 +209,8 @@ impl Painter<'_, '_, '_> {
         &mut self,
         text: &'t metafile::Text,
         lie: &Lie,
-        visible: Bounds,
-        (said, drawn): (&mut Vec<Said<'t>>, &mut Vec<Drawn>),
+        (visible, cropped): (Bounds, Cropped),
+        (drawn, said): &mut Text<'t>,
     ) -> Result<(f64, f64), (Why, bool)> {
         let mut own = Vec::new();
         let (family, design) = family(&text.font);
@@ -244,15 +265,23 @@ impl Painter<'_, '_, '_> {
             _ => left + line.length,
         };
         let ended = lie.of((ended, 0.0));
-        if !seen {
+        // Letters that lean, are bold or reach out of their place come farther than the line.
+        let out = sized.size * sized.scale.max(1.0);
+        let (low_ink, high_ink) = ((low.0 - out, low.1 - out), (high.0 + out, high.1 + out));
+        if !(shows(text) && lie.comes_into(low_ink, high_ink, visible)) {
             return Ok(ended);
         }
         if let Some(color) = text.background {
             let bar = ((left, low.1), (line.length, high.1 - low.1));
             drawn.extend(lie.bar(bar, visible).map(|bar| Drawn::Fill(bar, color)));
         }
-        let glyphs = self.runs(&line, (left, baseline), &sized, (lie, visible), text.color);
-        drawn.extend(glyphs.map_err(|why| (why, true))?);
+        let within = (lie, visible, cropped);
+        let glyphs = self.runs(&line, (left, baseline), &sized, within, text.color);
+        let glyphs = glyphs.map_err(|why| (why, true))?;
+        if !glyphs.is_empty() {
+            said.append(&mut own);
+        }
+        drawn.extend(glyphs);
         let lines = [
             (text.font.underline, Decoration::Underline),
             (text.font.strikethrough, Decoration::Strikeout),
@@ -264,7 +293,6 @@ impl Painter<'_, '_, '_> {
             let bar = lie.bar(((left, bottom), (line.length, thick)), visible);
             drawn.extend(bar.map(|bar| Drawn::Fill(bar, text.color)));
         }
-        said.append(&mut own);
         Ok(ended)
     }
 
@@ -423,40 +451,122 @@ impl Painter<'_, '_, '_> {
         })
     }
 
-    /// The glyphs of `line`, which starts at `start` as `lie` measures, that show in the box
-    /// `visible`, or why they cannot be drawn. What a crop hides of a text is not in the PDF: a
-    /// letter is there, whole, when some of its width and of the line's height shows.
+    /// Where the ink of `glyph` in the face `choice` is, `Some(None)` for one without any; `None`
+    /// where the font does not say it.
+    fn ink(&mut self, choice: &Choice, glyph: GlyphId, sized: &Sized) -> Option<Option<Ink>> {
+        let face = self.fonts.face(choice.face?)?;
+        let around = face.face().glyph_bounding_box(glyph)?;
+        let unit = sized.size / f64::from(face.face().units_per_em().max(1));
+        let [left, bottom, right, top] = [
+            around.x_min(),
+            around.y_min(),
+            around.x_max(),
+            around.y_max(),
+        ]
+        .map(|edge| f64::from(edge) * unit);
+        if left >= right || bottom >= top {
+            return Some(None);
+        }
+        let lean = if choice.synthetic_italic {
+            SYNTHETIC_ITALIC_SKEW
+        } else {
+            0.0
+        };
+        let bolder = if choice.synthetic_bold {
+            sized.size * SYNTHETIC_BOLD_STROKE / 2.0
+        } else {
+            0.0
+        };
+        Some(Some((
+            (left * sized.scale + lean * bottom - bolder, bottom - bolder),
+            (right * sized.scale + lean * top + bolder, top + bolder),
+        )))
+    }
+
+    /// Whether `letter` of `line`, which starts at `start`, shows. Where its font does not say
+    /// where its ink is, the letter's width and the line's height count, as long as what shows
+    /// does not end within that height at the edge of a crop.
+    fn seen(
+        &mut self,
+        letter: &Letter,
+        line: &Line,
+        start: (f64, f64),
+        sized: &Sized,
+        (lie, visible, cropped): (&Lie, Bounds, Cropped),
+    ) -> Seen {
+        let x = start.0 + letter.x;
+        let choice = line.faces.get(letter.face);
+        let ink = choice.and_then(|choice| self.ink(choice, letter.glyph, sized));
+        if let Some(Some((low, high))) = ink {
+            let of = |(along, up): (f64, f64)| (x + along, start.1 + up);
+            return if lie.comes_into(of(low), of(high), visible) {
+                Seen::Ink
+            } else {
+                Seen::Nothing
+            };
+        }
+        // Most marks are drawn to the left of their place.
+        let em = sized.size * sized.scale;
+        let back = if letter.is_mark() { em } else { 0.0 };
+        let low = (x - back, start.1 - sized.descent);
+        let high = (x + letter.width, start.1 + sized.ascent);
+        if !lie.comes_into(low, high, visible) {
+            Seen::Nothing
+        } else if letter.character.is_whitespace() || ink.is_some() {
+            Seen::Blank
+        } else if cropped.holds_height([low, high].map(|(x, _)| {
+            let ends = [low.1 + SEEN, high.1 - SEEN];
+            ends.map(|y| lie.of((x, y)))
+        })) {
+            Seen::Ink
+        } else {
+            Seen::Perhaps
+        }
+    }
+
+    /// The glyphs of `line`, which starts at `start` as `lie` measures, that show, or why they
+    /// cannot be drawn. What a crop hides of a text is not in the PDF: a letter is there, whole
+    /// and with the marks on it, when some of its ink or of theirs shows.
     fn runs(
         &mut self,
         line: &Line,
         start: (f64, f64),
         sized: &Sized,
-        (lie, visible): (&Lie, Bounds),
+        within: (&Lie, Bounds, Cropped),
         color: officewright_core::Color,
     ) -> Result<Vec<Drawn>, Why> {
-        let (bottom, top) = (start.1 - sized.descent, start.1 + sized.ascent);
-        // Whether the letter that marks after it stand on shows, once there is one.
-        let mut base = None;
+        let (lie, ..) = within;
         let mut shown = Vec::new();
-        for letter in &line.letters {
-            let x = start.0 + letter.x;
-            let seen = match base.filter(|_| letter.is_mark()) {
-                Some(seen) => seen,
-                None => {
-                    // Most marks are drawn to the left of their place.
-                    let em = sized.size * sized.scale;
-                    let back = if letter.is_mark() { em } else { 0.0 };
-                    lie.comes_into((x - back, bottom), (x + letter.width, top), visible)
+        // Whether a letter shows, and whether one is hidden.
+        let (mut some, mut hidden) = (false, false);
+        for letters in line.letters.chunk_by(|_, next| next.is_mark()) {
+            let seen = letters
+                .iter()
+                .map(|letter| self.seen(letter, line, start, sized, within));
+            match seen.max() {
+                Some(Seen::Ink) => some = true,
+                Some(Seen::Blank) => {}
+                Some(Seen::Perhaps) => {
+                    return Err(
+                        "the edge of what shows runs along a line of it whose font does not say \
+                         where the ink of its letters is"
+                            .to_owned(),
+                    );
                 }
-            };
-            if !letter.is_mark() {
-                base = Some(seen);
+                _ => {
+                    hidden = true;
+                    continue;
+                }
             }
-            let (right, up) = lie.of((x, start.1));
-            // Within what a PDF holds, with room for the rounding of a turn.
-            if seen && right.abs().max(up.abs()) < PDF_LIMIT - 1.0 {
-                shown.push(letter);
-            }
+            shown.extend(letters.iter().filter(|letter| {
+                let (right, up) = lie.of((start.0 + letter.x, start.1));
+                // Within what a PDF holds, with room for the rounding of a turn.
+                right.abs().max(up.abs()) < PDF_LIMIT - 1.0
+            }));
+        }
+        // The spaces of a text that is hidden tell how long its words are.
+        if hidden && !some {
+            return Ok(Vec::new());
         }
         let mut drawn = Vec::new();
         for letters in shown.chunk_by(|a, b| a.face == b.face) {
@@ -702,7 +812,7 @@ fn reordered(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{bounds, drawn_with, ids};
-    use super::super::{MAX_COST, Metafiles};
+    use super::super::{CHARACTER_COST, MAX_COST, Metafiles, PATH_COST};
     use super::*;
     use crate::fonts::Fonts;
     use crate::ir::{Document, FontDescription};
@@ -1049,8 +1159,9 @@ mod tests {
             shown(0, "AAAA", [-23, 50]),
             ["text \"AAA\" 20 at -11 50 [0.0, 12.0, 24.0]"]
         );
-        // A line that only touches the upper or the lower edge, and one that comes over it.
-        for (y, lines) in [(-5, 0), (-4, 1), (118, 0), (117, 1)] {
+        // Letters whose ink, 14 pt up from the baseline, only touches the upper or the lower edge,
+        // and ones that come over it.
+        for (y, lines) in [(0, 0), (1, 1), (114, 0), (113, 1)] {
             assert_eq!(shown(0, "A", [50, y]).len(), lines, "{y}");
         }
         // Upwards, from below the lower edge to above the upper one.
@@ -1075,6 +1186,131 @@ mod tests {
         assert!(after.starts_with("text \"A\" 20 at -2.5"), "{after}");
     }
 
+    /// In a font that does not say where the ink of its glyphs is.
+    const NOTO: Asked<'_> = Asked {
+        family: "Noto Sans",
+        ..PLAIN
+    };
+
+    /// What `records` in [`NOTO`] draw in `visible` of a picture as large as [`square`].
+    fn in_noto(records: &[Record], visible: Bounds) -> Said {
+        let noto = include_bytes!("../../../../../tests/fonts/noto/NotoSans-Regular.otf");
+        let book = book(vec![noto.to_vec()]);
+        picture(Fonts::new(&book), records, square(), visible)
+    }
+
+    #[test]
+    fn a_row_hidden_up_to_its_ink_is_not_in_the_pdf() {
+        // The lower and the upper half of the picture show. The line is 18 pt high above its
+        // baseline and 5 pt below, and the ink of an A is 14 pt high.
+        let (lower, upper) = (
+            bounds(0.0, 0.0, 100.0, 50.0),
+            bounds(0.0, 50.0, 100.0, 50.0),
+        );
+        let book = book(vec![minimal()]);
+        let shown = |asked, text: &str, at, visible| {
+            let records = [on_the_baseline(), font(asked), vec![write(text, at, &[])]].concat();
+            let (lines, notes, report) = picture(Fonts::new(&book), &records, square(), visible);
+            assert_eq!(notes, [""; 0]);
+            (lines.expect("a drawing"), !report.is_empty())
+        };
+        // Nor do its spaces tell where its words end, and the report names no font for it.
+        let missing = Asked {
+            family: "Not There",
+            ..PLAIN
+        };
+        for (y, visible, there) in [
+            (50, lower, false),
+            (51, lower, true),
+            (64, upper, false),
+            (63, upper, true),
+        ] {
+            let (lines, report) = shown(missing, "A A", [10, y], visible);
+            assert_eq!((lines.len(), report), (there.into(), there), "{y}");
+        }
+        // Of its background and the line under it what shows is there.
+        let lined = Asked {
+            flags: [0, 1, 0, 0],
+            ..missing
+        };
+        let (lines, report) = shown(lined, "A A", [10, 50], lower);
+        assert_eq!((lines.len(), report), (1, false), "{lines:?}");
+        assert!(lines[0].starts_with("fill"), "{lines:?}");
+        // The ink of the acute is 2 to 5 pt right of its place.
+        for (x, there) in [(-5, false), (-4, true), (97, true), (98, false)] {
+            let (lines, _) = shown(PLAIN, "\u{B4}", [x, 30], square());
+            assert_eq!(lines.len(), usize::from(there), "{x}");
+        }
+        // A letter that leans comes 4.7 pt farther to the right, and one made bold a third of a
+        // point farther each way.
+        let leaning = Asked {
+            flags: [1, 0, 0, 0],
+            ..PLAIN
+        };
+        let bold = Asked {
+            weight: 700,
+            ..PLAIN
+        };
+        for (asked, at, there) in [
+            (PLAIN, [-14, 30], false),
+            (leaning, [-14, 30], true),
+            (leaning, [-17, 30], false),
+            (bold, [10, 50], true),
+        ] {
+            let (lines, _) = shown(asked, "A", at, if at[1] == 30 { square() } else { lower });
+            assert_eq!(lines.len(), usize::from(there), "{at:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_that_may_be_hidden_makes_the_picture_a_grey_box() {
+        let lower = bounds(0.0, 0.0, 100.0, 50.0);
+        let drawn = |text: &str, at, turned, visible| {
+            let asked = Asked { turned, ..NOTO };
+            let records = [on_the_baseline(), font(asked), vec![write(text, at, &[])]].concat();
+            in_noto(&records, visible)
+        };
+        // The line is about 21 pt high above its baseline and 6 pt below.
+        for (y, visible, lines) in [
+            // Above what shows, across its edge, and below that.
+            (40, lower, Some(0)),
+            (50, lower, None),
+            (60, lower, None),
+            (75, lower, Some(1)),
+            // Across the picture's own edges, where no crop hides anything.
+            (98, lower, Some(1)),
+            (5, square(), Some(1)),
+        ] {
+            let (found, notes, report) = drawn("Hg 1", [10, y], 0, visible);
+            assert_eq!(found.map(|found| found.len()), lines, "{y}");
+            assert_eq!(report, [""; 0]);
+            let why = "the edge of what shows runs along a line of it whose font does not say";
+            assert_eq!(notes.len(), usize::from(lines.is_none()), "{notes:?}");
+            assert!(notes.iter().all(|note| note.contains(why)), "{notes:?}");
+        }
+        // Spaces have no ink to be hidden.
+        let lined = Asked {
+            flags: [0, 1, 0, 0],
+            ..NOTO
+        };
+        let blank = [
+            on_the_baseline(),
+            font(lined),
+            vec![write("  ", [10, 55], &[])],
+        ]
+        .concat();
+        assert_eq!(in_noto(&blank, lower).1, [""; 0]);
+        // A letter turned in a strip narrower than the line is high: its foot shows where it begins
+        // and its head where it ends, but nowhere both.
+        let strip = bounds(44.0, 0.0, 12.0, 100.0);
+        assert_eq!(drawn("H", [50, 50], 450, strip).0, None);
+        // Upwards across the edge: the letters are there up to the one that it cuts.
+        let (found, notes, _) = drawn("HHHHHH", [50, 90], 900, lower);
+        assert_eq!(notes, [""; 0]);
+        let found = found.expect("a drawing").concat();
+        assert!(found.starts_with("text \"HHH\" 20 at 50 10"), "{found}");
+    }
+
     #[test]
     fn a_mark_shows_with_the_letter_it_stands_on() {
         let book = book(vec![with_combining_acute(minimal())]);
@@ -1085,12 +1321,17 @@ mod tests {
             assert_eq!(notes, [""; 0]);
             lines.expect("a drawing")
         };
-        // Each mark is placed at the end of its letter, that of the letter before the left edge
-        // within the picture and the other one past it.
+        // Each mark is placed at the end of its letter, and its ink is right of there. One in the
+        // picture has its letter with it, also where that is past the left edge.
         assert_eq!(
             shown([-12, 50]),
-            ["text \"A\\u{301}\" 20 at 0 50 [0.0, 12.0]"]
+            ["text \"A\\u{301}A\\u{301}\" 20 at -12 50 [0.0, 12.0, 12.0, 24.0]"]
         );
+        assert_eq!(
+            shown([-24, 50]),
+            ["text \"A\\u{301}\" 20 at -12 50 [0.0, 12.0]"]
+        );
+        // One past the right edge is there with its letter.
         assert_eq!(
             shown([88, 50]),
             ["text \"A\\u{301}\" 20 at 88 50 [0.0, 12.0]"]
@@ -1110,11 +1351,21 @@ mod tests {
         let mark = |at| shown(with_combining_acute(minimal()), "\u{301}A", at);
         let both = |x| format!("text \"\\u{{301}}A\" 20 at {x} 50 [0.0, 12.0]");
         assert_eq!(mark([10, 50]), [both(10)]);
-        // At the left edge, and past the right one, over which it may reach.
+        // At the left edge, at the right one, and past it.
         assert_eq!(mark([0, 50]), [both(0)]);
-        let alone = ["text \"\\u{301}\" 20 at 101 50 [0.0]"];
-        assert_eq!(mark([101, 50]), alone);
-        assert_eq!(mark([121, 50]), [""; 0]);
+        let alone = |x| [format!("text \"\\u{{301}}\" 20 at {x} 50 [0.0]")];
+        assert_eq!(mark([99, 50]), alone(99));
+        assert_eq!(mark([101, 50]), [""; 0]);
+        // A font that does not say where the mark's ink is may have it left of its place.
+        let set = [on_the_baseline(), font(NOTO)].concat();
+        let records = |x| [set.clone(), vec![write("\u{301}", [x, 50], &[])]].concat();
+        for (x, drawn) in [(101, true), (121, false)] {
+            let (lines, notes, _) = in_noto(&records(x), square());
+            assert_eq!(
+                (lines.expect("a drawing").len(), notes.len()),
+                (usize::from(drawn), 0)
+            );
+        }
         // The hyphen after a letter that is hidden, and one that is hidden after a letter.
         let hyphen = |text, at| shown(with_soft_hyphen(minimal()), text, at);
         let dash = |x| [format!("text \"\\u{{ad}}\" 20 at {x} 50 [0.0]")];
@@ -1300,6 +1551,47 @@ mod tests {
         let picture = fonts.for_picture("Not There", false, false, FontDesign::SansSerif);
         let own = fonts.choose("Not There", false, false);
         assert_ne!(picture.choice.face, own.face);
+    }
+
+    #[test]
+    fn the_report_names_no_font_of_a_text_that_is_not_drawn() {
+        let missing = Asked {
+            family: "Not There",
+            ..PLAIN
+        };
+        let text = [
+            on_the_baseline(),
+            font(missing),
+            vec![write("A", [10, 50], &[])],
+        ]
+        .concat();
+        let book = book(vec![minimal()]);
+        let report = |records: &[Record], most| {
+            let records: Vec<(u32, &[i32])> = records
+                .iter()
+                .map(|(kind, data)| (*kind, &data[..]))
+                .collect();
+            let [id] = ids();
+            let mut metafiles = Metafiles::allowing(most);
+            let file = emf(100, 100, &records);
+            let within = (square(), bounds(0.0, 0.0, 100.0, 80.0));
+            let (lines, _, report) =
+                drawn_with(Fonts::new(&book), &mut metafiles, id, &file, within);
+            (lines.is_some(), !report.is_empty())
+        };
+        assert_eq!(report(&text, MAX_COST), (true, true));
+        // In a clip beside what shows.
+        let clip = vec![(30, vec![200, 200, 300, 300])];
+        assert_eq!(
+            report(&[clip, text.clone()].concat(), MAX_COST),
+            (true, false)
+        );
+        // In a picture with a curve for whose cutting there is no room.
+        let curve = vec![(85, vec![0, 0, 99, 99, 4, 0, 50, 50 << 16, 50 << 16 | 50])];
+        let records = [text, curve].concat();
+        assert_eq!(report(&records, MAX_COST), (true, true));
+        let own = 2 * PATH_COST + CHARACTER_COST + 1 + 3;
+        assert_eq!(report(&records, own), (false, false));
     }
 
     #[test]

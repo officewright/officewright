@@ -16,7 +16,8 @@ use crate::report::{Location, ReportKind};
 mod cut;
 mod text;
 
-use cut::{Cutter, TooMany};
+use cut::{Cropped, Cutter, TooMany};
+use text::{Said, Text};
 
 /// The most that the EMF and WMF pictures of a document [`cost`] together, each counted every
 /// time it is drawn. A picture of a few kilobytes in a header could otherwise make a PDF of any
@@ -125,22 +126,25 @@ impl Metafiles {
         // The room is taken even when the text then cannot be drawn, since the time is.
         self.left = left;
         // Before anything else, so that nothing is left of a picture without its text.
-        let texts = match painter.texts(metafile, &place, visible) {
+        let (texts, noted) = match painter.texts(metafile, &place, visible) {
             Ok(texts) => texts,
             Err(why) => {
                 unsupported(&mut painter.notes, without_text(&why));
                 return None;
             }
         };
-        let notes = &mut painter.notes;
-        let (mut cutter, mut said) = (Cutter::new(&place, visible, left), Notes::default());
+        let mut cutter = Cutter::new(&place, visible, left);
+        let mut said = (Notes::default(), Vec::new());
         let Ok(drawn) = steps(metafile, &place, texts, visible, &mut cutter, &mut said) else {
             // The time that the room stands for is gone.
             self.left = 0;
-            unsupported(notes, too_many());
+            unsupported(&mut painter.notes, too_many());
             return None;
         };
         self.left = cutter.left;
+        let (said, fonts) = said;
+        painter.report(fonts, noted);
+        let notes = &mut painter.notes;
         messages().for_each(|message| unsupported(notes, message));
         for (kind, location, message) in said.entries {
             notes.add(kind, &location, message);
@@ -153,8 +157,9 @@ impl Metafiles {
 fn too_many() -> String {
     format!(
         "EMF and WMF pictures past the first {MAX_COST} units of drawing in a document (one \
-         for each line and dash, three for each curve, {CHARACTER_COST} for each character, and \
-         {PATH_COST} more for each path and text) are drawn as grey boxes"
+         for each line and dash, three for each curve, {CHARACTER_COST} for each character, \
+         {PATH_COST} more for each path and text, and what cutting them at the edges of what shows \
+         adds) are drawn as grey boxes"
     )
 }
 
@@ -283,14 +288,15 @@ fn left_out_of_it(omission: Omission) -> String {
 }
 
 /// The steps of `picture` drawn at `place` inside `visible`, cut to it by `cutter`, with what each
-/// of its texts draws in `texts`.
-fn steps(
+/// of its texts draws in `texts`; what the report then says of them and of the fonts of the texts
+/// that no clip hides goes into the last.
+fn steps<'t>(
     picture: &Metafile,
     place: &Place,
-    texts: Vec<Vec<Drawn>>,
+    texts: Vec<Text<'t>>,
     visible: Bounds,
     cutter: &mut Cutter<'_>,
-    notes: &mut Notes,
+    (notes, fonts): &mut (Notes, Vec<Said<'t>>),
 ) -> Result<Vec<Drawn>, TooMany> {
     let mut texts = texts.into_iter();
     let (x, y, width, height) = visible;
@@ -309,8 +315,10 @@ fn steps(
             Step::PushClip { .. } if hiding > 0 => hiding += 1,
             Step::PopClip if hiding > 0 => hiding -= 1,
             Step::Text(_) => {
-                let text = texts.next().filter(|_| hiding == 0);
-                drawn.extend(text.into_iter().flatten());
+                if let Some((text, mut said)) = texts.next().filter(|_| hiding == 0) {
+                    drawn.extend(text);
+                    fonts.append(&mut said);
+                }
             }
             _ if hiding > 0 => {}
             Step::Fill {
@@ -327,7 +335,13 @@ fn steps(
                 thinned |=
                     width > MAX_LINE_WIDTH && place.reaches(path, width / 2.0 * halves, visible);
                 let lines = cutter.stroke(path, place.stroke(pen))?;
-                other_corners |= pointed && pen.miter_limit != MITER_LIMIT && !lines.is_empty();
+                // Where the picture's own limit is higher, a tip may show whose corner is past
+                // the edge, of which nothing is left.
+                let own = width.min(MAX_LINE_WIDTH) / 2.0 * pen.miter_limit;
+                other_corners |= pointed
+                    && pen.miter_limit != MITER_LIMIT
+                    && (!lines.is_empty()
+                        || pen.miter_limit > MITER_LIMIT && place.reaches(path, own, visible));
                 let lines = lines.into_iter();
                 drawn.extend(lines.map(|(path, stroke)| Drawn::Stroke(path, stroke)));
             }
@@ -381,6 +395,7 @@ fn steps(
 
 /// Where a picture's units are on the page.
 struct Place {
+    whole: Bounds,
     left: f64,
     top: f64,
     across: f64,
@@ -391,6 +406,7 @@ impl Place {
     /// That of `picture`, stretched over the box `whole`; `None` for a box past all numbers.
     fn new(picture: &Metafile, (left, bottom, width, height): Bounds) -> Option<Self> {
         let place = Self {
+            whole: (left, bottom, width, height),
             left: left.0,
             top: bottom.0 + height.0,
             across: width.0 / picture.width(),
@@ -398,6 +414,11 @@ impl Place {
         };
         let numbers = [place.left, place.top, place.across, place.down];
         numbers.into_iter().all(f64::is_finite).then_some(place)
+    }
+
+    /// What `visible` leaves of the picture.
+    fn cropped(&self, visible: Bounds) -> Cropped {
+        Cropped::new(self.whole, visible)
     }
 
     /// `point` on the page.
@@ -798,6 +819,24 @@ mod tests {
             let (_, notes) = inside(&records);
             let named = notes.iter().any(|note| note.starts_with("pointed corners"));
             assert_eq!((named, notes.len()), (reported, usize::from(reported)));
+        }
+        // A corner 6 pt past the edge that would come to a point 62 pt before it with the limit
+        // of the picture: nothing of it is there.
+        let (whole, left) = (
+            bounds(0.0, 0.0, 100.0, 100.0),
+            bounds(0.0, 0.0, 50.0, 100.0),
+        );
+        let pen = pen(mitred, 8, &[]);
+        let at = |x: i32, y: i32| y << 16 | x;
+        for (limit, x, reported) in [(30, 56, 1), (10, 56, 0), (12, 99, 0)] {
+            let corner = [0, 0, 99, 99, 3, at(x + 34, 48), at(x, 50), at(x + 34, 52)];
+            let set: [(u32, &[i32]); 4] =
+                [(58, &[limit]), (PEN, &pen), (SELECT, &[1]), (87, &corner)];
+            let [id] = ids();
+            let file = emf(100, 100, &set);
+            let (lines, notes) = drawn(&mut Metafiles::default(), id, &file, whole, left);
+            assert_eq!(lines.map(|lines| lines.len()), Some(2), "{limit}");
+            assert_eq!(notes.len(), reported, "{limit}: {notes:?}");
         }
     }
 

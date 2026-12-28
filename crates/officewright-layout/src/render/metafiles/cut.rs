@@ -53,6 +53,11 @@ struct Edges {
     most: At,
 }
 
+/// What a crop, or the page, leaves of a picture on the sides where it cuts some of it off;
+/// without an end on the others, where the picture ends by itself.
+#[derive(Clone, Copy)]
+pub(super) struct Cropped(Edges);
+
 /// One edge of a box.
 struct Side {
     /// Whether it is upright: the left or the right one.
@@ -124,6 +129,37 @@ pub(super) fn shape(corners: [At; 4], visible: Bounds) -> Option<pdf::GraphicsPa
     out.path
 }
 
+impl Cropped {
+    /// What `visible` leaves of the picture that fills the box `whole`.
+    pub(super) fn new(whole: Bounds, visible: Bounds) -> Self {
+        let (whole, mut left) = (Edges::of(whole), Edges::of(visible));
+        let ends = [
+            (&mut left.least.0, whole.least.0, f64::NEG_INFINITY),
+            (&mut left.least.1, whole.least.1, f64::NEG_INFINITY),
+            (&mut left.most.0, whole.most.0, f64::INFINITY),
+            (&mut left.most.1, whole.most.1, f64::INFINITY),
+        ];
+        for (edge, own, open) in ends {
+            if (*edge - own).abs() <= ROUNDING {
+                *edge = open;
+            }
+        }
+        Self(left)
+    }
+
+    /// Whether the box between two upright ends, each from its foot to its head, shows in all its
+    /// height somewhere along it.
+    pub(super) fn holds_height(&self, [start, end]: [[At; 2]; 2]) -> bool {
+        let ways = start.into_iter().zip(end);
+        let shares = ways.map(|(from, to)| self.0.stretch(from, to));
+        let both = shares.reduce(|foot, head| {
+            let (foot, head) = (foot?, head?);
+            Some((foot.0.max(head.0), foot.1.min(head.1)))
+        });
+        both.flatten().is_some_and(|(first, last)| first < last)
+    }
+}
+
 impl<'p> Cutter<'p> {
     /// Cuts the paths of a picture at `place`, of which only `visible` shows, for `left` units
     /// at most.
@@ -174,9 +210,10 @@ impl<'p> Cutter<'p> {
     ) -> Result<Vec<(pdf::GraphicsPath, pdf::Stroke)>, TooMany> {
         let half = stroke.width().0 / 2.0;
         let dashes = stroke.dash();
-        // A pattern of an odd number of lengths has dashes where the one before had gaps.
-        let turns = if dashes.len() % 2 == 1 { 2.0 } else { 1.0 };
-        let pattern = turns * dashes.iter().map(|length| length.0).sum::<f64>();
+        // A pattern of an odd number of lengths has dashes where the one before had gaps. Viewers
+        // start in the first of the two whatever the phase, so that both are written for one.
+        let both = dashes.repeat(1 + dashes.len() % 2);
+        let pattern = both.iter().map(|length| length.0).sum::<f64>();
         let dashed = pattern > 0.0;
         let square = stroke.cap() == pdf::LineCap::Square;
         let mut out = Written::default();
@@ -206,12 +243,12 @@ impl<'p> Cutter<'p> {
                     out.piece(&piece);
                     continue;
                 }
-                self.spend(PATH_COST + dashes.len() + 1)?;
+                self.spend(PATH_COST + both.len() + 1)?;
                 let mut own = Written::default();
                 own.piece(&piece);
                 // Only a pattern longer than a PDF is wide starts later than a PDF can say.
                 let phase = Pt(phase.min(PDF_LIMIT));
-                let stroke = stroke.clone().with_dash(dashes, phase);
+                let stroke = stroke.clone().with_dash(&both, phase);
                 others.extend(own.path.map(|path| (path, stroke)));
             }
         }
@@ -378,13 +415,31 @@ impl<'p> Cutter<'p> {
                     parts.push((part, if hidden { Kind::Hidden } else { Kind::Straight }));
                 })?;
             }
-            for (points, kind) in parts {
+            let last_part = parts.len().saturating_sub(1);
+            for (index, (points, kind)) in parts.into_iter().enumerate() {
+                let [first, a, b, last] = points;
+                let ends = (index == 0, index == last_part);
+                if kind == Kind::Straight && line.pointed && (ends.0 || ends.1) {
+                    // At a corner the line keeps the way of the curve, on which its next point
+                    // that bends it is: of the tip a small turn would make another.
+                    let (from_first, to_last) = (a != first, b != last);
+                    let next = if from_first { a } else { b };
+                    let before = if to_last { b } else { a };
+                    let bends = from_first || to_last;
+                    let mut from = first;
+                    let by = [(ends.0 && bends, next), (ends.1 && bends, before)];
+                    let by = by.into_iter().filter(|(there, _)| *there).map(|(_, by)| by);
+                    for to in by.chain([last]) {
+                        add([from, from, to, to], kind, distance(from, to));
+                        from = to;
+                    }
+                    continue;
+                }
                 let length = if line.dashed {
                     self.length(points, HALVINGS)?
                 } else {
                     0.0
                 };
-                let [first, .., last] = points;
                 let points = if kind == Kind::Straight {
                     [first, first, last, last]
                 } else {
@@ -1219,6 +1274,7 @@ mod tests {
         }
         // A line without a width ends at the edge, and shows nothing beside it.
         let place = Place {
+            whole: bounds(0.0, 0.0, 100.0, 100.0),
             left: 0.0,
             top: 100.0,
             across: 1.0,
@@ -1359,6 +1415,64 @@ mod tests {
         assert!(!bent[0].contains(" c"), "{bent:?}");
     }
 
+    /// The points of the only line in `lines`, whose name and settings take `words` words.
+    fn points(lines: &[String], words: usize) -> Vec<At> {
+        let [line] = lines else {
+            panic!("one line: {lines:?}")
+        };
+        let numbers = line.split(' ').skip(words);
+        let numbers: Vec<f64> = numbers.filter_map(|word| word.parse().ok()).collect();
+        numbers.chunks_exact(2).map(|at| (at[0], at[1])).collect()
+    }
+
+    #[test]
+    fn a_pointed_corner_keeps_the_way_of_a_curve_that_is_cut_elsewhere() {
+        // Up to the corner at (40, 50), and on as a curve that leaves it by 1 to 6.
+        let pointed = SOLID | POINTED | FLAT_ENDS;
+        let on = points(
+            &line(pointed, 4, &[], "40 35 m 40 50 l 41 44 50 42 150 40 c"),
+            5,
+        );
+        let back = points(
+            &line(pointed, 4, &[], "150 40 m 50 42 41 44 40 50 c 40 35 l"),
+            5,
+        );
+        for (corner, next) in [(on[1], on[2]), (back[back.len() - 2], back[back.len() - 3])] {
+            assert_eq!(corner, (40.0, 50.0));
+            let (across, up) = (next.0 - corner.0, next.1 - corner.1);
+            assert!(across > 0.0 && (up / across - 6.0).abs() < 0.01, "{next:?}");
+        }
+        // The dashes behind it stay where they were.
+        let dashed = |style| {
+            let lines = line(style, 2, &[5, 3], "40 35 m 40 50 l 41 44 50 42 150 40 c");
+            lines.concat()
+        };
+        let (pointed, round) = (dashed(DASHED | POINTED), dashed(DASHED));
+        assert_eq!(
+            pointed.matches(" l").count(),
+            round.matches(" l").count() + 1
+        );
+    }
+
+    #[test]
+    fn a_very_large_curve_stays_one_where_it_shows() {
+        // A parabola of 2 km, of which 60 pt around its lowest point show.
+        let curve = "-949 -49849 m -283 16683 383 16683 1049 -49849 c";
+        let left = points(&line(SOLID, 0, &[], curve), 5);
+        let bend = 49_899.0 / (999.0 * 999.0);
+        let lowest = 50.0;
+        assert!(left.len() > 10, "{left:?}");
+        for pair in left.windows(2) {
+            let ((x, y), next) = (pair[0], pair[1].0);
+            assert!(
+                (y - lowest - bend * (x - 50.0) * (x - 50.0)).abs() < 0.03,
+                "{x} {y}"
+            );
+            // As far as a parabola is from the straight way between two of its points.
+            assert!(bend * (next - x) * (next - x) / 4.0 < 0.03, "{x} to {next}");
+        }
+    }
+
     #[test]
     fn dashes_go_on_where_a_line_was_cut() {
         for (dashes, path, pieces) in [
@@ -1409,7 +1523,13 @@ mod tests {
                 .collect();
             let pieces = pieces.iter();
             let pieces: Vec<String> = pieces
-                .map(|piece| format!("stroke 2 {lengths:?} {piece}"))
+                .map(|piece| {
+                    // An odd pattern that does not start at its start is there twice: viewers
+                    // take the start in the first of the two.
+                    let odd = lengths.len() % 2 == 1 && piece.starts_with("from");
+                    let lengths = lengths.repeat(1 + usize::from(odd));
+                    format!("stroke 2 {lengths:?} {piece}")
+                })
                 .collect();
             assert_eq!(lines, pieces, "{path}");
         }
@@ -1616,6 +1736,11 @@ mod tests {
                 4 + 2,
                 1 + PATH_COST + 2 + 1,
             ),
+            (
+                with(DASHED, &[5, 3, 2], "30 50 m 90 50 l 90 40 l 30 40 l"),
+                4 + 3,
+                1 + PATH_COST + 2 * 3 + 1,
+            ),
             // The points more that a fill has.
             (path_of("10 50 m 50 40 l 50 60 l h", How::EvenOdd), 4, 1),
         ] {
@@ -1637,6 +1762,10 @@ mod tests {
         // gone.
         assert_eq!(cost(&curve, once).2, [""; 0]);
         assert_eq!(cost(&curve, once - 1), (once - 1, None, vec![too_many()]));
+        // Nothing is left where it is a dearer piece than the rest that there is no room for.
+        let dashed = with(DASHED, &[5, 3], "30 50 m 90 50 l 90 40 l 30 40 l");
+        let all = cost(&dashed, MAX_COST).0;
+        assert_eq!(cost(&dashed, all - 1).0, all - 1);
         // However large a curve is, its parts are few.
         for size in [1000, 1_000_000, i32::MAX / 4] {
             for (style, dashes) in [(SOLID, &[][..]), (DASHED, &[5, 3])] {
