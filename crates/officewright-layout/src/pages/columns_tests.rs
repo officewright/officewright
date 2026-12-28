@@ -2174,3 +2174,356 @@ fn a_paragraph_that_begins_with_a_column_break_starts_with_the_text_after_it() {
         assert_eq!(texts, expected, "{mode:?}");
     }
 }
+
+/// A document in mode `mode` of one section in `columns`, its footnotes under an exact
+/// 20 pt line of a separator, that holds the blocks `make` gives; `make` gets what adds a
+/// footnote of the block it is given.
+fn noted_in(
+    mode: CompatMode,
+    columns: Columns,
+    make: impl FnOnce(RunStyleId, &mut dyn FnMut(Block) -> NoteId) -> Vec<Block>,
+) -> Document {
+    document_in(mode, |style, document| {
+        let special = |inline| [paragraph(style, vec![inline], exact())];
+        document.set_note_separators(
+            NoteKind::Footnote,
+            NoteSeparators::default()
+                .with_separator(special(Inline::separator(style)))
+                .with_continuation_separator(special(Inline::continuation_separator(style))),
+        );
+        let mut add = |block| document.add_note(Note::new(NoteKind::Footnote, [block]));
+        let blocks = make(style, &mut add);
+        vec![
+            Section::new(setup())
+                .with_columns(columns)
+                .with_blocks(blocks),
+        ]
+    })
+}
+
+/// How many parts of paragraphs and tables are in each area of each page.
+fn counts(laid: &Paginated) -> Vec<Vec<usize>> {
+    let page = |page: &Page| filled(page).iter().map(Vec::len).collect();
+    laid.pages.iter().map(page).collect()
+}
+
+#[test]
+fn a_column_takes_no_line_after_that_of_a_footnote_it_cuts() {
+    // Two lines, the third (60 to 80) referencing a note of five lines with widow control,
+    // and three lines more. Under the separator the column has room for four lines of the
+    // note, and widow control leaves two for the next: three stay, 20 pt above them free,
+    // which the fourth line does not take. It goes to the next column, not the next page.
+    for mode in [CompatMode::Word2013, CompatMode::Word2010] {
+        let document = noted_in(mode, two(), |style, note| {
+            let note = note(lines(style, 5, exact().with_widow_control(true)));
+            let mut blocks = one_line_each(style, 2);
+            blocks.push(referencing(style, note));
+            blocks.extend(one_line_each(style, 3));
+            blocks
+        });
+        let (laid, _) = lay(&document);
+        assert_eq!(counts(&laid), [[3, 3]], "{mode:?}");
+        let mut expected = down(20.0, 20.0, 3);
+        expected.extend(down(20.0, 120.0, 3));
+        expected.extend(down(160.0, 20.0, 3));
+        expected.extend(down(160.0, 140.0, 2));
+        assert_eq!(places(&laid.pages[0]), expected, "{mode:?}");
+    }
+}
+
+#[test]
+fn a_line_whose_footnote_cannot_start_stays_only_in_a_column_that_holds_one_before_word_2013() {
+    // The first column holds a line with a note of a line and five lines more, which with the
+    // separator fill it. The line in the second that references another such note is there
+    // where the note cannot start under it. Before Word 2013 it stays, its note going wholly
+    // to the next page, where the second column holds a note already; one in the first column
+    // does not count (a hypothesis).
+    let case = |mode, noted: bool| {
+        let document = noted_in(mode, two(), |style, note| {
+            let mut add = || note(lines(style, 1, exact()));
+            let mut blocks = vec![referencing(style, add())];
+            blocks.extend(one_line_each(style, 5));
+            if noted {
+                blocks.push(referencing(style, add()));
+                blocks.extend(one_line_each(style, 4));
+            } else {
+                blocks.extend(one_line_each(style, 7));
+            }
+            blocks.push(referencing(style, add()));
+            blocks.extend(one_line_each(style, 1));
+            blocks
+        });
+        counts(&lay(&document).0)
+    };
+    use CompatMode::{Word2010, Word2013};
+    assert_eq!(case(Word2010, true), [vec![6, 6], vec![1]]);
+    assert_eq!(case(Word2013, true), [vec![6, 5], vec![2]]);
+    assert_eq!(case(Word2010, false), [vec![6, 7], vec![2]]);
+    assert_eq!(case(Word2013, false), [vec![6, 7], vec![2]]);
+}
+
+#[test]
+fn the_first_footnote_of_a_column_keeps_its_space_less_that_after_the_one_of_the_column_before() {
+    // A line with a note of a line and `after` below it ends the first column; one with a
+    // note of a line and 10 pt above it is in the second: the separator is above that note by
+    // what of the 10 pt the space after the note before does not cover, as on a page.
+    let case = |after: f64| {
+        let document = noted_in(CompatMode::Word2013, two(), |style, note| {
+            let first = note(lines(style, 1, spaced(0.0, after)));
+            let second = note(lines(style, 1, spaced(10.0, 0.0)));
+            let inlines = vec![
+                Inline::text("A", style),
+                Inline::note_reference(first, true, style),
+                Inline::column_break(style),
+            ];
+            vec![
+                paragraph(style, inlines, exact()),
+                referencing(style, second),
+            ]
+        });
+        drawn_lines(&lay(&document).0.pages[0])
+    };
+    for (after, second) in [(0.0, 143.75), (4.0, 147.75), (20.0, 153.75)] {
+        let first = (20.0, 140.0, 153.75 - after);
+        assert_eq!(case(after), [first, (160.0, 280.0, second)], "{after}");
+    }
+}
+
+#[test]
+fn a_table_goes_on_past_a_column_the_rest_of_a_footnote_leaves_no_room_for_its_header_rows() {
+    // A header row and a row that references a note of `count` lines, five of them below it,
+    // then a row. Over the rest the second column has room for the header row and that row
+    // where the rest is of five lines, but where it is of six for the header row alone, which
+    // does not stand there without the row: both are on the next page.
+    let case = |count: usize| {
+        let document = noted_in(CompatMode::Word2013, two(), |style, note| {
+            let note = note(lines(style, count, exact()));
+            let row = |block| Row::default().with_cells([Cell::default().with_blocks([block])]);
+            let rows = vec![
+                row(lines(style, 1, exact())).with_header(true),
+                row(referencing(style, note)),
+                row(lines(style, 1, exact())),
+            ];
+            let table = Table::default().with_grid([Pt(100.0)]).with_rows(rows);
+            vec![table.into(), lines(style, 1, exact())]
+        });
+        let (laid, _) = lay(&document);
+        let page = |page: &Page| filled(page);
+        laid.pages.iter().map(page).collect::<Vec<_>>()
+    };
+    let piece = |piece: usize, top: f64| (0, piece..piece + 1, top);
+    let first = vec![piece(0, 20.0), piece(1, 40.0)];
+    let next = vec![piece(2, 20.0), piece(3, 40.0)];
+    let after = |mut pieces: Filled| {
+        pieces.push((1, 0..1, 60.0));
+        pieces
+    };
+    let line = vec![(1, 0..1, 20.0)];
+    assert_eq!(case(10), [vec![first.clone(), next.clone()], vec![line]]);
+    assert_eq!(case(11), [vec![first, vec![]], vec![after(next)]]);
+}
+
+#[test]
+fn a_position_tab_is_measured_from_the_column_its_line_is_in() {
+    use crate::ir::{Indent, PositionTab, PositionTabAlignment, PositionTabBase};
+    // A paragraph of nine lines, each a letter, a tab to the middle or the end and two
+    // letters, in columns of 80 and 160: eight lines in the first, from 20 to 100, and one in
+    // the second, from 120 to 280. The start indent of 10 moves the middle of the indents.
+    let case = |alignment, base| {
+        let document = in_columns(wide(&[80.0, 160.0]), |style| {
+            let tab = PositionTab::default()
+                .with_alignment(alignment)
+                .with_base(base);
+            let mut inlines = Vec::new();
+            for line in 0..9 {
+                if line > 0 {
+                    inlines.push(Inline::line_break(BreakClear::None, style));
+                }
+                inlines.push(Inline::text("A", style));
+                inlines.push(Inline::position_tab(tab, style));
+                inlines.push(Inline::text("AA", style));
+            }
+            let props = exact().with_indent(Indent::default().with_start(Pt(10.0)));
+            vec![paragraph(style, inlines, props)]
+        });
+        let (laid, _) = lay(&document);
+        assert_eq!(counts(&laid), [[1, 1]]);
+        let places = places(&laid.pages[0]);
+        let across = |y: f64, column: Range<f64>| -> Vec<f64> {
+            let inside = places
+                .iter()
+                .filter(|(x, at)| *at == y && column.contains(x));
+            inside.map(|(x, _)| *x).collect()
+        };
+        (across(176.0, 20.0..120.0), across(36.0, 120.0..280.0))
+    };
+    use PositionTabAlignment::{Center, End};
+    use PositionTabBase::{Indents, Margins};
+    assert_eq!(
+        case(Center, Margins),
+        (vec![30.0, 54.0], vec![130.0, 194.0])
+    );
+    assert_eq!(
+        case(Center, Indents),
+        (vec![30.0, 59.0], vec![130.0, 199.0])
+    );
+    for base in [Margins, Indents] {
+        assert_eq!(case(End, base), (vec![30.0, 88.0], vec![130.0, 268.0]));
+    }
+}
+
+/// A row of a cell for each of `blocks`.
+fn row_of(blocks: Vec<Block>) -> Row {
+    Row::default().with_cells([Cell::default().with_blocks(blocks)])
+}
+
+#[test]
+fn a_row_s_footnote_needs_the_separator_s_room_in_a_column_that_holds_none() {
+    // The first column holds a line with a note of a line and five more, which with the
+    // separator fill it. In the second, a row under five lines references such a note, for
+    // which it leaves just the 40 pt: the row stays there. Under six it leaves 20 and goes to
+    // the next page.
+    let case = |before: usize| {
+        let document = noted_in(CompatMode::Word2013, two(), |style, note| {
+            let mut add = || note(lines(style, 1, exact()));
+            let mut blocks = vec![referencing(style, add())];
+            blocks.extend(one_line_each(style, 5 + before));
+            let row = row_of(vec![referencing(style, add())]);
+            let table = Table::default().with_grid([Pt(100.0)]).with_rows([row]);
+            blocks.push(table.into());
+            blocks
+        });
+        counts(&lay(&document).0)
+    };
+    assert_eq!(case(5), [[6, 6]]);
+    assert_eq!(case(6), [vec![6, 6], vec![1]]);
+}
+
+#[test]
+fn a_row_s_line_whose_footnote_cannot_start_stays_only_in_a_column_that_holds_one_before_word_2013()
+{
+    // As for the lines of the body: under the last lines of the second column, a row of two
+    // lines, the second referencing a note that cannot start under it. It is cut above that
+    // line, but not before Word 2013 where the second column holds a note already, which the
+    // first does in every case.
+    let case = |mode, noted: bool| {
+        let document = noted_in(mode, two(), |style, note| {
+            let mut add = || note(lines(style, 1, exact()));
+            let mut blocks = vec![referencing(style, add())];
+            blocks.extend(one_line_each(style, 5));
+            if noted {
+                blocks.push(referencing(style, add()));
+                blocks.extend(one_line_each(style, 3));
+            } else {
+                blocks.extend(one_line_each(style, 6));
+            }
+            let row = row_of(vec![lines(style, 1, exact()), referencing(style, add())]);
+            let table = Table::default().with_grid([Pt(100.0)]).with_rows([row]);
+            blocks.push(table.into());
+            blocks.extend(one_line_each(style, 1));
+            blocks
+        });
+        let laid = lay(&document).0;
+        // The lines of the text in the second column, and those at the top of the next page.
+        let text = |page: usize, x: f64, end: f64| {
+            let places = places(&laid.pages[page]);
+            let inside = places
+                .iter()
+                .filter(|&&(at, y)| at >= x && at < x + 120.0 && y < end);
+            inside.count()
+        };
+        (
+            text(0, 160.0, if noted { 140.0 } else { 180.0 }),
+            text(1, 20.0, 100.0),
+        )
+    };
+    use CompatMode::{Word2010, Word2013};
+    assert_eq!(case(Word2010, true), (6, 1));
+    assert_eq!(case(Word2013, true), (5, 2));
+    assert_eq!(case(Word2010, false), (7, 2));
+    assert_eq!(case(Word2013, false), (7, 2));
+}
+
+#[test]
+fn the_footnote_before_the_first_of_a_column_is_that_of_the_nearest_column_before() {
+    // A line in each of three columns that references a note of a line: 0 and 20 pt after the
+    // first two, 10 above the third, which the 20 of the second cover.
+    let document = noted_in(CompatMode::Word2013, two().with_count(3), |style, note| {
+        let mut column = |before, after, last: bool| {
+            let id = note(lines(style, 1, spaced(before, after)));
+            let mut inlines = vec![
+                Inline::text("A", style),
+                Inline::note_reference(id, true, style),
+            ];
+            if !last {
+                inlines.push(Inline::column_break(style));
+            }
+            paragraph(style, inlines, exact())
+        };
+        vec![
+            column(0.0, 0.0, false),
+            column(0.0, 20.0, false),
+            column(10.0, 0.0, true),
+        ]
+    });
+    let down: Vec<f64> = drawn_lines(&lay(&document).0.pages[0])
+        .iter()
+        .map(|(.., y)| *y)
+        .collect();
+    assert_eq!(down, [153.75, 133.75, 153.75]);
+}
+
+#[test]
+fn a_paragraph_kept_together_and_taller_than_a_column_is_split_at_the_top_of_one() {
+    // One line, and a paragraph of nine kept together: it goes to the second column, which
+    // holds nothing, and on to the next page from there.
+    let document = in_columns(two(), |style| {
+        vec![
+            lines(style, 1, exact()),
+            lines(style, 9, exact().with_keep_lines(true)),
+        ]
+    });
+    assert_eq!(
+        areas(&document),
+        [
+            vec![run_of(0, 1, 20.0), vec![(1, 0..8, 20.0)]],
+            vec![vec![(1, 8..9, 20.0)]]
+        ]
+    );
+}
+
+#[test]
+fn header_rows_under_a_floating_table_wait_for_a_row_whose_footnote_has_no_room_there() {
+    use super::float_table_tests::{floating, on_page};
+    // A floating table over the second column down to `bottom`, under which the header row of
+    // 20 pt stands with a row of 20 that references a note, 40 with its separator: they need
+    // 80 of the column's room, down to 180. Where that is not there, both are on the next
+    // page, and the column holds no header row alone.
+    let case = |bottom: f64| {
+        let document = noted_in(CompatMode::Word2013, two(), |style, note| {
+            let note = note(lines(style, 1, exact()));
+            let rows = vec![
+                row_of(vec![lines(style, 1, exact())]).with_header(true),
+                row_of(vec![lines(style, 6, exact())]),
+                row_of(vec![referencing(style, note)]),
+            ];
+            let table = Table::default().with_grid([Pt(60.0)]).with_rows(rows);
+            vec![
+                floating(style, (100.0, bottom - 20.0), on_page(150.0, 20.0)),
+                lines(style, 1, exact()),
+                table.into(),
+            ]
+        });
+        let laid = lay(&document).0;
+        laid.pages
+            .iter()
+            .map(|page| {
+                let tops = |column: &Filled| column.iter().map(|part| part.2).collect();
+                filled(page).iter().map(tops).collect()
+            })
+            .collect::<Vec<Vec<Vec<f64>>>>()
+    };
+    let first = vec![20.0, 40.0, 60.0];
+    assert_eq!(case(100.0), [[first.clone(), vec![100.0, 120.0]]]);
+    assert_eq!(case(110.0), [vec![first, vec![]], vec![vec![20.0, 40.0]]]);
+}

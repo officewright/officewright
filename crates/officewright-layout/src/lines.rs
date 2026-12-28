@@ -1775,9 +1775,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     ///
     /// Hypotheses until Word renders them (#785): with an end indent past the column's edge
     /// the place is the edge; the first line's indent does not count; the column of a text box
-    /// is its own; and in the last part of a line beside floating objects a place past the
-    /// part's end is its end. A place past the end of a part that another follows stays as it
-    /// is, since that is where the text goes on to.
+    /// is its own; in a section of several columns the edges are those of the column the line
+    /// is in; and in the last part of a line beside floating objects a place past the part's
+    /// end is its end. A place past the end of a part that another follows stays as it is,
+    /// since that is where the text goes on to.
     fn position_stop(&self, tab: PositionTab, right: Pt) -> Stop {
         let from = match tab.base() {
             PositionTabBase::Margins => 0.0,

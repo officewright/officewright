@@ -129,6 +129,49 @@ fn a_floating_table_is_measured_from_its_column_or_from_the_page() {
 }
 
 #[test]
+fn a_table_with_a_position_is_reported_past_the_edge_of_its_page_not_of_its_column() {
+    // A row of cells of 150 and 50, whose texts are 5 pt in: from the first column, 20 to 140,
+    // it ends at 220, past the column and on the page, floating or, with no paragraph after
+    // it, in the text. From the second, at 160, the second text is at 315, off the page of 300,
+    // where the table is in the text; a floating one is kept on the page.
+    let past = |second: bool, floats: bool| {
+        let document = document(CompatMode::Word2013, |style| {
+            let cell = || Cell::default().with_blocks([line(style, "T")]);
+            let row = Row::default().with_cells([cell(), cell()]);
+            let table = table_of(vec![row], 150.0, Some(from_text(0.0, 0.0)))
+                .with_grid([Pt(150.0), Pt(50.0)]);
+            let mut blocks = Vec::new();
+            if second {
+                blocks.push(last_of_column(style));
+            }
+            blocks.push(table.into());
+            if floats {
+                blocks.push(line(style, "B"));
+            }
+            vec![
+                Section::new(setup())
+                    .with_columns(two())
+                    .with_blocks(blocks),
+            ]
+        });
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let laid = paginate(&document, &mut fonts, &mut Shaper::new(), 200).expect("pages");
+        let drawn = laid.pages.iter().flat_map(runs);
+        let at: Vec<f64> = drawn.filter(|run| run.3 == "T").map(|run| run.0).collect();
+        let report = fonts.into_report();
+        let told = report
+            .iter()
+            .any(|entry| entry.message().contains("past an edge of its page"));
+        (at, told)
+    };
+    assert_eq!(past(false, true), (vec![25.0, 175.0], false));
+    assert_eq!(past(false, false), (vec![25.0, 175.0], false));
+    assert_eq!(past(true, false), (vec![165.0, 315.0], true));
+    assert_eq!(past(true, true), (vec![105.0, 255.0], false));
+}
+
+#[test]
 fn text_of_the_next_column_goes_around_a_floating_table_that_reaches_into_it() {
     // As around a picture (`E-columns-objects` case 04): a table 40 high from the first
     // column's edge, 200 wide, leaves the first two lines of the second 60 pt, two words; one
@@ -597,15 +640,45 @@ fn random(numbers: &mut Numbers) -> (Document, Shown) {
                     (_, true) => "H",
                     _ => "T",
                 };
-                let rows = (0..count).map(|at| {
-                    Row::default()
-                        .with_height(RowHeight::Exact(Pt(height)))
+                // Rows of the text, and now and then a floating table, reference footnotes;
+                // some of the text are as tall as their lines, which a column may cut.
+                let mut rows: Vec<Row> = Vec::new();
+                for at in 0..count {
+                    let lines = if floats || (header && at == 0) || numbers.below(3) > 0 {
+                        1
+                    } else {
+                        2 + numbers.below(5)
+                    };
+                    let mut content: Vec<Block> =
+                        (0..lines).map(|_| line(style, text(at))).collect();
+                    shown[if floats { 2 } else { 1 }] += lines - usize::from(header && at == 0);
+                    if numbers.below(if floats { 12 } else { 4 }) == 0 {
+                        let noted = 1 + numbers.below(6);
+                        shown[3] += noted;
+                        let blocks = (0..noted).map(|_| line(style, "N"));
+                        let note = Note::new(NoteKind::Footnote, blocks.collect::<Vec<_>>());
+                        let note = document.add_note(note);
+                        let inlines = [
+                            Inline::text(text(at), style),
+                            Inline::note_reference(note, true, style),
+                        ];
+                        let referencing = Paragraph::new(style)
+                            .with_props(spaced(0.0, 0.0))
+                            .with_inlines(inlines);
+                        if let Some(last) = content.last_mut() {
+                            *last = referencing.into();
+                        }
+                    }
+                    let row = Row::default()
                         .with_header(header && at == 0)
                         .with_cant_split(numbers.below(3) == 0)
-                        .with_cells([Cell::default().with_blocks([line(style, text(at))])])
-                });
-                let rows: Vec<Row> = rows.collect();
-                shown[if floats { 2 } else { 1 }] += count - usize::from(header);
+                        .with_cells([Cell::default().with_blocks(content)]);
+                    rows.push(if lines == 1 {
+                        row.with_height(RowHeight::Exact(Pt(height)))
+                    } else {
+                        row
+                    });
+                }
                 let width = if floats {
                     numbers.pick(&[30.0, 60.0, 130.0, 200.0, 260.0])
                 } else {
