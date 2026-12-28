@@ -16,9 +16,9 @@ use crate::ir::{
     AnchoredObject, Block, BreakClear, Cell, Column, Columns, CompatFlag, CompatMode, Document,
     DocumentSettings, Field, FieldKind, HorizontalAnchor, HorizontalPlacement, HorizontalReference,
     ImageData, ImageFormat, Inline, LineSpacing, Margins, Note, NoteId, NoteKind, NotePosition,
-    NoteProps, NoteSeparators, ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture, Row,
-    RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Spacing, Table, VerticalAnchor,
-    VerticalPlacement, VerticalReference, Wrap,
+    NoteProps, NoteSeparators, ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture,
+    PreferredWidth, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Spacing,
+    Table, TableProps, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
 };
 use crate::report::LayoutReport;
 use crate::shape::Shaper;
@@ -780,6 +780,102 @@ fn a_table_goes_on_in_the_next_column_below_its_header_rows() {
         messages.iter().all(|m| m.starts_with("no font has")),
         "{messages:?}"
     );
+}
+
+/// How far right the last glyph `page` draws on any line starts.
+fn reach(page: &Page) -> f64 {
+    page.items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyphs(run) => Some(run),
+            _ => None,
+        })
+        .flat_map(|run| {
+            let glyphs = run.clusters.iter().flat_map(|cluster| &cluster.glyphs);
+            glyphs.map(|glyph| run.origin.x.0 + glyph.x.0)
+        })
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn a_table_is_fitted_to_the_column_its_first_row_starts_in() {
+    // Eight lines fill the first column; then a table as wide as its column, of a cell of
+    // eight words.
+    let case = |widths: &[f64], broken: bool| {
+        let document = in_columns(wide(widths), |style| {
+            let mut blocks = if broken {
+                vec![paragraph(
+                    style,
+                    vec![Inline::text("A", style), Inline::column_break(style)],
+                    exact(),
+                )]
+            } else {
+                one_line_each(style, 8)
+            };
+            let cell =
+                Cell::default().with_blocks([paragraph(style, vec![words(8, style)], exact())]);
+            blocks.push(
+                Table::default()
+                    .with_props(TableProps::default().with_width(PreferredWidth::Percent(100.0)))
+                    .with_grid([Pt(180.0)])
+                    .with_rows([Row::default().with_cells([cell])])
+                    .into(),
+            );
+            blocks
+        });
+        let (laid, messages) = lay(&document);
+        assert_eq!(laid.pages.len(), 1);
+        assert!(messages.is_empty(), "{messages:?}");
+        let page = &laid.pages[0];
+        let area = page.areas[1].body;
+        let row = &page.area_fragments(1)[0];
+        let end = area.left.0 + area.width.0;
+        assert!(reach(page) < end, "text to {} past {end}", reach(page));
+        row.height.0
+    };
+    // A table that comes to the second column as it does not fit in the first is as one
+    // that starts there after a column break: in the narrow column and in the wide one.
+    assert_eq!(case(&[180.0, 60.0], false), case(&[180.0, 60.0], true));
+    assert_eq!(case(&[60.0, 180.0], false), case(&[60.0, 180.0], true));
+    assert!(case(&[180.0, 60.0], false) > case(&[60.0, 180.0], false));
+}
+
+#[test]
+fn a_table_is_reported_beside_the_floating_objects_of_its_columns() {
+    // A picture 40 high at the top of the first of two columns, `width` wide, its line and
+    // three more below it, then a table of `rows` rows; or the table after a column break.
+    let case = |width: f64, broken: bool, rows: usize| {
+        let document = document(|style, document| {
+            let mut inlines = vec![
+                picture(document, (width, 40.0), 0.0, Wrap::TopAndBottom),
+                Inline::text("A", style),
+            ];
+            if broken {
+                inlines.push(Inline::column_break(style));
+            }
+            let mut blocks = vec![paragraph(style, inlines, exact())];
+            if !broken {
+                blocks.extend(one_line_each(style, 3));
+            }
+            blocks.push(table(style, rows));
+            vec![
+                Section::new(setup())
+                    .with_columns(two())
+                    .with_blocks(blocks),
+            ]
+        });
+        let (_, messages) = lay(&document);
+        messages
+            .iter()
+            .any(|m| m.starts_with("tables do not wrap around floating objects"))
+    };
+    // In the second column, beside a picture that ends in the first, or that reaches into it.
+    assert!(!case(100.0, true, 2));
+    assert!(case(200.0, true, 2));
+    // Below the picture in the first column, and, of more rows, beside it in the second.
+    assert!(!case(200.0, false, 2));
+    assert!(case(200.0, false, 6));
+    assert!(!case(100.0, false, 6));
 }
 
 #[test]

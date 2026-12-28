@@ -2524,42 +2524,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let Some(flowed) = flow.get(index) else {
             return Ok(Some((self.here(), 0, false)));
         };
-        // The widths its columns are fitted to: in a column of another width that it goes on
-        // to, it keeps them, a hypothesis until a Word render (#785).
-        let width = self.body()?.width;
-        let edges = self.column_edges();
-        if self.pages.last().is_some_and(|page| {
-            page.exclusions.iter().any(|exclusion| {
-                exclusion.bottom > self.cursor + EPSILON
-                    && edges.is_none_or(|edges| reaches_into(exclusion, edges))
-            })
-        }) {
-            self.fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                &flowed.location,
-                "tables do not wrap around floating objects yet: a table that reaches one runs \
-                 over or under it"
-                    .to_owned(),
-            );
+        // An area that a note goes on from takes no more of the text, so the table is not
+        // fitted to it: it is fitted twice at most, to the area it starts in and, where its
+        // first row does not fit below what is there, to the next.
+        while self.area_notes().is_some_and(AreaNotes::closed) {
+            self.next_area(flowed.section)?;
         }
-        // A table that fits its columns to their content measures it once, with the field
-        // values of the page it starts on.
-        let values = self.field_values(flowed.section);
-        let mut measured = tables::Measured::new();
-        let mut context = Context {
-            document: self.document,
-            fonts: &mut *self.fonts,
-            shaper: &mut *self.shaper,
-            leaders: &mut self.leaders,
-            values: Some(&values),
-            measured: &mut measured,
-        };
-        let prepared = Prepared::new(table, labels, width, &flowed.location, &mut context);
+        let mut width = self.body()?.width;
+        let mut prepared = self.prepare_table(flowed, table, labels, width);
         let cell_notes = footnotes::has_footnote(self.document, table, 0);
         let count = prepared.band_count();
         let header = prepared.header_bands();
         let mut repeats = Repeats::new(prepared.header_rows());
+        // The areas of its first piece and of its last yet.
         let mut first_place = None;
+        let mut last_place = None;
         let mut pieces = 0;
         let mut band = 0;
         let mut laid = None;
@@ -2569,6 +2548,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // Whether the page holds nothing but the table's header rows repeated.
         let mut repeated = false;
         while band < count {
+            // A table whose first row goes to the next column is fitted to the width of that
+            // one; in a column of another width that it goes on to from its first rows, it
+            // keeps its widths, a hypothesis until a Word render (#785).
+            let column = self.body()?.width;
+            if pieces == 0 && column != width {
+                width = column;
+                prepared = self.prepare_table(flowed, table, labels, width);
+                repeats.laid = None;
+            }
             // Whether the page holds nothing else, and no notes going on from the page
             // before, which leave the next page more room.
             let empty = (repeated || self.area_is_empty()) && !self.holds_continued_notes();
@@ -2689,6 +2677,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 self.release()?;
             }
             first_place.get_or_insert(here);
+            if last_place.replace(here) != Some(here) {
+                self.report_table_beside_object(&flowed.location);
+            }
             // The notes start under the border below a band that does not end the table,
             // which the next band or the line closing the page draws.
             let below = if piece.done && band + 1 < count {
@@ -2724,6 +2715,48 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             pieces,
             repeats.too_tall,
         )))
+    }
+
+    /// Reports a table at `location` that goes on from the cursor in the current area where
+    /// a floating object that text wraps around reaches below it.
+    fn report_table_beside_object(&mut self, location: &Location) {
+        let edges = self.column_edges();
+        if self.pages.last().is_some_and(|page| {
+            page.exclusions.iter().any(|exclusion| {
+                exclusion.bottom > self.cursor + EPSILON
+                    && edges.is_none_or(|edges| reaches_into(exclusion, edges))
+            })
+        }) {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                location,
+                "tables do not wrap around floating objects yet: a table that reaches one runs \
+                 over or under it"
+                    .to_owned(),
+            );
+        }
+    }
+
+    /// Fits `table`, that of `flowed`, to a column `width` wide, once: one that fits its
+    /// columns to their content measures it with the field values of the current page.
+    fn prepare_table<'l>(
+        &mut self,
+        flowed: &Flowed<'d>,
+        table: &'d Table,
+        labels: &'l [Option<Label>],
+        width: Pt,
+    ) -> Prepared<'d, 'l> {
+        let values = self.field_values(flowed.section);
+        let mut measured = tables::Measured::new();
+        let mut context = Context {
+            document: self.document,
+            fonts: &mut *self.fonts,
+            shaper: &mut *self.shaper,
+            leaders: &mut self.leaders,
+            values: Some(&values),
+            measured: &mut measured,
+        };
+        Prepared::new(table, labels, width, &flowed.location, &mut context)
     }
 
     /// Draws `closing`, the line below a table's last piece on the page, under it.
