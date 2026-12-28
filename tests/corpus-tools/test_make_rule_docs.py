@@ -20051,5 +20051,233 @@ class DoubleBordersAndTurnedVml(ColumnsAndFloats, unittest.TestCase):
                                  for turn in (None, "90", "30")])
 
 
+class LastQuestionsFirst(ColumnCases, unittest.TestCase):
+    """The columns of #1090, the tabs of #741 and the styles of #1091: each label is read
+    against its case, and the widths it counts on are measured in Liberation Sans."""
+
+    LETTER_TEXT = 468
+
+    @staticmethod
+    def broken(text_, width):
+        """How many lines text_ takes in a width, broken first fit at its spaces."""
+        count, line = 1, ""
+        for word in text_.split(" "):
+            trial = f"{line} {word}" if line else word
+            if line and carlito_width(trial, 11, LIBERATION_SANS) > width:
+                count, line = count + 1, word
+            else:
+                line = trial
+        return count
+
+    def letter(self, sect):
+        size, mar = sect.find(f"{W}pgSz"), sect.find(f"{W}pgMar")
+        self.assertEqual((size.get(f"{W}w"), size.get(f"{W}h")), ("12240", "15840"))
+        self.assertEqual({mar.get(f"{W}{s}") for s in ("left", "right", "top", "bottom")},
+                         {"1440"})
+
+    def test_columns_of_different_widths(self):
+        rows = [("144 and 288", [[2, 1]], "widow control", 8),
+                ("288 and 144", [[1, 2]], "widow control", 8),
+                ("144 and 288", [[3, 2]], "no widow control", 15),
+                ("144 and 288", [[2, 1], [2, 1]], "widow control", 8),
+                ("144 and 288", [[4, 2]], "w:keepLines", 20),
+                ("120, 120 and 156", [[2, 2, 1]], "widow control", 5)]
+        for name, mode in (("E-columns-uneven", 15), ("E-columns-uneven-14", 14)):
+            self.assertEqual(compat_mode(self.parts(name)), mode)
+            sections = self.sections(name)
+            self.assertEqual(len(sections), 18)
+            targets = {r.get("Id"): r.get("Target")
+                       for r in self.xml(name, "word/_rels/document.xml.rels")}
+            headers = set()
+            for n, (widths, heights, flow, words) in enumerate(rows, 1):
+                (above, top), (sect, blocks), (below, bottom) = sections[3 * n - 3:3 * n]
+                counts = [f"{', '.join(map(str, h[:-1]))} or {h[-1]} lines" for h in heights]
+                self.assertEqual(len(set(counts)), 1)
+                said = (f"a paragraph of {counts[0]}" if len(counts) == 1
+                        else f"{len(counts)} paragraphs of {counts[0]}")
+                label = f"Case {n:02d}: {widths} pt, {said}, {flow}"
+                self.check_label(label)
+                ids = {s.find(f"{W}headerReference").get(f"{REL_ID}id")
+                       for s in (above, sect, below)}
+                self.assertEqual(len(ids), 1)
+                headers |= ids
+                header = self.xml(name, "word/" + targets[ids.pop()])
+                self.assertEqual([b14_text(p) for p in header], [label])
+                for s, kind in ((above, None), (sect, "continuous"), (below, "continuous")):
+                    self.letter(s)
+                    found = s.find(f"{W}type")
+                    self.assertEqual(None if found is None else found.get(f"{W}val"), kind)
+                self.assertEqual([[b14_text(p) for p in part_] for part_ in (top, bottom)],
+                                 [[f"c{n:02d} above, one column"],
+                                  [f"c{n:02d} after, one column"]])
+                self.assertEqual([len(s.findall(f"{W}cols/{W}col")) for s in (above, below)],
+                                 [0, 0])
+                cols = sect.find(f"{W}cols")
+                own = [(int(c.get(f"{W}w")) / 20, c.get(f"{W}space")) for c in cols]
+                points = [int(w) for w in re.findall(r"\d+", widths)]
+                self.assertEqual(own, [(w, "720") for w in points[:-1]] + [(points[-1], None)])
+                self.assertEqual((cols.get(f"{W}num"), cols.get(f"{W}equalWidth")),
+                                 (str(len(points)), "0"))
+                self.assertEqual(sum(points) + 36 * (len(points) - 1), self.LETTER_TEXT)
+                self.assertEqual(len(blocks), len(heights))
+                for k, (p, height) in enumerate(zip(blocks, heights), 1):
+                    text_ = b14_text(p)
+                    self.assertEqual(text_, " ".join([f"c{n:02d} p{k}"] + [
+                        f"w{i:02d}" for i in range(1, words + 1)]))
+                    # The same count of lines with 4 pt more or less: no line fits by a hair.
+                    for width, lines_ in zip(points, height):
+                        self.assertEqual({self.broken(text_, width + d) for d in (-4, 0, 4)},
+                                         {lines_}, label)
+                    p_pr = p.find(f"{W}pPr")
+                    widow = p_pr.find(f"{W}widowControl").get(f"{W}val")
+                    self.assertEqual((widow is None, p_pr.find(f"{W}keepLines") is not None),
+                                     (flow == "widow control", flow == "w:keepLines"))
+                    line = p_pr.find(f"{W}spacing")
+                    self.assertEqual((line.get(f"{W}line"), line.get(f"{W}lineRule")),
+                                     ("400", "exact"))
+            self.assertEqual(len(headers), 6)
+        self.check_twins("E-columns-uneven")
+
+    def test_tabs_past_the_end_of_a_line(self):
+        name = "E-tab-past-object-12"
+        doc = doc_named(name)
+        self.assertEqual(compat_mode(self.parts(name)), None)
+        self.assertTrue(doc.purpose.endswith("in compatibility mode 12"))
+        self.letter(self.body(name).find(f"{W}sectPr"))
+        # The stop, where the line ends and where the picture stands.
+        places = [(380, 348, 360), (355, 348, 360), (440, 348, 360), (490, 468, 474),
+                  (234, 468, 204), (380, 348, None)]
+        cases = self.cases(name)
+        self.assertEqual(len(cases), 6)
+        for n, ((label, p, blocks), (stop, end, across)) in enumerate(zip(cases, places), 1):
+            self.assertEqual(p.find(f"{W}pPr/{W}pageBreakBefore") is not None, n > 1)
+            said = [int(v) for v in re.findall(r"(\d+) pt", label)]
+            self.assertEqual(said, {1: [end, across, stop], 2: [stop], 3: [stop],
+                                    4: [end, across, stop], 5: [across, stop], 6: []}[n])
+            holder, after = blocks
+            self.assertEqual(b14_text(after), f"C{n:02d} the paragraph after it")
+            tabs = holder.findall(f"{W}pPr/{W}tabs/{W}tab")
+            self.assertEqual([(t.get(f"{W}val"), int(t.get(f"{W}pos")) / 20) for t in tabs],
+                             [("left", stop)])
+            ind = holder.find(f"{W}pPr/{W}ind")
+            right = 0 if ind is None else int(ind.get(f"{W}right")) / 20
+            self.assertEqual(self.LETTER_TEXT - right, end)
+            anchors = list(holder.iter(f"{WP}anchor"))
+            self.assertEqual(len(anchors), across is not None)
+            for anchor in anchors:
+                place = anchor.find(f"{WP}positionH")
+                self.assertEqual((place.get("relativeFrom"),
+                                  int(place.find(f"{WP}posOffset").text) / 12700),
+                                 ("margin", across))
+                self.assertEqual([anchor.get(f"dist{s}") for s in "TBLR"], ["0"] * 4)
+                self.assertEqual(anchor.find(f"{WP}wrapSquare").get("wrapText"), "bothSides")
+                size = anchor.find(f"{WP}extent")
+                width, height = (int(size.get(k)) / 12700 for k in ("cx", "cy"))
+                self.assertEqual((width, height), (60, 160))
+                self.assertEqual(across <= stop <= across + width, "over it" in label or n == 4)
+                # The picture stands past the line's end, but in case 05, and on the page.
+                self.assertEqual(across > end, n != 5)
+                self.assertLess(across + width + 72, 612)
+            runs = [r for r in holder.findall(f"{W}r") if r.find(f"{W}drawing") is None]
+            self.assertEqual([r.find(f"{W}tab") is not None for r in runs], [False, True, False])
+            before, _, words = map(b19_text, runs)
+            self.assertEqual(before, f"c{n:02d} start")
+            self.assertLess(carlito_width(before, 11, LIBERATION_SANS) + 12,
+                            min(stop, end, across or end))
+            self.assertEqual(words, "AAAA " + rules.part_text(n, 1, 5))
+            # Its lines end above the picture's bottom, and there are several of them.
+            self.assertIn(self.broken(words, end - (60 if n == 5 else 0)), range(3, 7))
+
+    def test_styles_that_name_a_list(self):
+        name = "E-style-list-properties"
+        self.check_defaults(name)
+        cases = self.check_labels_and_pages(name, [
+            "A names the list and gives w:left 10 pt",
+            "a style based on A that gives neither", "B, based on A, gives w:ilvl 1 alone",
+            "A, and w:ilvl 1 alone in the paragraph's own w:numPr",
+            "A, and the same list and level 0 in the paragraph's own w:numPr",
+            "C, based on A, gives w:left 20 pt alone",
+            "D, based on A, gives w:ilvl 1 and w:left 20 pt",
+            "a style based on A that names the list again, with w:ilvl 1",
+            "a style that names the list and gives w:left 10 pt and w:firstLine 0",
+            "a style based on that of case 09 that gives w:ilvl 1 alone",
+            "a style that gives w:ilvl 1, its base the list and no indent (to compare)",
+            "linked to level 1, based on level 0's style, gives w:ilvl 1 and w:left 10 pt",
+            "linked to level 2, based on the style of case 12, gives w:ilvl 2 alone",
+            "the level centred, the style names the list and gives w:jc right",
+            "the level centred, the style gives no w:jc (to compare)",
+            "the level has a tab stop at 110 pt, the style gives one at 170 pt",
+            "the level has a tab stop at 110 pt, the style gives none (to compare)"], [10])
+        styles = {s.get(f"{W}styleId"): s for s in self.xml(name, "word/styles.xml").iter(
+            f"{W}style")}
+
+        def given(p_pr):
+            """What a w:pPr gives: the list, the level, the indents, the alignment and the stop,
+            each if it gives it."""
+            found = {}
+            for path, key in (("numPr/numId", "numId"), ("numPr/ilvl", "ilvl"), ("jc", "jc")):
+                e = p_pr.find("/".join(W + step for step in path.split("/")))
+                if e is not None:
+                    found[key] = e.get(f"{W}val")
+            ind = p_pr.find(f"{W}ind")
+            for k, v in ({} if ind is None else ind.attrib).items():
+                found[k.removeprefix(W)] = int(v) / 20
+            for stop in p_pr.iterfind(f"{W}tabs/{W}tab"):
+                found["tab"] = int(stop.get(f"{W}pos")) / 20
+            return found
+
+        a, flush = {"numId": "1", "left": 10}, {"numId": "1", "left": 10, "firstLine": 0}
+        one = {"ilvl": "1"}
+        # What each style from the paragraph's down to the last before Normal gives, and what the
+        # paragraph itself gives.
+        expected = [
+            ([a], {}), ([{}, a], {}), ([one, a], {}), ([a], one),
+            ([a], {"numId": "1", "ilvl": "0"}), ([{"left": 20}, a], {}),
+            ([{**one, "left": 20}, a], {}), ([{**one, "numId": "1"}, a], {}), ([flush], {}),
+            ([one, flush], {}), ([one, {"numId": "1"}], {}),
+            ([{**one, "left": 10}, {"numId": "2"}], {}),
+            ([{"ilvl": "2"}, {**one, "left": 10}, {"numId": "2"}], {}),
+            ([{"numId": "3", "jc": "right"}], {}), ([{"numId": "3"}], {}),
+            ([{"numId": "4", "tab": 170}], {}), ([{"numId": "4"}], {})]
+        chains = []
+        for n, ((label, _, blocks), (chain, own)) in enumerate(zip(cases, expected), 1):
+            (p,) = blocks
+            p_pr = p.find(f"{W}pPr")
+            self.assertEqual(given(p_pr), own, label)
+            style_id, seen = p_pr.find(f"{W}pStyle").get(f"{W}val"), []
+            chains.append(style_id)
+            while style_id != "Normal":
+                seen.append(given(styles[style_id].find(f"{W}pPr")))
+                style_id = styles[style_id].find(f"{W}basedOn").get(f"{W}val")
+            self.assertEqual(seen, chain, label)
+            tabs = len(list(p.iter(f"{W}tab")))
+            if "tab stop" in label:
+                self.assertEqual(([b19_text(r) for r in p.findall(f"{W}r") if b19_text(r)],
+                                  tabs), ([f"C{n:02d}", "one", "two", "three"], 3))
+            else:
+                self.assertEqual((self.texts(p), tabs), (
+                    [f"C{n:02d} the paragraph", f"C{n:02d} its second line"], 0))
+        self.assertEqual(len(set(chains)), 15, "A in cases 01, 04 and 05")
+
+        levels = {}
+        numbering = self.xml(name, "word/numbering.xml")
+        instances = {i.get(f"{W}numId"): i.find(f"{W}abstractNumId").get(f"{W}val")
+                     for i in numbering.iter(f"{W}num")}
+        for definition in numbering.iter(f"{W}abstractNum"):
+            levels[definition.get(f"{W}abstractNumId")] = [
+                (given(lvl.find(f"{W}pPr")), lvl.find(f"{W}numFmt").get(f"{W}val"),
+                 None if lvl.find(f"{W}pStyle") is None else lvl.find(f"{W}pStyle").get(f"{W}val"))
+                for lvl in definition.iter(f"{W}lvl")]
+        self.assertEqual(instances, {k: k for k in "1234"})
+        first, second, third = ({"left": 36 * k, "hanging": 18} for k in (1, 2, 3))
+        formats = ("decimal", "lowerLetter", "lowerRoman")
+        self.assertEqual(levels, {
+            "1": [(props, fmt, None) for props, fmt in zip((first, second, third), formats)],
+            "2": [(props, fmt, style) for props, fmt, style in zip(
+                (first, second, third), formats, (chains[11].replace("2", "1"), *chains[11:13]))],
+            "3": [({**first, "jc": "center"}, "decimal", None)],
+            "4": [({**first, "tab": 110}, "decimal", None)]})
+
+
 if __name__ == "__main__":
     unittest.main()
