@@ -183,8 +183,10 @@ impl LeaderItem {
     /// start there, and another where the leader ends, when the text after it does not: they
     /// keep the leader and the text on either side apart as words, however small the gap
     /// (0.15 pt in generated/cv-en-leaders). Where a gap is less than half a step of 1/600 in
-    /// there is none, and the two read as one word (E-tab-leader's case 07; #524). Nothing
-    /// where no cell of the grid is wholly inside the tab.
+    /// there is none, and the two read as one word (E-tab-leader's case 07; #524). Beside a
+    /// leader that stands for the codes of a symbol font the spaces stand for that font's
+    /// code too, U+F020 (E-tab-leader-no-underscore, cases 01 and 02). Nothing where no cell
+    /// of the grid is wholly inside the tab.
     pub(crate) fn runs(&self) -> Vec<GlyphItem> {
         let Some(leader) = self.glyphs() else {
             return Vec::new();
@@ -192,6 +194,10 @@ impl LeaderItem {
         let (x, start) = (self.run.origin.x.0, leader.origin.x.0);
         let end = start + leader.clusters.len() as f64 * self.pitch;
         let apart = |gap: f64| (gap / WORD_GRID).round() >= 1.0;
+        let text = match self.character {
+            '\u{F000}'..='\u{F0FF}' => "\u{F020}",
+            _ => " ",
+        };
         let space = |at: f64| {
             self.space.map(|glyph| GlyphItem {
                 origin: Point {
@@ -199,7 +205,7 @@ impl LeaderItem {
                     y: self.run.origin.y,
                 },
                 clusters: vec![Cluster {
-                    text: " ".to_owned(),
+                    text: text.to_owned(),
                     glyphs: vec![DrawnGlyph {
                         glyph,
                         x: Pt(0.0),
@@ -3987,7 +3993,8 @@ mod tests {
         // as text in them does, and a dot leader for U+F02E, which the font that stands in
         // for them, a copy of Symb named Arial, has no glyph for; and one in Verdana, which is
         // not installed either and no symbol font, for `-`, though that copy stands in for
-        // it too.
+        // it too. The space Word draws beside a leader stands for U+F020 where the leader
+        // stands for a code (cases 01 and 02), and for a space where it does not.
         let sym = renamed(
             crate::testing::with_symbol_hyphen(minimal()),
             "Officewright Symb",
@@ -4030,12 +4037,24 @@ mod tests {
                 (props, inlines)
             });
             let runs = glyph_runs(&items);
-            // After the letter, and without the spaces beside the leader.
-            let leader = runs
-                .iter()
-                .skip(1)
-                .find(|run| run.clusters.iter().all(|cluster| cluster.text != " "))
-                .unwrap_or_else(|| panic!("no leader in {family}: {runs:?}"));
+            // After the letter come the leader and the spaces beside it.
+            let (spaces, leaders): (Vec<_>, Vec<_>) =
+                runs.iter().skip(1).partition(|run| run.clusters.len() == 1);
+            let [leader] = leaders[..] else {
+                panic!("not one leader in {family}: {runs:?}");
+            };
+            let space = if text.starts_with('\u{F02D}') || text.starts_with('\u{F02E}') {
+                "\u{F020}"
+            } else {
+                " "
+            };
+            assert!(!spaces.is_empty(), "no space beside the leader: {runs:?}");
+            assert!(
+                spaces
+                    .iter()
+                    .all(|run| run.clusters.iter().all(|cluster| cluster.text == space)),
+                "{family}: {spaces:?}"
+            );
             assert!(leader.clusters.len() > 2, "{leader:?}");
             assert!(
                 leader

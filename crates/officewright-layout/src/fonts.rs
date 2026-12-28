@@ -262,8 +262,9 @@ impl<'a> Fonts<'a> {
     /// Whether a family that is not installed is known to be a symbol font, by its name or by
     /// the other name the document's font table gives it. The character set the table gives
     /// ([`FontDesign::Symbol`]) does not tell: tables give the one of symbols to common text
-    /// fonts too, as LibreOffice does for a font whose first text is a `w:sym`, and what Word
-    /// does with a font it does not know waits for the reference of `E-missing-fonts`, case 62.
+    /// fonts too, as LibreOffice does for a font whose first text is a `w:sym`. Word draws a font
+    /// it does not know in Wingdings when the table gives it that character set and the symbol
+    /// bit of `w:sig` (`E-missing-fonts`, case 62), which this does not follow yet (#906).
     fn is_symbol(&self, family: &str) -> bool {
         let described = self.described.get(&family.trim().to_lowercase());
         let other_name = described.and_then(FontDescription::alternative_name);
