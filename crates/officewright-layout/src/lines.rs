@@ -1319,7 +1319,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                         hanging_tab.get_or_insert(index);
                     } else if past_end == PastEnd::Wrap
                         && shown
-                        && self.start_stop_past(cursor.x, origin, right)
+                        && self.start_stop_past(cursor.x, right)
                     {
                         // Word 2013 and later end the line before a tab to a start stop
                         // past its end, even where UAX #14 lets no line end, and the tab
@@ -1574,11 +1574,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         }
     }
 
-    /// Whether a tab at `x` goes to a start stop past `end`, the end of the line, the stops
-    /// counted from `origin` ([`Breaker::tab_origin`]).
-    fn start_stop_past(&self, x: Pt, origin: Pt, end: Pt) -> bool {
+    /// Whether a tab at `x` goes to a start stop past `end`, the end of the line, in mode 15,
+    /// which counts the stops of every line from the column ([`Breaker::tab_origin`]).
+    fn start_stop_past(&self, x: Pt, end: Pt) -> bool {
         self.tabs
-            .next(x, origin)
+            .next(x, Pt(0.0))
             .is_some_and(|stop| stop.kind == TabKind::Start && stop.position.0 > end.0 + EPSILON)
     }
 
@@ -4764,6 +4764,34 @@ mod tests {
             laid(&object(60.0, 120.0)),
             [[vec![0.0, 12.0, 36.0, 60.0], vec![120.0]]]
         );
+    }
+
+    #[test]
+    fn only_a_label_with_a_part_after_it_goes_on_with_its_text() {
+        let starts = |labelled, text: &str, objects: &[crate::wrap::Exclusion]| {
+            let make = |small, _, _: &mut Document| vec![Inline::text(text, small)];
+            let paragraph = (minimal(), ParagraphProps::default(), make);
+            let mode = (CompatMode::Word2013, labelled);
+            let (layout, _) = lay_around_in(mode, paragraph, objects, Vec::new());
+            let lines = layout.lines.iter();
+            lines
+                .map(|line| {
+                    line.pieces
+                        .iter()
+                        .map(|piece| piece.x.0)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        // Beside no object a word of 234 pt, wider than the 224 after the label, goes to the
+        // next line and leaves the label alone. That Word does so is a hypothesis.
+        let word = "A".repeat(39);
+        assert_eq!(starts(true, &word, &[]), [vec![0.0, 12.0], vec![0.0]]);
+        // A space that starts a paragraph without a label stays in the part of 20 pt that
+        // does not hold the word after it, which starts the next part, at 120.
+        let [mut object] = object_in_the_middle();
+        (object.left, object.right) = (20.0, 120.0);
+        assert_eq!(starts(false, " AAAA", &[object]), [[0.0, 120.0]]);
     }
 
     #[test]
