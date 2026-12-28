@@ -31,6 +31,10 @@ use crate::paragraph::{self, ParagraphLayout};
 use crate::report::{Location, ReportKind, Step};
 use crate::shape::Shaper;
 
+mod spacing;
+#[cfg(test)]
+mod spacing_tests;
+
 /// How far a piece of a table may reach past the room it is given and still fit: what
 /// sums of positions in points lose.
 const EPSILON: f64 = 1e-6;
@@ -419,7 +423,11 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 }
                 let (min, max) = block_widths(cell.blocks(), &mut labels, &mut location, context);
                 let margins = self.margins(cell);
-                let sides = margins.start().0 + margins.end().0;
+                // A cell's own width has its margins, but not the spacing beside it ([MS-DOC]
+                // 2.9.313, `wWidth`), which its columns have too.
+                let insets = self.insets(row, placed);
+                let insets = insets.0 + insets.1;
+                let sides = margins.start().0 + margins.end().0 + insets;
                 // A cell that keeps its content on one line (`w:noWrap`) needs its widest
                 // line where the table fits its columns, when its preferred width is auto or
                 // in percent: one in points ignores it, as [MS-DOC] CellRangeNoWrap says
@@ -432,7 +440,9 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     min: min + sides,
                     max: max + sides,
                     preferred: match cell.width() {
-                        PreferredWidth::Points(points) => Some(points.0.clamp(0.0, MAX_TABLE)),
+                        PreferredWidth::Points(points) => {
+                            Some((points.0 + insets).clamp(0.0, MAX_TABLE))
+                        }
                         _ => None,
                     },
                     percent: match cell.width() {
@@ -789,7 +799,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         context: &mut Context<'d, '_, '_>,
     ) -> LaidCell<'d> {
         let margins = self.margins(cell).with_top(top);
-        let width = self.content_width(placed, &margins);
+        let width = self.content_width(row, placed, &margins);
         let mut location = self.location.clone();
         for step in [
             Step::Field("rows"),
@@ -898,7 +908,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             let Some(mut drawn) = contents.next() else {
                 break;
             };
-            let left = self.cell_edges(placed).0;
+            let left = self.cell_edges(row, placed).0;
             self.paint_cell_shading(
                 (row..row + 1, &upper),
                 placed,
@@ -1379,7 +1389,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 let end = (offset + span).min(heights.len());
                 let top = tops.get(offset).copied().unwrap_or(0.0);
                 let below = tops.get(end).copied().unwrap_or(y);
-                let (left, right) = self.cell_edges(placed);
+                let (left, right) = self.cell_edges(row, placed);
                 let own = self.line(row);
                 let (upper, border) = if offset > 0 {
                     (&own, own.room)
@@ -1542,7 +1552,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         // The cell's sides beside row `row`, at the near strokes of double borders.
         let sides = |row: usize| {
             let gap = |at| double(self.vertical_border(row, at)).map_or(0.0, |width| width / 2.0);
-            let (left, right) = self.cell_edges(placed);
+            let (left, right) = self.cell_edges(row, placed);
             (left + gap(columns.start), right - gap(columns.end))
         };
         let top = tops.first().copied().unwrap_or(0.0);
@@ -1743,10 +1753,14 @@ impl<'d, 'l> Prepared<'d, 'l> {
             .fold(0.0, f64::max)
     }
 
-    /// The left and right edge of a cell: the grid lines of its columns.
-    fn cell_edges(&self, placed: &Placed) -> (f64, f64) {
-        let at = |line: usize| self.lines.get(line).copied().unwrap_or(0.0);
-        (at(placed.columns.start), at(placed.columns.end))
+    /// The left and right edge of `placed`, a cell of row `row`: the grid lines of its
+    /// columns, less the spacing between cells.
+    fn cell_edges(&self, row: usize, placed: &Placed) -> (f64, f64) {
+        let lines = (
+            self.line_x(placed.columns.start),
+            self.line_x(placed.columns.end),
+        );
+        self.box_edges(row, placed, lines)
     }
 
     /// The border drawn along grid line `line` beside row `row`.
@@ -1756,9 +1770,9 @@ impl<'d, 'l> Prepared<'d, 'l> {
         borders.get(index).map(|(_, border)| border)
     }
 
-    /// The width of a cell's content: its columns less its margins.
-    fn content_width(&self, placed: &Placed, margins: &CellMargins) -> Pt {
-        let (left, right) = self.cell_edges(placed);
+    /// The width of the content of `placed`, a cell of row `row`: its own less its margins.
+    fn content_width(&self, row: usize, placed: &Placed, margins: &CellMargins) -> Pt {
+        let (left, right) = self.cell_edges(row, placed);
         Pt((right - left - margins.start().0 - margins.end().0).max(0.0))
     }
 
@@ -1825,7 +1839,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
         // `E-table-autofit-*`: a table aligned at the start sits at its indent, in Word
         // 2013's mode with the outer edge of its start border there, in earlier modes
         // pulled out by its first cell's start margin, so that its text lines up with the
-        // paragraphs', unless it is nested in a cell (`Self::nested`); a centred table is
+        // paragraphs', and by the spacing before that cell (`spacing`), unless it is nested
+        // in a cell (`Self::nested`); a centred table is
         // centred, its borders included in Word 2013's mode, whatever its indent. A table
         // at the end is placed likewise, by hypothesis.
         let edge = if self.borders_inside {
@@ -1842,7 +1857,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     let pulled = if self.borders_inside {
                         0.0
                     } else {
-                        self.first_start_margin()
+                        self.first_start_margin() + self.outer_insets().0
                     };
                     self.indent() - pulled
                 }
@@ -1895,14 +1910,15 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// taking `outer` beyond it: Word's renders of `E-table-autofit-*` (100 %), in Word
     /// 2013's mode the column less the indent and the outer borders, in earlier modes the
     /// column less the indent and with the first cell's start margin and the last cell's
-    /// end margin, by which the table reaches past it on either side, unless it is nested
-    /// in a cell ([`Self::nested`]). A centred table, or one at the end, ignores the
+    /// end margin, by which the table reaches past it on either side, and the spacing beside
+    /// those cells ([`spacing`]), unless it is nested in a cell ([`Self::nested`]). A centred table, or one at the end, ignores the
     /// indent, and in earlier modes is not pulled out: hypotheses.
     fn room(&self, width: f64, outer: f64) -> f64 {
         let margins = if self.borders_inside || !self.at_start() {
             0.0
         } else {
-            self.first_start_margin() + self.last_end_margin()
+            let insets = self.outer_insets();
+            self.first_start_margin() + self.last_end_margin() + insets.0 + insets.1
         };
         width - self.start_indent() - outer + margins
     }
@@ -2306,7 +2322,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             };
             let (segments, room) = horizontal_line(&previous, &current, &table);
             horizontal.push(segments);
-            thickness.push(room);
+            thickness.push(room + self.gap());
             previous = current;
         }
         let vertical = (0..count)
@@ -3756,7 +3772,7 @@ mod tests {
 
     /// A document in Word 2013's mode, or Word 2010's, with a run style of the test font
     /// at 10 pt.
-    fn document(mode: CompatMode) -> (Document, RunStyleId) {
+    pub(super) fn document(mode: CompatMode) -> (Document, RunStyleId) {
         let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
         let style = document.add_run_style(
             RunStyle::default()
@@ -3767,7 +3783,7 @@ mod tests {
     }
 
     /// A paragraph of `count` exact lines of 20 pt of `text`.
-    fn lines(style: RunStyleId, count: usize, text: &str) -> Block {
+    pub(super) fn lines(style: RunStyleId, count: usize, text: &str) -> Block {
         let mut inlines = Vec::new();
         for line in 0..count {
             if line > 0 {
@@ -3785,20 +3801,20 @@ mod tests {
     }
 
     /// The properties of a table of fixed layout, which takes its grid's widths.
-    fn fixed_props() -> TableProps {
+    pub(super) fn fixed_props() -> TableProps {
         TableProps::default().with_layout(TableLayout::Fixed)
     }
 
-    fn cell(blocks: Vec<Block>) -> Cell {
+    pub(super) fn cell(blocks: Vec<Block>) -> Cell {
         Cell::default().with_blocks(blocks)
     }
 
-    fn row(cells: Vec<Cell>) -> Row {
+    pub(super) fn row(cells: Vec<Cell>) -> Row {
         Row::default().with_cells(cells)
     }
 
     /// Single borders `width` thick on every side and between every cell.
-    fn borders(width: f64) -> TableBorders {
+    pub(super) fn borders(width: f64) -> TableBorders {
         let line = BorderSide::Line(Border::default().with_width(Pt(width)));
         TableBorders::default()
             .with_top(line)
@@ -3811,7 +3827,7 @@ mod tests {
 
     /// `table` of `document` prepared for a column `width` wide, with `labels`, and each of
     /// its bands laid out.
-    fn laid(
+    pub(super) fn laid(
         document: &Document,
         table: &Table,
         (width, labels): (f64, &[Option<Label>]),
@@ -3834,6 +3850,42 @@ mod tests {
             .map(|band| prepared.band(band, &mut context))
             .collect();
         (prepared.lines.clone(), bands)
+    }
+
+    /// Band `band` of `table`, in a column 400 pt wide, cut in turn in each of `rooms`, on pages
+    /// that hold something else.
+    pub(super) fn pieces(
+        document: &Document,
+        table: &Table,
+        band: usize,
+        rooms: &[f64],
+    ) -> Vec<Drawn> {
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let mut leaders = LeaderBudget::default();
+        let mut measured = Measured::new();
+        let mut context = Context {
+            document,
+            fonts: &mut fonts,
+            shaper: &mut shaper,
+            leaders: &mut leaders,
+            values: None,
+            measured: &mut measured,
+        };
+        let prepared = Prepared::new(table, &[], Pt(400.0), &Location::default(), &mut context);
+        let mut laid = prepared.lay_out(band, &mut context);
+        let mut budget = usize::MAX;
+        rooms
+            .iter()
+            .map(|&room| {
+                let take = (Some(room), &mut budget);
+                prepared
+                    .piece(&mut laid, take, (false, true), &mut context)
+                    .expect("a piece")
+                    .drawn
+            })
+            .collect()
     }
 
     #[test]
@@ -4023,7 +4075,7 @@ mod tests {
     }
 
     /// The origins of the glyph runs of `drawn`, with their text, in drawing order.
-    fn glyphs(drawn: &Drawn) -> Vec<(f64, f64, String)> {
+    pub(super) fn glyphs(drawn: &Drawn) -> Vec<(f64, f64, String)> {
         drawn
             .items
             .iter()
@@ -4550,12 +4602,12 @@ mod tests {
     }
 
     /// A border side of `style`, `width` pt wide.
-    fn side(style: BorderStyle, width: f64) -> BorderSide {
+    pub(super) fn side(style: BorderStyle, width: f64) -> BorderSide {
         BorderSide::Line(Border::default().with_style(style).with_width(Pt(width)))
     }
 
     /// Borders all round a cell.
-    fn boxed(side: BorderSide) -> CellBorders {
+    pub(super) fn boxed(side: BorderSide) -> CellBorders {
         CellBorders::default()
             .with_top(side)
             .with_start(side)
@@ -5241,7 +5293,7 @@ mod tests {
 
     /// What `drawn` draws one below the other, in squares of which a point holds `scale`:
     /// `#` where a border is, `:` a shading, `.` nothing.
-    fn squares(drawn: &[&Drawn], scale: f64) -> Vec<Vec<char>> {
+    pub(super) fn squares(drawn: &[&Drawn], scale: f64) -> Vec<Vec<char>> {
         let mut squares: Vec<Vec<char>> = Vec::new();
         let mut top = 0.0;
         for piece in drawn {
@@ -5297,7 +5349,7 @@ mod tests {
     }
 
     /// The lines `drawn` draws: from, to and width.
-    fn drawn_lines(drawn: &Drawn) -> Vec<(f64, f64, f64, f64, f64)> {
+    pub(super) fn drawn_lines(drawn: &Drawn) -> Vec<(f64, f64, f64, f64, f64)> {
         drawn
             .items
             .iter()
@@ -6768,7 +6820,7 @@ mod tests {
 
     /// What laying out every band of `table` of `document` in a column `width` wide
     /// reports, by message.
-    fn reported(document: &Document, table: &Table, width: f64) -> Vec<String> {
+    pub(super) fn reported(document: &Document, table: &Table, width: f64) -> Vec<String> {
         let book = book(vec![minimal()]);
         let mut fonts = Fonts::new(&book);
         let mut shaper = Shaper::new();
