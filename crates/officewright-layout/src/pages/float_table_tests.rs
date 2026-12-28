@@ -1234,11 +1234,16 @@ fn the_paragraph_of_a_cut_table_drops_its_space_above_at_the_top_of_the_page() {
 
 #[test]
 fn footnotes_beside_the_last_rows_of_a_cut_table_stand_below_them_on_the_page() {
-    // The last of the rows end at 20 + 30 for each; a note of twelve lines, in the paragraph
-    // or the table beside them, takes the room below them and goes on on the next page.
+    // Five rows of 30 pt are on the first page, the others end at 20 + 30 for each on the
+    // second; a note of twelve lines, in the paragraph or the table beside them, takes the
+    // room below them and goes on on the next page. Where that is too little for it to
+    // start, below five rows, its line goes to the next page with it.
     use crate::ir::{Note, NoteKind};
     for mode in [CompatMode::Word2010, CompatMode::Word2013] {
-        for (rows, in_table) in [(7, false), (8, false), (9, false), (7, true), (8, true)] {
+        for (rows, in_table) in [7, 8, 9, 10]
+            .into_iter()
+            .flat_map(|n| [(n, false), (n, true)])
+        {
             let mut document = document(mode, |_| Vec::new());
             let style = document.add_run_style(
                 RunStyle::default()
@@ -1275,6 +1280,20 @@ fn footnotes_beside_the_last_rows_of_a_cut_table_stand_below_them_on_the_page() 
                 }
             }
             assert_eq!(found, 12, "{case}");
+            // The mark is drawn with the text before it.
+            let first = |start: char| {
+                laid.pages.iter().position(|page| {
+                    page.items.iter().any(|item| match item {
+                        DisplayItem::Glyphs(run) => {
+                            let text = run.clusters.first().map(|c| c.text.as_str());
+                            text.is_some_and(|text| text.starts_with(start))
+                        }
+                        _ => false,
+                    })
+                })
+            };
+            let expected = Some(if rows == 10 { 2 } else { 1 });
+            assert_eq!((first('B'), first('A')), (expected, expected), "{case}");
         }
     }
 }
