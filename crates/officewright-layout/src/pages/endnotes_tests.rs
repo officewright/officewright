@@ -14,12 +14,13 @@ use crate::ir::{
     Inline, InlineObject, Level, LevelTextPart, LineSpacing, ListDefinition, ListInstance,
     ListItem, Margins, Note, NoteId, NoteKind, NotePosition, NoteProps, NoteSeparators,
     NumberFormat, ObjectContent, PageSetup, Paragraph, ParagraphBorders, ParagraphProps, Picture,
-    Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Spacing, Table, TextBox,
-    VerticalAnchor, VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
+    Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Spacing, TabKind, TabLeader,
+    TabStop, Table, TextBox, VerticalAnchor, VerticalPlacement, VerticalPosition,
+    VerticalReference, Wrap,
 };
 use crate::report::{LayoutReport, ReportKind};
 use crate::shape::Shaper;
-use crate::testing::{book, minimal};
+use crate::testing::{book, minimal, renamed, with_period};
 
 fn setup() -> PageSetup {
     PageSetup::new(PageSize::new(Pt(300.0), Pt(200.0))).with_margins(
@@ -1328,6 +1329,147 @@ fn the_spaces_between_endnotes_and_above_the_notice_count_for_its_room() {
             [vec![at("---", 33.75)], run_of("E", 3, 62.0)].concat()
         ]
     );
+}
+
+#[test]
+fn the_space_above_an_endnote_counts_in_whether_the_notice_needs_room() {
+    // A note of six lines with 10 pt before it: the 120 pt under the separator hold its lines,
+    // but not with that space, so the notice takes a line's room.
+    let notes = Notes::going_on(0.0, Some(20.0));
+    let spacing = exact().spacing().with_before(Pt(10.0));
+    let note = notes
+        .lines(Vec::new(), "E", 6)
+        .with_props(exact().with_spacing(spacing));
+    let (pages, overflows) = referenced(notes, vec![vec![note.into()]]);
+    assert_eq!(overflows, [""; 0]);
+    let top = vec![at("A", 36.0), at("---", 53.75)];
+    assert_eq!(
+        pages,
+        [
+            [top, run_of("E", 4, 86.0), vec![at("C", 166.0)]].concat(),
+            [vec![at("---", 33.75)], run_of("E", 2, 56.0)].concat()
+        ]
+    );
+}
+
+#[test]
+fn the_number_of_a_later_endnote_counts_in_whether_the_notice_needs_room() {
+    // The second note fits one line but for its number, with which it takes two: with the five
+    // lines of the first, one more than the page has, so the notice takes the last.
+    let mut notes = Notes::going_on(0.0, Some(20.0));
+    let first = notes.endnote("E", 5);
+    let text = format!("{}EE", "EEE ".repeat(14));
+    let words = Inline::text(text.as_str(), notes.text);
+    let number = Inline::note_number(notes.mark);
+    let second = notes.paragraph(vec![number, words]);
+    let second = notes
+        .document
+        .add_note(Note::new(NoteKind::Endnote, [second.into()]));
+    let block = notes.referencing(&[first, second]);
+    notes.section(vec![block]);
+    let pages = notes.pages();
+    assert_eq!(pages[0].last(), Some(&at("C", 176.0)));
+    assert_eq!(pages[1].last(), Some(&at("EE", 76.0)));
+    // The words alone take one line.
+    let notes = Notes::going_on(0.0, None);
+    let words = notes.lines(Vec::new(), &text, 1).into();
+    assert_eq!(referenced(notes, vec![vec![words]]).0[0].len(), 2 + 1);
+}
+
+#[test]
+fn what_the_continuation_separator_and_notice_float_is_drawn() {
+    // A picture in each, at the top of its paragraph: that of the notice above the 10 pt
+    // before it, which are laid out under the notes. Their text does not go around them, which
+    // is reported.
+    let mut notes = Notes::going_on(0.0, None);
+    let [separator, notice] = [0, 1].map(|_| {
+        picture(
+            &mut notes,
+            (VerticalReference::Paragraph, 0.0),
+            Wrap::Square,
+        )
+    });
+    let separator = notes.paragraph(vec![separator, Inline::continuation_separator(notes.text)]);
+    let spacing = exact().spacing().with_before(Pt(10.0));
+    let notice = notes
+        .lines(vec![notice], "C", 1)
+        .with_props(exact().with_spacing(spacing));
+    let separators = notes
+        .document
+        .note_separators(NoteKind::Endnote)
+        .clone()
+        .with_continuation_separator([separator.into()])
+        .with_continuation_notice([notice.into()]);
+    notes
+        .document
+        .set_note_separators(NoteKind::Endnote, separators);
+    let note = notes.endnote("E", 8);
+    let block = notes.referencing(&[note]);
+    notes.section(vec![block]);
+    let (laid, report) = notes.laid();
+    let pictures = |page: &Page| -> Vec<f64> {
+        let images = page.items.iter().filter_map(|item| match item {
+            DisplayItem::Image(image) => Some(image.at.y.0),
+            _ => None,
+        });
+        images.collect()
+    };
+    // Four lines of the note end at 140, and the notice's line starts at 150.
+    assert_eq!(drawn(&laid.pages[0]).last(), Some(&at("C", 166.0)));
+    assert_eq!(pictures(&laid.pages[0]), [140.0]);
+    assert_eq!(pictures(&laid.pages[1]), [20.0]);
+    let said = "text does not wrap around the floating objects of headers, footers and notes yet";
+    let said = |entry: &&crate::report::ReportEntry| entry.message().starts_with(said);
+    assert!(report.entries().iter().find(said).is_some());
+}
+
+#[test]
+fn measuring_endnotes_for_the_notice_draws_nothing_of_the_leaders_a_document_may_have() {
+    // A table with 80 tabs of 2,000 dots, measured for the notice and then drawn: twice as
+    // many are more than the leaders of a document take together.
+    let dots = renamed(with_period(minimal()), "Officewright Dots");
+    let mut notes = Notes::going_on(0.0, Some(20.0));
+    let fine = RunStyle::default()
+        .with_fonts(RunFonts::new("Officewright Dots"))
+        .with_size(Pt(10.0))
+        .with_scale(2);
+    let fine = notes.document.add_run_style(fine);
+    let mut inlines = Vec::new();
+    for tab in 0..80 {
+        if tab > 0 {
+            inlines.push(Inline::line_break(BreakClear::None, fine));
+        }
+        inlines.push(Inline::tab(fine));
+    }
+    let stop = TabStop::default()
+        .with_position(Pt(240.0))
+        .with_kind(TabKind::Start)
+        .with_leader(TabLeader::Dot);
+    let lines = exact().spacing().with_line(LineSpacing::Exact(Pt(1.0)));
+    let tabs = notes
+        .paragraph(inlines)
+        .with_props(exact().with_spacing(lines).with_tabs([stop]));
+    let row = Row::default().with_cells([Cell::default().with_blocks([tabs.into()])]);
+    let wide = Table::default().with_grid([Pt(260.0)]).with_rows([row]);
+    let note = notes
+        .document
+        .add_note(Note::new(NoteKind::Endnote, [wide.into()]));
+    let block = notes.referencing(&[note]);
+    notes.section(vec![block]);
+    let book = book(vec![minimal(), dots]);
+    let mut fonts = Fonts::new(&book);
+    let laid = paginate(&notes.document, &mut fonts, &mut Shaper::new(), 50).expect("pages");
+    let leaders: Vec<usize> = laid
+        .pages
+        .iter()
+        .flat_map(|page| &page.items)
+        .filter_map(|item| match item {
+            DisplayItem::Leader(leader) => leader.glyphs().map(|run| run.clusters.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(leaders.len(), 80);
+    assert!(leaders.iter().sum::<usize>() > 1 << 17, "{leaders:?}");
 }
 
 #[test]
