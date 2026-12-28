@@ -6,8 +6,8 @@ code with it. The images are made by images.py and drawn by the example `images`
   files and plain PNG files passed through, other PNG files with a soft mask;
 - pdftoppm renders every image with its colours where the page puts it, and its
   transparent parts show the green square behind it;
-- pdfimages takes parts cut out of PNG files back out of the PDF: they hold the pixels of
-  the part and no others.
+- pdfimages takes parts cut out of PNG and JPEG files back out of the PDF: they hold the
+  pixels of the part and no others, and pdftoppm shows a part of a JPEG file whole.
 
 OW_IMAGES must point at the example's binary (scripts/check.sh sets it).
 """
@@ -57,6 +57,8 @@ COLOURS = {
     "cmyk.jpg": [((0.25, 0.5), cyan), ((0.75, 0.5), magenta)],
     "alpha-filtered.png": [],
     "alpha-decoded.png": [],
+    "photo.jpg": [],
+    "photo-progressive.jpg": [],
 }
 
 
@@ -73,6 +75,16 @@ PARTS = {
     "palette-alpha.png": (1, 0, 1, 1),
     "alpha-filtered.png": (5, 7, 50, 41),
     "alpha-decoded.png": (5, 7, 50, 41),
+}
+
+
+# Parts of the JPEG files, as above; an MCU of photo.jpg has 16 by 16 pixels, one of the
+# others 8 by 8.
+JPEG_PARTS = {
+    "gray.jpg": [(9, 1, 6, 5), (8, 0, 8, 8)],
+    "ycbcr.jpg": [(9, 1, 6, 5), (0, 0, 7, 8)],
+    "photo.jpg": [(21, 9, 30, 27), (16, 16, 16, 16), (40, 30, 21, 15), (0, 0, 5, 5), (31, 31, 1, 1)],
+    "photo-progressive.jpg": [(21, 9, 30, 27), (40, 30, 21, 15)],
 }
 
 
@@ -203,6 +215,73 @@ class ImagesTest(unittest.TestCase):
                     self.assertEqual(size, part_size)
                     rows = [row[left * size : (left + width) * size] for row in whole[top : top + height]]
                     self.assertEqual(part, rows)
+
+    def test_a_part_of_a_jpeg_file_holds_its_pixels_and_repeats_its_edge(self):
+        files = {name: data for name, data, _ in images.samples()}
+        for name, part in [(name, part) for name, parts in JPEG_PARTS.items() for part in parts]:
+            with self.subTest(image=name, part=part), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / name
+                path.write_bytes(files[name])
+                taken = {}
+                for key, argument in (("whole", path), ("part", f"{path}@{','.join(map(str, part))}")):
+                    pdf = Path(directory) / f"{key}.pdf"
+                    subprocess.run([os.environ["OW_IMAGES"], str(pdf), str(argument)], check=True)
+                    result = subprocess.run(["qpdf", "--check", str(pdf)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    (Path(directory) / key).mkdir()
+                    taken[key] = extracted(pdf, Path(directory) / key)
+                [(whole, size)], [(cut, cut_size)] = taken["whole"], taken["part"]
+                self.assertEqual(size, cut_size)
+                left, top, width, height = part
+                mcu = 16 if name.startswith("photo") else 8
+                before, above = left % mcu, top % mcu
+                self.assertEqual((len(cut[0]) // size, len(cut)), (before + width, above + height))
+                right, bottom = left + width, top + height
+                for y, row in enumerate(cut):
+                    for x in range(len(row) // size):
+                        # Where it is in the whole image, or the pixel of the part next to it.
+                        column, line = max(left - before + x, left), max(top - above + y, top)
+                        differs = max(
+                            abs(row[x * size + c] - whole[line][column * size + c]) for c in range(size)
+                        )
+                        # An MCU that no edge cuts is the same; its outermost pixels are
+                        # blended with the colours of the next one.
+                        across, down = column // mcu * mcu, line // mcu * mcu
+                        same = (
+                            across >= left
+                            and down >= top
+                            and (across + mcu <= right or right == len(whole[0]) // size)
+                            and (down + mcu <= bottom or bottom == len(whole))
+                            and 0 < column % mcu < mcu - 1
+                            and 0 < line % mcu < mcu - 1
+                        )
+                        self.assertLessEqual(differs, 0 if same else 40, f"pixel {x}, {y}")
+
+    def test_a_part_of_a_jpeg_file_fills_the_place_of_the_image(self):
+        red, green, blue, white, black = (
+            images.ycbcr(*colour)
+            for colour in (images.RED, images.GREEN, images.BLUE, images.WHITE, images.BLACK)
+        )
+        # Blocks of 8 by 8 pixels, of which the part takes the middle: half of the outer
+        # columns and of both rows.
+        data = images.jpeg(24, 16, [[red, white, blue], [black, red, white]])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "blocks.jpg"
+            path.write_bytes(data)
+            pdf = Path(directory) / "blocks.pdf"
+            subprocess.run([os.environ["OW_IMAGES"], str(pdf), f"{path}@4,4,16,8"], check=True)
+            image, stderr = render(pdf)
+            self.assertEqual(stderr, "")
+            rows = [(images.RED, images.WHITE, images.BLUE), (images.BLACK, images.RED, images.WHITE)]
+            for down, colours in enumerate(rows):
+                for columns, colour in zip(((1, 23), (27, 73), (77, 98)), colours):
+                    for x in columns:
+                        for y in (2 + 50 * down, 47 + 50 * down):
+                            actual = pixel(image, 40 + x, 780 - y)
+                            self.assertTrue(
+                                all(abs(a - e) <= 12 for a, e in zip(actual, colour)),
+                                f"{x}, {y}: {actual} is not {colour}",
+                            )
 
     def test_the_fuzz_seeds_are_what_images_py_writes(self):
         with tempfile.TemporaryDirectory() as directory:

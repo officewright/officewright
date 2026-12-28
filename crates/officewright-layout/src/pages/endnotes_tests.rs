@@ -10,12 +10,13 @@ use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
     AnchoredObject, Block, Border, BorderStyle, BreakClear, Cell, ColorValue, Columns, CompatMode,
-    Document, DocumentSettings, Field, FieldKind, HeaderFooterSet, HorizontalAnchor, ImageData,
-    ImageFormat, Inline, InlineObject, Level, LevelTextPart, LineSpacing, ListDefinition,
-    ListInstance, ListItem, Margins, Note, NoteId, NoteKind, NotePosition, NoteProps,
-    NoteSeparators, NumberFormat, ObjectContent, PageSetup, Paragraph, ParagraphBorders,
-    ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size,
-    Spacing, TabKind, TabLeader, TabStop, Table, TextBox, VerticalAnchor, VerticalPlacement,
+    Document, DocumentSettings, Field, FieldKind, HeaderFooterSet, HorizontalAnchor,
+    HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, Inline, InlineObject, Level,
+    LevelTextPart, LineSpacing, ListDefinition, ListInstance, ListItem, Margins, Note, NoteId,
+    NoteKind, NotePosition, NoteProps, NoteSeparators, NumberFormat, ObjectContent, PageSetup,
+    Paragraph, ParagraphBorders, ParagraphProps, Picture, Row, RowHeight, RunFonts, RunStyle,
+    RunStyleId, Section, SectionStart, Shading, Size, Spacing, TabKind, TabLeader, TabStop, Table,
+    TableLayout, TablePosition, TableProps, TextBox, VerticalAnchor, VerticalPlacement,
     VerticalPosition, VerticalReference, Wrap,
 };
 use crate::report::{LayoutReport, ReportKind};
@@ -862,6 +863,33 @@ fn endnotes_below_the_body_end_above_what_floats_in_the_footer() {
     assert_eq!(floating(135.0, false), 140.0);
     assert_eq!(floating(130.0, false), 180.0);
     assert_eq!(floating(160.0, true), 180.0);
+}
+
+#[test]
+fn endnotes_below_the_body_end_above_a_floating_table_of_the_footer() {
+    // As above a floating picture of it: a table 20 pt high, placed on its page.
+    let lines = |notes: &Notes| notes.lines(Vec::new(), "E", 40).into();
+    let floating = |place: f64| {
+        let notes = Notes::going_on_2013(20.0, None);
+        ends_of(notes, footed(0.0), lines, |notes, section| {
+            let position = TablePosition::default().with_vertical(
+                VerticalAnchor::default()
+                    .with_relative_to(VerticalReference::Page)
+                    .with_placement(VerticalPlacement::Offset(Pt(place))),
+            );
+            let cell = Cell::default().with_blocks([notes.paragraph(Vec::new()).into()]);
+            let table = Table::default()
+                .with_props(TableProps::default().with_position(Some(position)))
+                .with_grid([Pt(50.0)])
+                .with_rows([Row::default().with_cells([cell])]);
+            let line = notes.lines(Vec::new(), "F", 1);
+            section
+                .with_footers(HeaderFooterSet::default().with_primary([table.into(), line.into()]))
+        })[1]
+    };
+    assert_eq!(floating(160.0), 160.0);
+    assert_eq!(floating(135.0), 140.0);
+    assert_eq!(floating(120.0), 180.0);
 }
 
 #[test]
@@ -2170,4 +2198,343 @@ fn endnotes_between_sections_in_columns_lose_no_line_and_end_above_the_footer() 
             assert_eq!(lines, (1..=40).collect::<Vec<_>>());
         }
     }
+}
+
+/// Where a floating table is: `x` and `y` from the page's left and top edges.
+fn on_page(x: f64, y: f64) -> TablePosition {
+    table_at((HorizontalReference::Page, x), (VerticalReference::Page, y))
+}
+
+/// `x` from the left margin and `y` from the top of the paragraph after the table.
+fn from_text(x: f64, y: f64) -> TablePosition {
+    table_at(
+        (HorizontalReference::Column, x),
+        (VerticalReference::Paragraph, y),
+    )
+}
+
+fn table_at(across: (HorizontalReference, f64), down: (VerticalReference, f64)) -> TablePosition {
+    TablePosition::default()
+        .with_horizontal(
+            HorizontalAnchor::default()
+                .with_relative_to(across.0)
+                .with_placement(HorizontalPlacement::Offset(Pt(across.1))),
+        )
+        .with_vertical(
+            VerticalAnchor::default()
+                .with_relative_to(down.0)
+                .with_placement(VerticalPlacement::Offset(Pt(down.1))),
+        )
+}
+
+impl Notes {
+    /// A shaded table `width` wide of `rows` rows of 30 pt that hold `T`, at `position`.
+    fn floating(&self, (rows, width): (usize, f64), position: TablePosition) -> Block {
+        let row = || {
+            let text = self.paragraph(vec![Inline::text("T", self.text)]);
+            Row::default()
+                .with_height(RowHeight::Exact(Pt(30.0)))
+                .with_cells([Cell::default().with_blocks([text.into()])])
+        };
+        let shade = Shading::default().with_fill(ColorValue::Rgb(Color::rgb(1, 2, 3)));
+        Table::default()
+            .with_props(
+                TableProps::default()
+                    .with_layout(TableLayout::Fixed)
+                    .with_shading(Some(shade))
+                    .with_position(Some(position)),
+            )
+            .with_grid([Pt(width)])
+            .with_rows((0..rows).map(|_| row()))
+            .into()
+    }
+
+    /// An endnote of `blocks`, and the text that references it.
+    fn holding(&mut self, blocks: Vec<Block>) -> Block {
+        let note = Note::new(NoteKind::Endnote, blocks);
+        let note = self.document.add_note(note);
+        self.referencing(&[note])
+    }
+
+    /// `count` lines of `text`.
+    fn text(&self, text: &str, count: usize) -> Block {
+        self.lines(Vec::new(), text, count).into()
+    }
+
+    /// The pages, each with what it shows where: a separator's line, from its start to its
+    /// end across, the rows of tables, by their left and top, and the text but that of the
+    /// tables; and what is reported but for missing glyphs, each with its location.
+    fn shown(&self) -> (Vec<String>, Vec<(String, String)>) {
+        let (laid, report) = self.laid();
+        let page = |page: &Page| {
+            let items = page.items.iter().filter_map(|item| match item {
+                DisplayItem::Line(line) => Some(format!(
+                    "--- {}-{} {}",
+                    line.from.x.0, line.to.x.0, line.from.y.0
+                )),
+                DisplayItem::Rect { at, .. } => Some(format!("[{} {}]", at.x.0, at.y.0)),
+                DisplayItem::Glyphs(run) => {
+                    let text: String = run.clusters.iter().map(|c| c.text.as_str()).collect();
+                    (text != "T").then(|| format!("{text} {} {}", run.origin.x.0, run.origin.y.0))
+                }
+                _ => None,
+            });
+            items.collect::<Vec<_>>().join(", ")
+        };
+        let report = report
+            .entries()
+            .iter()
+            .filter(|entry| entry.kind() != ReportKind::GlyphMissing)
+            .map(|entry| (entry.location().to_string(), entry.message().to_owned()))
+            .collect();
+        (laid.pages.iter().map(page).collect(), report)
+    }
+}
+
+const IN_THE_TEXT: &str = "floating tables are laid out in the text where they are anchored";
+const OVER_TEXT_ABOVE: &str = "text above the paragraph that anchors a floating object does not \
+                               wrap around it yet: it runs over or under it";
+const OVER_OBJECTS: &str = "the continuation separator and notice of endnotes do not go around \
+                            floating objects and tables yet: they run over or under them";
+
+/// One entry of a report.
+fn entry(location: &str, message: &str) -> Vec<(String, String)> {
+    vec![(location.to_owned(), message.to_owned())]
+}
+
+#[test]
+fn a_floating_table_of_an_endnote_is_at_its_place_and_takes_no_room() {
+    // Blocks of a note under the text and its separator, from 60 down: `E` a line, `T` a table
+    // 60 wide and 30 high at the top of the paragraph after it, and a second note `F`. The
+    // lines beside the table, those of the next note too, start at its right; one without a
+    // paragraph of its note after it is laid out in the text.
+    for (blocks, page, report) in [
+        ("TEE", "[20 60], E 80 76, E 80 96, F 20 116", vec![]),
+        ("ETE", "E 20 76, [20 80], E 80 96, F 80 116", vec![]),
+        (
+            "ET",
+            "E 20 76, [20 80], F 20 126",
+            entry("notes[0].blocks[1]", IN_THE_TEXT),
+        ),
+        (
+            "T",
+            "[20 60], F 20 106",
+            entry("notes[0].blocks[0]", IN_THE_TEXT),
+        ),
+    ] {
+        let mut notes = Notes::going_on_2013(0.0, None);
+        let content: Vec<Block> = blocks
+            .chars()
+            .map(|block| match block {
+                'T' => notes.floating((1, 60.0), from_text(0.0, 0.0)),
+                _ => notes.text("E", 1),
+            })
+            .collect();
+        let first = Note::new(NoteKind::Endnote, content);
+        let second = Note::new(NoteKind::Endnote, [notes.text("F", 1)]);
+        let both = [first, second].map(|note| notes.document.add_note(note));
+        let text = notes.referencing(&both);
+        notes.section(vec![text]);
+        let (pages, found) = notes.shown();
+        let page = format!("Ai 20 36, ii 31 36, --- 20-164 53.75, {page}");
+        assert_eq!((pages, found), (vec![page], report), "{blocks}");
+    }
+}
+
+#[test]
+fn endnotes_and_their_separator_go_around_a_table_of_the_text_s_last_paragraph() {
+    // The table is 60 wide and 60 high, down to 80: the separator, under the text, and the
+    // note's first line stand beside it, the second below it. A separator too long for the
+    // 100 pt on either side of a table in the middle is as long as they are.
+    for (position, beside) in [
+        (from_text(0.0, 0.0), "Ai 80 36, --- 80-224 53.75, E 80 76"),
+        (from_text(200.0, 0.0), "Ai 20 36, --- 20-164 53.75, E 20 76"),
+        (from_text(100.0, 0.0), "Ai 20 36, --- 20-120 53.75, E 20 76"),
+    ] {
+        let mut notes = Notes::going_on_2013(0.0, None);
+        let content = notes.text("E", 2);
+        let text = notes.holding(vec![content]);
+        let table = notes.floating((2, 60.0), position);
+        notes.section(vec![table, text]);
+        let (pages, report) = notes.shown();
+        let x = 20.0 + position_offset(&position);
+        let page = format!("[{x} 20], [{x} 50], {beside}, E 20 96");
+        assert_eq!((pages, report), (vec![page], vec![]));
+    }
+}
+
+/// How far `position` is across from where it is measured from.
+fn position_offset(position: &TablePosition) -> f64 {
+    match position.horizontal().placement() {
+        HorizontalPlacement::Offset(offset) => offset.0,
+        HorizontalPlacement::Align(_) => 0.0,
+    }
+}
+
+#[test]
+fn a_floating_table_first_in_an_endnote_keeps_the_separator_with_its_text() {
+    // The notice, 150 pt high, leaves no line room under the separator, on no page: the note
+    // starts under the separator all the same, with a table before its text or without.
+    for table in [false, true] {
+        let mut notes = Notes::going_on(0.0, Some(150.0));
+        let mut content = vec![notes.text("E", 8)];
+        if table {
+            content.insert(0, notes.floating((1, 60.0), on_page(205.4, 100.0)));
+        }
+        let text = notes.holding(content);
+        notes.section(vec![text]);
+        let (pages, _) = notes.shown();
+        let lines: Vec<String> = (0..7)
+            .map(|line| format!("E 20 {}", 56 + 20 * line))
+            .collect();
+        let second = format!(
+            "--- 20-164 33.75, {}{}",
+            if table { "[200 100], " } else { "" },
+            lines.join(", ")
+        );
+        assert_eq!(
+            pages,
+            ["Ai 20 36", &second, "--- 20-280 33.75, E 20 56"],
+            "{table}"
+        );
+    }
+}
+
+#[test]
+fn a_floating_table_takes_nothing_from_the_room_the_rest_of_endnotes_has() {
+    // Under the text and the separator, 120 pt: three lines, 20 pt after them and before the
+    // next two, which meet, and two lines. All fit, so nothing goes on and no notice needs
+    // room, whether a table floats between the paragraphs or not.
+    for table in [false, true] {
+        let mut notes = Notes::going_on_2013(0.0, Some(20.0));
+        let spaced = |before: f64, after: f64| {
+            exact().with_spacing(
+                Spacing::default()
+                    .with_line(LineSpacing::Exact(Pt(20.0)))
+                    .with_before(Pt(before))
+                    .with_after(Pt(after)),
+            )
+        };
+        let mut content: Vec<Block> = vec![
+            notes
+                .lines(Vec::new(), "E", 3)
+                .with_props(spaced(0.0, 20.0))
+                .into(),
+            notes
+                .lines(Vec::new(), "G", 2)
+                .with_props(spaced(20.0, 0.0))
+                .into(),
+        ];
+        if table {
+            content.insert(1, notes.floating((1, 60.0), from_text(200.0, 0.0)));
+        }
+        let text = notes.holding(content);
+        notes.section(vec![text]);
+        let (pages, report) = notes.shown();
+        let page = format!(
+            "Ai 20 36, --- 20-164 53.75, E 20 76, E 20 96, E 20 116, {}G 20 156, G 20 176",
+            if table { "[220 140], " } else { "" }
+        );
+        assert_eq!((pages, report), (vec![page], vec![]));
+    }
+}
+
+#[test]
+fn what_continues_endnotes_over_a_floating_table_is_reported() {
+    // The table is anchored to the lines `G`, and placed on the page: over the notice at the
+    // foot of the first page, over the separator at the top of the second where `G` starts it
+    // or comes further down, or from the page's header over both notices.
+    let lay = |lines: usize, y: f64, in_header: bool| {
+        let mut notes = Notes::going_on(0.0, Some(20.0));
+        let table = notes.floating((1, 60.0), on_page(205.4, y));
+        let mut content = vec![notes.text("E", lines), notes.text("G", 7)];
+        let mut section = Section::new(setup());
+        if in_header {
+            let header = vec![table, notes.paragraph(Vec::new()).into()];
+            section = section.with_headers(HeaderFooterSet::default().with_primary(header));
+        } else {
+            content.insert(1, table);
+        }
+        let text = notes.holding(content);
+        notes.document.add_section(section.with_blocks([text]));
+        let (pages, report) = notes.shown();
+        let messages: Vec<String> = report.into_iter().map(|(_, message)| message).collect();
+        let on = pages.iter().position(|page| page.contains('['));
+        (on, messages)
+    };
+    assert_eq!(
+        lay(2, 165.0, false),
+        (Some(0), vec![OVER_OBJECTS.to_owned()])
+    );
+    for lines in [5, 6] {
+        assert_eq!(
+            lay(lines, 15.0, false),
+            (Some(1), vec![OVER_TEXT_ABOVE.to_owned()]),
+            "{lines}"
+        );
+    }
+    assert_eq!(lay(2, 80.0, false).1, [OVER_TEXT_ABOVE]);
+    assert!(lay(2, 165.0, true).1.contains(&OVER_OBJECTS.to_owned()));
+    // Beside neither.
+    assert_eq!(lay(2, 120.0, false), (Some(0), vec![]));
+}
+
+#[test]
+fn a_floating_table_below_the_lowest_endnotes_is_laid_out_in_the_text() {
+    // A table of 90 pt anchored to a paragraph that starts 20 pt above the bottom of endnotes
+    // under their continuation separator: the page's own edge in Word 2013 and later, where
+    // the table would be moved up to over the lines above.
+    for (mode, start) in [(CompatMode::Word2010, 114.6), (CompatMode::Word2013, 120.0)] {
+        let settings = DocumentSettings::default().with_compat_mode(mode);
+        let mut notes = Notes::of(settings).continued(0.0, None);
+        let below = if mode == CompatMode::Word2013 { 14 } else { 13 };
+        let content = vec![
+            notes.text("E", below - 1),
+            notes.floating((3, 60.0), from_text(100.0, 0.0)),
+            notes.text("G", 1),
+        ];
+        let text = notes.holding(content);
+        notes.section(vec![text]);
+        let (pages, report) = notes.shown();
+        assert_eq!(pages.len(), 3, "{pages:?}");
+        assert!(!pages[1].contains('['), "{pages:?}");
+        assert_eq!(
+            pages[2],
+            format!("--- 20-280 33.75, [{start} 40], [{start} 70], [{start} 100], G 20 146")
+        );
+        assert_eq!(report, entry("notes[0].blocks[1]", IN_THE_TEXT));
+    }
+}
+
+#[test]
+fn floating_tables_at_the_end_of_a_section_s_text_and_notes_stay_with_them() {
+    // The table that ends the text of the first section has no paragraph of it after it, though
+    // the separator follows; the one that starts the next section floats beside its first line,
+    // under the last note of the first.
+    let mut notes = Notes::going_on_2013(0.0, None);
+    let first = notes.text("E", 1);
+    let text = notes.holding(vec![first]);
+    let last = notes.floating((1, 60.0), from_text(100.0, 0.0));
+    notes.ending(
+        vec![text, last],
+        SectionStart::NextPage,
+        NotePosition::SectionEnd,
+    );
+    let second = notes.text("F", 1);
+    let text = notes.holding(vec![second]);
+    let next = notes.floating((1, 60.0), from_text(0.0, 0.0));
+    notes.ending(
+        vec![next, text],
+        SectionStart::Continuous,
+        NotePosition::SectionEnd,
+    );
+    let (pages, report) = notes.shown();
+    assert_eq!(
+        pages,
+        [
+            "Ai 20 36, [20 40], --- 20-164 83.75, E 20 106, [20 110], Aii 80 126, \
+             --- 80-224 143.75, F 20 166"
+        ]
+    );
+    assert_eq!(report, entry("sections[0].blocks[1]", IN_THE_TEXT));
 }

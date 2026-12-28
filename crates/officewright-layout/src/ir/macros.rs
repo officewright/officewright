@@ -15,10 +15,12 @@
 /// | `shared T` | `Arc<T>` | `&T` | `impl Into<Arc<T>>` |
 /// | `str Arc<str>` | `Arc<str>` | `&str` | `impl Into<Arc<str>>` |
 /// | `opt_str Option<Arc<str>>` | `Option<Arc<str>>` | `Option<&str>` | `Option<Arc<str>>` |
+/// | `opt_box T` | `Option<Box<T>>` | `Option<&T>` | `Option<T>` |
 /// | `vec T` | `Vec<T>` | `&[T]` | `impl IntoIterator<Item = T>` |
 ///
 /// `shared` and `Arc<str>` let many items hold one value: a producer that passes the same
-/// `Arc` to each keeps one copy of it (issue #175).
+/// `Arc` to each keeps one copy of it (issue #175). `opt_box` keeps a value few items have
+/// from making the others larger.
 ///
 /// When every field has a default, the struct implements `Default` with them. A `check`
 /// rule is a function `fn(&Stored, &mut Checker) -> Result<()>` that `validate` runs on the
@@ -31,6 +33,7 @@ macro_rules! ir_struct {
     (@storage shared $ty:ty) => { std::sync::Arc<$ty> };
     (@storage str $ty:ty) => { $ty };
     (@storage opt_str $ty:ty) => { $ty };
+    (@storage opt_box $ty:ty) => { Option<Box<$ty>> };
     (@storage vec $ty:ty) => { Vec<$ty> };
 
     (@get_type copy $ty:ty) => { $ty };
@@ -38,6 +41,7 @@ macro_rules! ir_struct {
     (@get_type shared $ty:ty) => { &$ty };
     (@get_type str $ty:ty) => { &str };
     (@get_type opt_str $ty:ty) => { Option<&str> };
+    (@get_type opt_box $ty:ty) => { Option<&$ty> };
     (@get_type vec $ty:ty) => { &[$ty] };
 
     (@get copy $value:expr) => { $value };
@@ -45,6 +49,7 @@ macro_rules! ir_struct {
     (@get shared $value:expr) => { &$value };
     (@get str $value:expr) => { &$value };
     (@get opt_str $value:expr) => { $value.as_deref() };
+    (@get opt_box $value:expr) => { $value.as_deref() };
     (@get vec $value:expr) => { &$value };
 
     (@set_type copy $ty:ty) => { $ty };
@@ -52,6 +57,7 @@ macro_rules! ir_struct {
     (@set_type shared $ty:ty) => { impl Into<std::sync::Arc<$ty>> };
     (@set_type str $ty:ty) => { impl Into<$ty> };
     (@set_type opt_str $ty:ty) => { $ty };
+    (@set_type opt_box $ty:ty) => { Option<$ty> };
     (@set_type vec $ty:ty) => { impl IntoIterator<Item = $ty> };
 
     (@set copy $value:expr) => { $value };
@@ -59,6 +65,7 @@ macro_rules! ir_struct {
     (@set shared $value:expr) => { $value.into() };
     (@set str $value:expr) => { $value.into() };
     (@set opt_str $value:expr) => { $value };
+    (@set opt_box $value:expr) => { $value.map(Box::new) };
     (@set vec $value:expr) => { $value.into_iter().collect() };
 
     (
