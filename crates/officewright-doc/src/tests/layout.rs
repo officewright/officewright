@@ -854,6 +854,32 @@ fn lists_what_sections_paragraphs_and_runs_have_that_the_ir_leaves_out() {
 }
 
 #[test]
+fn lists_the_columns_of_a_right_to_left_section() {
+    // The IR's columns run from the left; those of a section with w:bidi from the right.
+    let entries = |sections: [&str; 2]| -> Vec<String> {
+        let [first, last] = sections;
+        let body = format!(
+            "<w:p><w:pPr><w:sectPr>{first}</w:sectPr></w:pPr></w:p><w:p/><w:sectPr>{last}</w:sectPr>"
+        );
+        translate(&open(&body))
+            .left_out()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    };
+    let two = r#"<w:cols w:num="2"/><w:bidi/>"#;
+    let own = r#"<w:cols w:num="2" w:equalWidth="0"><w:col w:w="3000" w:space="400"/><w:col w:w="5000"/></w:cols><w:bidi/>"#;
+    let entry = "the columns of a right-to-left section (w:bidi) are laid out from left to right, here and in every other section that has them";
+    assert_eq!(entries([two, own]), [format!("sections[0]: {entry}")]);
+    assert_eq!(entries(["", own]), [format!("sections[1]: {entry}")]);
+    // One column, also of its own width beside a number of two, and columns from the left.
+    let one = r#"<w:cols w:num="2" w:equalWidth="0"><w:col w:w="3000"/></w:cols><w:bidi/>"#;
+    assert_eq!(entries(["<w:bidi/>", one]), [""; 0]);
+    let off = r#"<w:cols w:num="2"/><w:bidi w:val="0"/>"#;
+    assert_eq!(entries([r#"<w:cols w:num="2"/>"#, off]), [""; 0]);
+}
+
+#[test]
 fn lists_page_borders_of_any_side_or_of_pictures_and_drop_caps_in_the_margin() {
     // Issue #303 and the review of #326: a page border on any one side, or one of
     // pictures (w:art, whose w:val then names the art); a drop cap in the margin.

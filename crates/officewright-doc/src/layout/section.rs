@@ -233,6 +233,15 @@ pub(super) fn section<'a>(t: &mut Translator<'a>, section: Section<'a>) -> ir::S
             }
             translated
         });
+    // The first column of a right-to-left section is the one on the right (ECMA-376 Part 1,
+    // §17.6.1).
+    let several = columns.widths().len() > 1 || columns.widths().is_empty() && columns.count() > 1;
+    if several && properties.right_to_left() == Some(true) {
+        t.report_once(
+            Once::ColumnOrder,
+            "the columns of a right-to-left section (w:bidi) are laid out from left to right, here and in every other section that has them",
+        );
+    }
     let start = match properties.start() {
         None | Some(SectionStart::NextPage) => ir::SectionStart::NextPage,
         Some(SectionStart::Continuous) => ir::SectionStart::Continuous,

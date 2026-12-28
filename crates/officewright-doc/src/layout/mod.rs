@@ -133,7 +133,8 @@ impl Document {
     ///
     /// And, once per document at the first place each is met, what the IR has no place for
     /// yet in sections, paragraphs, runs, pictures and text boxes: page borders, line
-    /// numbers, the document grid and vertical text; right-to-left paragraphs, text frames
+    /// numbers, the document grid, vertical text and the order of the columns of a
+    /// right-to-left section; right-to-left paragraphs, text frames
     /// and drop caps; in a run that shows text and is not hidden, or in a list label that
     /// is not hidden, embossed, engraved, outlined and shadowed text, emphasis marks, Word
     /// 2010's effects of text (glow, shadow, reflection, outline, fill and 3-D) unless
@@ -394,6 +395,7 @@ enum Once {
     LineCompound = 1 << 57,
     LineDash = 1 << 58,
     RuleFill = 1 << 59,
+    ColumnOrder = 1 << 60,
 }
 
 impl<'a> Translator<'a> {
