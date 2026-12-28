@@ -432,6 +432,31 @@ fn first_before_break(pieces: &[Piece]) -> Option<usize> {
     Some(at - anchors)
 }
 
+/// The fill of the space between a shaded paragraph and the shaded one above it
+/// ([`Painting::paint_shading`]).
+pub(crate) struct Gap {
+    item: DisplayItem,
+    /// The colour of the upper paragraph's fill.
+    under: Color,
+}
+
+impl Gap {
+    /// Puts the fill into `items`, which hold what the upper paragraph draws, behind all
+    /// of it: before its own fill, the last of its width and colour, which it draws first.
+    /// At the end where `items` hold none.
+    pub(crate) fn lay(self, items: &mut Vec<DisplayItem>) {
+        let DisplayItem::Rect { at, width, .. } = &self.item else {
+            return;
+        };
+        let (x, width) = (at.x, *width);
+        let upper = items.iter().rposition(|item| {
+            matches!(item, DisplayItem::Rect { at, width: other, color, .. }
+                if at.x == x && *other == width && *color == self.under)
+        });
+        items.insert(upper.unwrap_or(items.len()), self.item);
+    }
+}
+
 /// How a tab's leader is drawn: the family it asks for, its style, the size it is
 /// drawn at, its character scale and its colour.
 #[derive(Clone, Copy)]
@@ -699,6 +724,11 @@ impl Painting<'_, '_, '_> {
     /// lower one's where its space before is the larger of two that are not 0; that borders
     /// that differ leave the space white; and the same in table cells, notes, text boxes,
     /// headers and footers.
+    ///
+    /// The fill of that space lies behind what the paragraph above draws there, such as
+    /// its bar tabs and the descenders that reach below a line of exact height, so it is
+    /// returned, for the caller to put behind what it has of that paragraph ([`Gap::lay`]).
+    #[must_use]
     pub(crate) fn paint_shading(
         &mut self,
         lines: Range<usize>,
@@ -706,14 +736,10 @@ impl Painting<'_, '_, '_> {
         (top, bottom): (Option<Border>, Option<Border>),
         joined: Option<(&ParagraphProps, f64)>,
         out: &mut Vec<DisplayItem>,
-    ) {
+    ) -> Option<Gap> {
         let props = self.paragraph.props();
-        let Some(shading) = props.shading() else {
-            return;
-        };
-        let Some(color) = self.shading_color(&shading) else {
-            return;
-        };
+        let shading = props.shading()?;
+        let color = self.shading_color(&shading)?;
         let space =
             |border: Option<Border>| border.map_or(0.0, |border| border_measure(border.space().0));
         let borders = props.borders();
@@ -744,31 +770,29 @@ impl Painting<'_, '_, '_> {
             .iter()
             .map(crate::lines::Line::advance)
             .sum();
-        let (mut above, below) = (space(top), space(bottom));
+        let (above, below) = (space(top), space(bottom));
         if end <= start || lines_height <= 0.0 {
-            return;
+            return None;
         }
         let joined = joined.filter(|(upper, gap)| *gap > 0.0 && same_border_box(upper, props));
-        if let Some((upper, gap)) = joined {
-            // What the upper paragraph's shading leaves out is reported with that paragraph.
-            if let Some(upper_color) = upper.shading().as_ref().and_then(tint) {
-                let after = own_space_after(self.document, upper, Some(props));
-                let before = own_space_before(self.document, props, Some(upper));
-                if before.0 > after.0 || upper_color == color {
-                    above += gap;
-                } else {
-                    out.push(DisplayItem::Rect {
-                        at: Point {
-                            x: Pt(origin.x.0 + start),
-                            y: Pt(origin.y.0 - above - gap),
-                        },
-                        width: Pt(end - start),
-                        height: Pt(gap),
-                        color: upper_color,
-                    });
-                }
-            }
-        }
+        // What the upper paragraph's shading leaves out is reported with that paragraph.
+        let joined = joined.and_then(|(upper, gap)| {
+            let under = upper.shading().as_ref().and_then(tint)?;
+            let after = own_space_after(self.document, upper, Some(props));
+            let before = own_space_before(self.document, props, Some(upper));
+            Some(Gap {
+                item: DisplayItem::Rect {
+                    at: Point {
+                        x: Pt(origin.x.0 + start),
+                        y: Pt(origin.y.0 - above - gap),
+                    },
+                    width: Pt(end - start),
+                    height: Pt(gap),
+                    color: if before.0 > after.0 { color } else { under },
+                },
+                under,
+            })
+        });
         let height = above + lines_height + below;
         out.push(DisplayItem::Rect {
             at: Point {
@@ -779,6 +803,7 @@ impl Painting<'_, '_, '_> {
             height: Pt(height),
             color,
         });
+        joined
     }
 
     /// The paragraph's borders around `lines` of it, the first with its top at `origin.y`,
@@ -1637,13 +1662,16 @@ impl Painting<'_, '_, '_> {
                     }
                     None => 0.0,
                 };
-                painting.paint_shading(
+                let gap = painting.paint_shading(
                     lines.clone(),
                     origin,
                     (top_border, bottom_border),
                     above.map(|above| (above, joined)),
                     out,
                 );
+                if let Some(gap) = gap {
+                    gap.lay(out);
+                }
                 painting.paint_borders(
                     lines.clone(),
                     origin,

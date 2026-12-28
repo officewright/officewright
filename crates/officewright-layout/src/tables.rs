@@ -2190,13 +2190,16 @@ impl<'d> Stacked<'d> {
                         // only through the lines.
                         bar_reach: (0.0, 0.0),
                     };
-                    painting.paint_shading(
+                    let gap = painting.paint_shading(
                         lines.clone(),
                         origin,
                         (top_border, bottom_border),
                         above.map(|above| (above, joined)),
                         &mut items,
                     );
+                    if let Some(gap) = gap {
+                        gap.lay(&mut items);
+                    }
                     painting.paint_borders(
                         lines.clone(),
                         origin,

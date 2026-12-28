@@ -1532,7 +1532,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             let gap = part_top - above_top - laid_above.height();
                             Some((above.paragraph()?.props(), gap))
                         });
-                    painting.paint_shading(lines.clone(), at, (None, None), above, items);
+                    let gap = painting.paint_shading(lines.clone(), at, (None, None), above, items);
+                    if let Some(gap) = gap {
+                        gap.lay(items);
+                    }
                     painting.paint_with_space_before(lines, at, space, items);
                     floats.extend(painting.floats);
                 }

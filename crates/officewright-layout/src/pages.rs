@@ -2270,7 +2270,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         } else {
             None
         };
-        painting.paint_shading(
+        let gap = painting.paint_shading(
             lines.clone(),
             origin,
             (top_border, bottom_border),
@@ -2323,6 +2323,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             self.report_exclusions_left_out(&flowed.location);
         }
         if let Some(page) = self.pages.last_mut() {
+            // The paragraph above is on the page already.
+            if let Some(gap) = gap {
+                gap.lay(&mut page.items);
+            }
             page.items.extend(items);
             page.floats.extend(floats);
             page.exclusions.extend(exclusions.into_iter().take(room));
@@ -3416,13 +3420,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         let border = top_border.map_or(0.0, paragraph::border_room);
                         let space =
                             space_laid_above(self.document, above, paragraph.props(), gap) + border;
-                        painting.paint_shading(
+                        let gap = painting.paint_shading(
                             lines.clone(),
                             at,
                             (top_border, bottom_border),
                             above.map(|above| (above, joined)),
                             items,
                         );
+                        if let Some(gap) = gap {
+                            gap.lay(items);
+                        }
                         painting.paint_borders(
                             lines.clone(),
                             at,
@@ -9465,9 +9472,12 @@ mod tests {
             [dark, light].map(|color| tops_and_bands(&document, color).1)
         };
         let (dark_fill, light_fill) = (Some(dark), Some(light));
-        // The lower paragraph's space before, joined to its own band.
+        // The lower paragraph's space before, in its colour.
         let lower = bands(&[(0.0, 0.0, light_fill, 0.0), (14.0, 0.0, dark_fill, 0.0)]);
-        assert_eq!(lower, [vec![(40.0, 34.0)], vec![(20.0, 20.0)]]);
+        assert_eq!(
+            lower,
+            [vec![(40.0, 14.0), (54.0, 20.0)], vec![(20.0, 20.0)]]
+        );
         // The upper paragraph's space after.
         let upper = bands(&[(0.0, 14.0, light_fill, 0.0), (6.0, 0.0, dark_fill, 0.0)]);
         assert_eq!(
@@ -9561,9 +9571,73 @@ mod tests {
             else {
                 panic!("{story}: {bands:?}");
             };
+            // The fill of the space lies behind what the upper paragraph draws.
+            let order = |of: &dyn Fn(&DisplayItem) -> bool| {
+                laid.pages[0].items.iter().position(of).expect("an item")
+            };
+            let filled = |height: f64| {
+                order(&|item| {
+                    matches!(item, DisplayItem::Rect { height: h, color, .. }
+                        if *color == light && (h.0 - height).abs() < 1e-9)
+                })
+            };
+            assert!(filled(14.0) < filled(20.0), "{story}");
             assert!((first + 20.0 - gap).abs() < 1e-9, "{story}: {bands:?}");
             assert!((gap + 14.0 - below).abs() < 1e-9, "{story}: {bands:?}");
             assert!((below + 34.0 - last).abs() < 1e-9, "{story}: {bands:?}");
+        }
+    }
+
+    #[test]
+    fn the_fill_between_shaded_paragraphs_covers_no_bar_of_the_one_above() {
+        use crate::ir::{ColorValue, Shading, TabKind, TabStop};
+        // Word's render of `E-bar-tab` case 04 draws a bar unbroken through the space after,
+        // and the space between shaded paragraphs of one box is filled (#823): the fill of
+        // the space lies behind all that the paragraph above draws, its bar tab included,
+        // whether it takes that paragraph's colour or, the space before being larger, the
+        // lower one's.
+        let fill = officewright_core::Color::rgb(217, 217, 217);
+        for before in [0.0, 14.0] {
+            let document = document(|style| {
+                let paragraph = || {
+                    let shading = Shading::default().with_fill(ColorValue::Rgb(fill));
+                    let props = spacing(before, 12.0)
+                        .with_tabs(vec![
+                            TabStop::default()
+                                .with_position(Pt(144.0))
+                                .with_kind(TabKind::Bar),
+                        ])
+                        .with_shading(Some(shading));
+                    lines(style, 1, props)
+                };
+                one_section(vec![paragraph(), paragraph(), paragraph()])
+            });
+            let (laid, _) = laid(&document, 10);
+            let items = &laid.expect("pages").pages[0].items;
+            let gap = if before > 12.0 { before } else { 12.0 };
+            let at = |height: f64| {
+                items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, item)| match item {
+                        DisplayItem::Rect {
+                            at,
+                            height: h,
+                            color,
+                            ..
+                        } if *color == fill && (h.0 - height).abs() < 1e-9 => Some((index, at.y.0)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (gaps, fills) = (at(gap), at(20.0));
+            assert_eq!((gaps.len(), fills.len()), (2, 3), "{items:?}");
+            // Each gap lies before the fill of the paragraph above it, which that
+            // paragraph draws first.
+            for (above, (index, top)) in fills.iter().zip(&gaps) {
+                assert!(*index < above.0, "{items:?}");
+                assert!((above.1 + 20.0 - top).abs() < 1e-9, "{items:?}");
+            }
         }
     }
 
