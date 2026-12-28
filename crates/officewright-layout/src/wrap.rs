@@ -52,13 +52,14 @@
 //! goes on in the next part, so that a word is not cut across the parts and an inline
 //! object is not drawn over the object beside a part narrower than it (`E-wrap-parts` case
 //! 01: a side of 20 pt is empty beside each word wider than it; that an inline object which
-//! would start a part leaves it empty too is a hypothesis); the line's last part
-//! is filled as any line, a word wider than it cut between its characters and an object or
-//! a character wider than it reaching past its end, which is reported (a hypothesis: no Word
-//! render shows a last part too narrow for what would start it, #662); a break of any
+//! would start a part leaves it empty too is a hypothesis), the last part as well, and a
+//! line none of whose parts takes anything goes below the band that ends first (the Word
+//! sweep of floating objects, rules b.4 and b.5; for an inline object that would start a
+//! part a hypothesis, #662); a break of any
 //! kind or the paragraph's end ends the line in the part it is in, and the parts after it
 //! stay empty; where several objects meet a line, it takes every part they leave it, from
-//! left to right; a side narrower than [`LEAST_ROOM`] takes no text, and a line with no wider
+//! left to right; a side narrower than [`LEAST_ROOM`], measured to the column's edge, takes
+//! no text, and a line with no wider
 //! room goes below the band that ends first, as below an object wrapped top and bottom; the
 //! paragraph's indents still hold beside an object, the object's edge narrowing a line only
 //! where it is past the indent; and the effects an object draws beyond its frame at the
@@ -500,11 +501,28 @@ pub(crate) struct Room {
     pub(crate) spans: Vec<(f64, f64)>,
 }
 
-/// The room of a line `height` high whose top would be at `y` down the page, between
-/// `edges`, its start and end across the page, beside `exclusions`: every part at least
-/// [`LEAST_ROOM`] wide that the objects it meets leave it. Where they leave it none, it
-/// goes below the band that ends first among them, and is measured there again.
+/// [`room_within`] with no indents: the line's edges are the column's.
+#[cfg(test)]
 pub(crate) fn room(exclusions: &[Exclusion], y: f64, height: f64, edges: (f64, f64)) -> Room {
+    room_within(exclusions, y, height, edges, edges)
+}
+
+/// The room of a line `height` high whose top would be at `y` down the page, in a column
+/// from `column.0` to `column.1` across it, whose indents leave the line `edges`, beside
+/// `exclusions`: of every part at least [`LEAST_ROOM`] wide that the objects it meets leave
+/// the column, what is between `edges` (the Word sweep of floating objects, rules b.2 and
+/// b.3: the least room is measured to the column, a part the indent narrows further still
+/// takes text). Where they leave it none, it goes below the band that ends first among
+/// them, and is measured there again.
+pub(crate) fn room_within(
+    exclusions: &[Exclusion],
+    y: f64,
+    height: f64,
+    column: (f64, f64),
+    edges: (f64, f64),
+) -> Room {
+    // Indents past the column widen it.
+    let column = (column.0.min(edges.0), column.1.max(edges.1));
     let mut top = y;
     // Each round goes below the bottom of a band the line met, so after as many rounds as
     // there are bands it meets none.
@@ -516,7 +534,11 @@ pub(crate) fn room(exclusions: &[Exclusion], y: f64, height: f64, edges: (f64, f
         if met.is_empty() {
             break;
         }
-        let mut spans = parts(&met, edges, (top, top + height));
+        let mut spans = parts(&met, column, (top, top + height));
+        for span in &mut spans {
+            *span = (span.0.max(edges.0), span.1.min(edges.1));
+        }
+        spans.retain(|&(from, to)| to - from > EPSILON);
         if !spans.is_empty() {
             if spans == [edges] {
                 spans.clear();
