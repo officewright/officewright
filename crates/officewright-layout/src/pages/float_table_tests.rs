@@ -303,10 +303,15 @@ fn a_floating_table_is_aligned_between_the_edges_its_position_names() {
         assert_eq!(place(mode, (WholePage, center), middle), (100.0, 80.0));
         assert_eq!(place(mode, (Margin, center), bottom), (120.0, 140.0));
         assert_eq!(place(mode, (Column, center), bottom), (120.0, 140.0));
-        assert_eq!(place(mode, (Margin, right), middle), (180.0, 80.0));
+        let past = if mode == CompatMode::Word2013 {
+            0.0
+        } else {
+            5.0
+        };
+        assert_eq!(place(mode, (Margin, right), middle), (180.0 + past, 80.0));
         // Page 1 is odd, so its outer side is the right one.
         let outside = AnchorHorizontalAlign::Outside;
-        assert_eq!(place(mode, (Margin, outside), middle), (180.0, 80.0));
+        assert_eq!(place(mode, (Margin, outside), middle), (180.0 + past, 80.0));
     }
     // At the left and on the inner side as at a distance of 0: pulled out by the cell's
     // margin before Word 2013's mode.
@@ -319,8 +324,8 @@ fn a_floating_table_is_aligned_between_the_edges_its_position_names() {
 
 #[test]
 fn a_floating_table_at_the_right_ends_there_with_its_border_by_the_mode() {
-    // A hypothesis: as a table in the text at the end of its column, whose grid ends there
-    // before Word 2013's mode, and whose border ends there from it on.
+    // The Word sweep: from Word 2013's mode on the outer edge of the border is on the edge;
+    // before, the grid ends a cell margin of 5 pt past it.
     let end = |mode| {
         let (page, _) = header_page(mode, |style| {
             let line = BorderSide::Line(Border::default().with_width(Pt(4.0)));
@@ -342,8 +347,28 @@ fn a_floating_table_at_the_right_ends_there_with_its_border_by_the_mode() {
         // The text is the cell's margin of 5 pt past the grid's start, 100 pt before its end.
         text - 5.0 + 100.0
     };
-    assert_eq!(end(CompatMode::Word2010), 280.0);
+    assert_eq!(end(CompatMode::Word2010), 285.0);
     assert_eq!(end(CompatMode::Word2013), 278.0);
+}
+
+#[test]
+fn a_floating_table_far_left_keeps_the_text_of_its_first_cell_on_the_page_before_2013() {
+    // The Word sweep: the text before Word 2013's mode, the outer edge from it on. The
+    // cell's margin is 5 pt.
+    let start = |mode| {
+        let (page, _) = header_page(mode, |style| {
+            vec![
+                floating(style, (100.0, 40.0), on_page(-50.0, 90.0)),
+                line(style, "A"),
+            ]
+        });
+        let [(text, _)] = starts(&page, "T")[..] else {
+            panic!("the text of the table");
+        };
+        text
+    };
+    assert_eq!(start(CompatMode::Word2010), 0.0);
+    assert_eq!(start(CompatMode::Word2013), 5.0);
 }
 
 #[test]
