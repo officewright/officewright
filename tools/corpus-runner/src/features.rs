@@ -42,8 +42,8 @@ pub enum Class {
 pub const MESSAGES: [(&str, Option<&str>); 161] = [
     // Paragraphs: borders and shading (phase 1).
     // Not required of the first release (decided 2026-12-28): phase 1 of the plan names single,
-    // thick and double borders only. Outside documents have others: of 2,286,
-    // thinThickSmallGap in 17, thickThinSmallGap in 16, dotted in 4, dashed in 1 (#1029).
+    // thick and double borders only. Of 2,286 outside documents, 4 have dotted borders and 1
+    // has dashed ones; the other styles they have are drawn (#1029).
     (
         "paragraph borders are not drawn yet in styles other than",
         None,

@@ -6214,6 +6214,37 @@ mod tests {
     }
 
     #[test]
+    fn the_text_of_a_cell_is_beside_the_border_of_each_of_its_sides() {
+        // A border at the end of a cell that differs from the one at its start: each side of
+        // the text is beside its own, where `A` is 6 pt wide.
+        let thin = side(BorderStyle::Single, 0.5);
+        let wide = side(BorderStyle::Triple, 3.0);
+        for mode in [CompatMode::Word2010, CompatMode::Word2013] {
+            for (start, end, wanted) in [(wide, thin, (7.5, 5.4)), (thin, wide, (5.4, 7.5))] {
+                let (document, style) = document(mode);
+                let at_end = Paragraph::new(style)
+                    .with_props(ParagraphProps::default().with_alignment(Alignment::End))
+                    .with_inlines([Inline::text("A", style)]);
+                let borders = CellBorders::default().with_start(start).with_end(end);
+                let one = cell(vec![lines(style, 1, "A"), at_end.into()]).with_borders(borders);
+                let margins = CellMargins::default().with_start(Pt(5.4)).with_end(Pt(5.4));
+                let table = Table::default()
+                    .with_grid([Pt(60.0)])
+                    .with_props(fixed_props().with_cell_margins(margins))
+                    .with_rows([row(vec![one])]);
+                let (at, bands) = laid(&document, &table, (400.0, &[]));
+                let text: Vec<f64> = bands.iter().flat_map(glyphs).map(|run| run.0).collect();
+                let [first, last] = text[..] else {
+                    panic!("{text:?}");
+                };
+                let found = (first - at[0], at[1] - last - 6.0);
+                assert!((found.0 - wanted.0).abs() < 1e-9, "{mode:?} {found:?}");
+                assert!((found.1 - wanted.1).abs() < 1e-9, "{mode:?} {found:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_merged_cell_s_text_is_beside_the_widest_border_of_its_rows() {
         let (document, style) = document(CompatMode::Word2013);
         let none = CellBorders::default();

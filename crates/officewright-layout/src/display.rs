@@ -1236,15 +1236,17 @@ impl Painting<'_, '_, '_> {
     /// lines are nested frames, as Word draws them around the cells of a table
     /// (`E-table-border-strokes`): the outermost lines meet at the corner, so do the innermost
     /// ones and those in the middle ([`nest`]), and the border between two paragraphs of a box
-    /// closes the inner frame of each. A hypothesis until Word renders `E-para-border-strokes`,
-    /// as no reference has a corner of such borders around a paragraph. Where the page or the
-    /// column ends between two paragraphs of a box, all the lines of the border between them
-    /// reach from the outer edge of one side border to that of the other, and all those of the
-    /// side borders down to its end: what Word draws there is not known (#1009). Word draws single,
-    /// thick and double borders as filled rectangles of their width as it lays them out
-    /// ([`border_measure`]; `E-cut-lines-text`), and so are the other borders whose lines are
-    /// known drawn ([`border_strokes`]); the other styles are drawn as a line of their kind and
-    /// reported (#1029).
+    /// closes the inner frame of each. A hypothesis, as no reference has a corner of such
+    /// borders around a paragraph: `E-para-border-strokes`, which Word has not rendered yet,
+    /// asks for those of `triple` and of thin and thick lines with small gaps, and no document
+    /// for that of `double` (#1009). Where the page or the column ends between two paragraphs
+    /// of a box, all the lines of the border between them reach from the outer edge of one side
+    /// border to that of the other, and all those of the side borders down to its end: what
+    /// Word draws there is not known (#1009). Word draws single, thick and double borders as
+    /// filled rectangles of their width as it lays them out ([`border_measure`];
+    /// `E-cut-lines-text`), and so are the other borders whose lines are known drawn
+    /// ([`border_strokes`]); the other styles are drawn as a line of their kind and reported
+    /// (#1029).
     pub(crate) fn paint_borders(
         &mut self,
         lines: Range<usize>,
