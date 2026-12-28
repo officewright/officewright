@@ -1,7 +1,7 @@
 //! Endnotes in the flow of the body (`pages::endnotes`): pages of 300 by 200 pt with margins
 //! of 20, so a body from 20 to 180 down, which holds eight exact lines of 20 pt of the test
 //! font at 10 pt. A line's baseline is 16 pt below its top, a separator's line 2.25 pt above
-//! where that baseline would be, and a note's number 3 pt above its line's.
+//! where that baseline would be, and a note's number 3.5 pt above its line's.
 
 use officewright_core::{Color, PageSize, Pt};
 
@@ -239,11 +239,11 @@ fn endnotes_follow_the_last_line_of_the_document_under_their_separator() {
                 at("iii", 56.0),
                 at("A", 76.0),
                 at("---", 93.75),
-                at("i", 113.0),
+                at("i", 112.5),
                 at("E", 116.0),
-                at("ii", 133.0),
+                at("ii", 132.5),
                 at("E", 136.0),
-                at("iii", 153.0),
+                at("iii", 152.5),
                 at("E", 156.0),
                 at("E", 176.0),
             ]
@@ -269,9 +269,9 @@ fn endnotes_after_a_full_page_start_the_next_with_their_separator() {
         pages[1],
         [
             at("---", 33.75),
-            at("i", 53.0),
+            at("i", 52.5),
             at("E", 56.0),
-            at("ii", 73.0),
+            at("ii", 72.5),
             at("E", 76.0),
         ]
     );
@@ -290,7 +290,7 @@ fn the_separator_goes_to_the_next_page_with_the_first_note() {
     notes.section(blocks);
     let pages = notes.pages();
     assert_eq!(pages[0][6..], [at("Ai", 156.0)]);
-    assert_eq!(pages[1], [at("---", 33.75), at("i", 53.0), at("E", 56.0)]);
+    assert_eq!(pages[1], [at("---", 33.75), at("i", 52.5), at("E", 56.0)]);
 }
 
 #[test]
@@ -385,10 +385,10 @@ fn an_endnote_shows_its_reference_s_number_and_none_for_a_custom_mark() {
         [
             at("2", 16.0),
             at("---", 33.75),
-            at("i", 53.0),
+            at("i", 52.5),
             at("E", 56.0),
             at("N", 76.0),
-            at("ii", 93.0),
+            at("ii", 92.5),
             at("E", 96.0)
         ]
     );
@@ -485,7 +485,7 @@ fn an_endnote_whose_last_lines_move_keeps_its_number() {
     assert_eq!(
         pages[0][3..],
         [
-            at("i", 73.0),
+            at("i", 72.5),
             at("E", 76.0),
             at("E", 96.0),
             at("E", 116.0),
@@ -494,7 +494,7 @@ fn an_endnote_whose_last_lines_move_keeps_its_number() {
     );
     assert_eq!(
         pages[1],
-        [at("E", 36.0), at("ii", 53.0), at("N", 56.0), at("N", 76.0)]
+        [at("E", 36.0), at("ii", 52.5), at("N", 56.0), at("N", 76.0)]
     );
 }
 
@@ -826,7 +826,7 @@ fn endnotes_none_of_which_fit_under_the_text_start_the_next_page_anew() {
     assert_eq!(widths(&laid), [vec![], vec![144.0]]);
     assert_eq!(
         drawn(&laid.pages[1]),
-        [at("---", 33.75), at("i", 53.0), at("E", 56.0)]
+        [at("---", 33.75), at("i", 52.5), at("E", 56.0)]
     );
 }
 
@@ -1509,19 +1509,19 @@ fn endnotes_at_the_end_of_sections_follow_the_text_of_theirs() {
                 at("Ai", 36.0),
                 at("ii", 36.0),
                 at("---", 53.75),
-                at("i", 73.0),
+                at("i", 72.5),
                 at("E", 76.0),
-                at("ii", 93.0),
+                at("ii", 92.5),
                 at("E", 96.0),
                 at("Aiii", 116.0),
                 at("---", 133.75),
-                at("iii", 153.0),
+                at("iii", 152.5),
                 at("E", 156.0),
             ],
             vec![
                 at("Aiv", 36.0),
                 at("---", 53.75),
-                at("iv", 73.0),
+                at("iv", 72.5),
                 at("E", 76.0)
             ]
         ]
@@ -1556,7 +1556,7 @@ fn a_section_takes_no_part_in_the_endnotes_of_the_one_before() {
         pages[0][3..],
         [run_of("E", 5, 76.0), vec![at("Aii", 176.0)]].concat()
     );
-    assert_eq!(pages[1], [at("---", 33.75), at("ii", 53.0), at("E", 56.0)]);
+    assert_eq!(pages[1], [at("---", 33.75), at("ii", 52.5), at("E", 56.0)]);
     assert_eq!(pages[2], []);
     let width = laid.pages[1].items.iter().find_map(|item| match item {
         DisplayItem::Line(line) => Some(line.to.x.0 - line.from.x.0),
@@ -1590,7 +1590,7 @@ fn the_notice_of_a_section_s_endnotes_is_settled_for_them_alone() {
         [
             at("Aii", 96.0),
             at("---", 113.75),
-            at("ii", 133.0),
+            at("ii", 132.5),
             at("N", 136.0),
             at("N", 156.0),
             at("C", 176.0)
@@ -1626,10 +1626,10 @@ fn endnotes_for_the_end_of_the_document_wait_for_it() {
             at("Ai", 36.0),
             at("Aii", 56.0),
             at("---", 73.75),
-            at("ii", 93.0),
+            at("ii", 92.5),
             at("N", 96.0),
             at("---", 113.75),
-            at("i", 133.0),
+            at("i", 132.5),
             at("E", 136.0)
         ]]
     );
