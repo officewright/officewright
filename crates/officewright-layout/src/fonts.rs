@@ -88,16 +88,25 @@ fn style_bit(bold: bool, italic: bool) -> u8 {
     1 << (u8::from(bold) * 2 + u8::from(italic))
 }
 
-/// Whether `substituted`, the families whose requests led to a substitution with their
-/// styles, holds a request that led to `resolution`: one for its family without regard to
-/// case, as the resolver compares requests, in its style.
-fn requested(substituted: &HashMap<String, u8>, resolution: &Resolution) -> bool {
+/// `substituted`, the families whose requests led to a substitution with their styles, by
+/// their names without regard to case, as the resolver compares requests.
+fn by_family(substituted: &HashMap<String, u8>) -> HashMap<String, u8> {
+    let mut families = HashMap::with_capacity(substituted.len());
+    for (name, styles) in substituted {
+        *families.entry(name.trim().to_lowercase()).or_default() |= styles;
+    }
+    families
+}
+
+/// Whether `families` ([`by_family`]) holds a request that led to `resolution`: one for
+/// its family in its style.
+fn requested(families: &HashMap<String, u8>, resolution: &Resolution) -> bool {
     let request = resolution.request();
     let family = request.family().trim().to_lowercase();
     let bit = style_bit(request.is_bold(), request.is_italic());
-    substituted
-        .iter()
-        .any(|(name, styles)| styles & bit != 0 && name.trim().to_lowercase() == family)
+    families
+        .get(&family)
+        .is_some_and(|styles| styles & bit != 0)
 }
 
 impl<'a> Fonts<'a> {
@@ -465,8 +474,10 @@ impl<'a> Fonts<'a> {
                 ),
             );
         }
+        // Once, not for each substitution: a document can name thousands of fonts.
+        let families = by_family(&self.substituted);
         for resolution in self.resolver.substitutions() {
-            if !requested(&self.substituted, resolution) {
+            if !requested(&families, resolution) {
                 continue;
             }
             report.push(
@@ -551,6 +562,30 @@ mod tests {
         let messages = messages(fonts);
         assert_eq!(messages.len(), 1, "{messages:?}");
         assert!(messages[0].starts_with("\"After\" → "), "{messages:?}");
+    }
+
+    #[test]
+    fn the_substitutions_of_many_fonts_are_reported_in_time_in_proportion_to_them() {
+        // A document can name thousands of fonts that are not installed. Telling which
+        // substitutions to report takes each family once, not once for each substitution:
+        // 400 substitutions among 100,000 families, which took 40 million comparisons.
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        for n in 0..400 {
+            fonts.choose(&format!("Missing {n}"), false, false);
+        }
+        for n in 0..100_000 {
+            fonts.substituted.insert(format!("Other {n}"), 1);
+        }
+        let started = std::time::Instant::now();
+        let report = fonts.into_report();
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs_f64() < 2.0, "{elapsed:?}");
+        let substituted = report
+            .iter()
+            .filter(|entry| entry.kind() == ReportKind::FontSubstituted)
+            .count();
+        assert_eq!(substituted, 400);
     }
 
     #[test]
