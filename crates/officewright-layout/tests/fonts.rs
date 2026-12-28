@@ -544,7 +544,7 @@ fn text_of_every_font_with_measured_lines_is_on_them() -> TestResult {
     east_asian.sort_unstable();
     let twice = native.iter().flat_map(|&(_, family)| [family, family]);
     assert!(east_asian.iter().copied().eq(twice), "{east_asian:?}");
-    assert_eq!(latin.len(), 28, "{latin:?}");
+    assert_eq!(latin.len(), 29, "{latin:?}");
     Ok(())
 }
 

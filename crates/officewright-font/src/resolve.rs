@@ -740,7 +740,7 @@ impl MeasuredLine {
 /// beside each row is what one dot over the lines of a case allows in all its cases. The
 /// baselines are the least-squares ones of the first lines of the same cases, whose text
 /// begins 84 pt down the page, each case within 0.13 pt; the fourth digit of a baseline says
-/// nothing. The 112 cases of these rows that the table holds out agree. The lines were measured
+/// nothing. The 113 cases of these rows that the table holds out agree. The lines were measured
 /// in the regular face: that those of a family's bold and italic faces are alike is a
 /// hypothesis.
 ///
@@ -760,7 +760,7 @@ impl MeasuredLine {
 ///
 /// Symbol and Wingdings are drawn as the Unicode characters their codes stand for, in the fonts
 /// that have those; Word draws them from the fonts themselves, on these lines.
-const LINE_HEIGHTS: [MeasuredLine; 33] = [
+const LINE_HEIGHTS: [MeasuredLine; 34] = [
     // 1.2206 to 1.2210 em.
     MeasuredLine::new("aptos", "Aptos", 12208, 9401),
     // 1.2205 to 1.2210 em.
@@ -797,6 +797,8 @@ const LINE_HEIGHTS: [MeasuredLine; 33] = [
     MeasuredLine::new("georgia", "Georgia", 11361, 9180),
     // 1.1595 to 1.1601 em.
     MeasuredLine::new("gill sans mt", "Gill Sans MT", 11597, 9304),
+    // 1.5366 to 1.5372 em.
+    MeasuredLine::new("lucida sans unicode", "Lucida Sans Unicode", 15369, 10975),
     // 1.7293 to 1.7298 em.
     MeasuredLine::new("malgun gothic", "Malgun Gothic", 17296, 12907).also("맑은 고딕"),
     // 1.7293 to 1.7299 em.
