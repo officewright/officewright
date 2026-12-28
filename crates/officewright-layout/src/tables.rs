@@ -21,8 +21,8 @@ use crate::display::{
 use crate::fonts::Fonts;
 use crate::ir::{
     Block, Border, BorderSide, BorderStyle, Cell, CellMargins, CellVerticalAlign, ColorValue,
-    CompatFlag, CompatMode, Document, Paragraph, PreferredWidth, Row, RowHeight, Table,
-    TableAlignment, TableBorders, TableLayout, TextDirection, VerticalMerge,
+    CompatFlag, CompatMode, Document, MAX_TABLE_DEPTH, Paragraph, PreferredWidth, Row, RowHeight,
+    Table, TableAlignment, TableBorders, TableLayout, TextDirection, VerticalMerge,
 };
 use crate::itemize::{FieldValues, Item};
 use crate::lists::Label;
@@ -174,6 +174,11 @@ pub(crate) struct Prepared<'d, 'l> {
     /// ([`Self::nested`]), or its first cell's text lines up with the paragraphs, as for
     /// the other tables in earlier modes.
     borders_inside: bool,
+    /// Whether it is laid out at a position of its own, which its alignment and its
+    /// indent have no part in.
+    floats: bool,
+    /// Whether it, or a table in its cells, has a position of its own ([`positioned`]).
+    positioned: bool,
     /// What each grid column needs, for a table that fits its columns to its content.
     needs: Vec<Column>,
     /// Whether columns whose minima do not fit keep them (`growAutofit` in Word 2010's
@@ -193,6 +198,34 @@ pub(crate) struct Prepared<'d, 'l> {
     row_labels: Vec<usize>,
 }
 
+/// Whether `table`, nested `depth` deep, or a table in its cells has a position of its own.
+pub(crate) fn positioned(table: &Table, depth: usize) -> bool {
+    table.props().position().is_some()
+        || depth < MAX_TABLE_DEPTH
+            && table
+                .rows()
+                .iter()
+                .flat_map(|row| row.cells())
+                .flat_map(|cell| cell.blocks())
+                .any(|block| match block {
+                    Block::Table(nested) => positioned(nested, depth + 1),
+                    Block::Paragraph(_) => false,
+                })
+}
+
+/// Reports, once, that a floating table is laid out in the text. A table of a note is not
+/// one: Word ignores its position (MS-OI29500 §17.4.57(b)), so there is nothing to report.
+pub(crate) fn report_in_text(location: &Location, fonts: &mut Fonts<'_>) {
+    if location.in_note() {
+        return;
+    }
+    fonts.report_once(
+        ReportKind::FeatureUnsupported,
+        location,
+        "floating tables are laid out in the text where they are anchored".to_owned(),
+    );
+}
+
 impl<'d, 'l> Prepared<'d, 'l> {
     /// Prepares `table` of the context's document for a column `width` wide; `labels` are
     /// the list labels of its paragraphs in reading order, `location` its place, for the
@@ -205,8 +238,30 @@ impl<'d, 'l> Prepared<'d, 'l> {
         location: &Location,
         context: &mut Context<'d, '_, '_>,
     ) -> Self {
+        if table.props().position().is_some() {
+            report_in_text(location, context.fonts);
+        }
         let borders_inside = context.document.settings().compat_mode() >= CompatMode::Word2013;
-        Self::prepare((table, labels), (width, borders_inside), location, context)
+        let shape = (width, borders_inside, false);
+        Self::prepare((table, labels), shape, location, context)
+    }
+
+    /// Prepares `table`, as [`new`](Self::new) does, to be laid out at its position
+    /// ([`display::table_position`]) beside a column `width` wide, which a width of its own
+    /// in percent, and one that fits its content, are measured by: Word's render of
+    /// `contract-hhs-sow-usability-testing`, whose header has a table 139.44 % wide in a
+    /// column of 432 pt, ends it at the page's edge or past it, 612 pt wide or more. Its
+    /// `x` run from that position.
+    pub(crate) fn floating(
+        table: &'d Table,
+        labels: &'l [Option<Label>],
+        width: Pt,
+        location: &Location,
+        context: &mut Context<'d, '_, '_>,
+    ) -> Self {
+        let borders_inside = context.document.settings().compat_mode() >= CompatMode::Word2013;
+        let shape = (width, borders_inside, true);
+        Self::prepare((table, labels), shape, location, context)
     }
 
     /// Prepares `table`, nested in a cell whose content is `width` wide, as
@@ -228,14 +283,31 @@ impl<'d, 'l> Prepared<'d, 'l> {
         location: &Location,
         context: &mut Context<'d, '_, '_>,
     ) -> Self {
-        Self::prepare((table, labels), (width, true), location, context)
+        if table.props().position().is_some() {
+            report_in_text(location, context.fonts);
+        }
+        Self::prepare((table, labels), (width, true, false), location, context)
+    }
+
+    /// Its place, for the report, where it or a table in its cells has a position, so that
+    /// what is past an edge of its page is reported wherever it is laid out.
+    pub(crate) fn positioned(&self) -> Option<&Location> {
+        self.positioned.then_some(&self.location)
+    }
+
+    /// Moves the table `by` to the right.
+    pub(crate) fn move_by(&mut self, by: f64) {
+        for line in &mut self.lines {
+            *line += by;
+        }
     }
 
     /// Prepares `table` with its `labels` for a column `width` wide, its outer borders
-    /// inside its indent and the column where `borders_inside`.
+    /// inside its indent and the column where `borders_inside`, placed at its position where
+    /// `floats`.
     fn prepare(
         (table, labels): (&'d Table, &'l [Option<Label>]),
-        (width, borders_inside): (Pt, bool),
+        (width, borders_inside, floats): (Pt, bool, bool),
         location: &Location,
         context: &mut Context<'d, '_, '_>,
     ) -> Self {
@@ -249,6 +321,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
             location: location.clone(),
             lines: Vec::new(),
             borders_inside,
+            floats,
+            positioned: positioned(table, 0),
             needs: Vec::new(),
             // `growAutofit` is one of Word 2010's options, which Word 2013's mode leaves
             // out.
@@ -615,6 +689,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// Lays out the content of the cells of band `band`, each at its width, for
     /// [`piece`](Self::piece) to put on pages.
     pub(crate) fn lay_out(&self, band: usize, context: &mut Context<'d, '_, '_>) -> LaidBand<'d> {
+        #[cfg(test)]
+        BANDS_LAID.with(|bands| bands.set(bands.get() + 1));
         let rows = self.bands.get(band).cloned().unwrap_or(0..0);
         let mut labels = Labels {
             list: self.labels,
@@ -1756,7 +1832,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             0.0
         };
         let start = edge
-            + match props.alignment() {
+            + match self.alignment() {
                 TableAlignment::Center => (width - total - outer) / 2.0,
                 TableAlignment::End => width - total - outer,
                 _ => {
@@ -1765,7 +1841,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     } else {
                         self.first_start_margin()
                     };
-                    props.indent().0 - pulled
+                    self.indent() - pulled
                 }
             };
         let mut lines = Vec::with_capacity(columns + 1);
@@ -1776,6 +1852,40 @@ impl<'d, 'l> Prepared<'d, 'l> {
             lines.push(x);
         }
         lines
+    }
+
+    /// Where the table is between the edges of its column.
+    fn alignment(&self) -> TableAlignment {
+        if self.floats {
+            TableAlignment::Start
+        } else {
+            self.table.props().alignment()
+        }
+    }
+
+    /// How far the table is from the start edge of its column.
+    fn indent(&self) -> f64 {
+        if self.floats {
+            0.0
+        } else {
+            self.table.props().indent().0
+        }
+    }
+
+    /// The left and right edges of the table: of its grid, and in Word 2013's mode of the
+    /// borders at its first row's ends, where a table in the text is placed by them.
+    pub(crate) fn edges(&self) -> (f64, f64) {
+        let columns = self.table.grid().len();
+        let reach = |line: usize| {
+            self.vertical_border(0, line)
+                .filter(|_| self.borders_inside)
+                .map_or(0.0, |border| border.width().0 / 2.0)
+        };
+        let at = |line: Option<&f64>| line.copied().unwrap_or(0.0);
+        (
+            at(self.lines.first()) - reach(0),
+            at(self.lines.last()) + reach(columns),
+        )
     }
 
     /// The width the grid may take in a column `width` wide, the table's outer borders
@@ -1797,18 +1907,14 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// Whether the table is aligned at the start of its column, where its indent counts.
     fn at_start(&self) -> bool {
         !matches!(
-            self.table.props().alignment(),
+            self.alignment(),
             TableAlignment::Center | TableAlignment::End
         )
     }
 
     /// The indent of a table aligned at the start of its column; nothing for another.
     fn start_indent(&self) -> f64 {
-        if self.at_start() {
-            self.table.props().indent().0
-        } else {
-            0.0
-        }
+        if self.at_start() { self.indent() } else { 0.0 }
     }
 
     /// The end margin of the last cell of the first row.
@@ -2329,6 +2435,12 @@ fn vertical_lines(cells: &[(&Placed, &Cell)], table: &TableBorders) -> Vec<(usiz
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bands laid out on this thread, for tests.
+    pub(crate) static BANDS_LAID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The labels of a table's paragraphs, taken in reading order.
 struct Labels<'l> {
     list: &'l [Option<Label>],
@@ -2451,9 +2563,17 @@ pub(crate) struct Trial<'l, 'd> {
 }
 
 impl Trial<'_, '_> {
-    /// The least room that puts the same piece: its height and the border below it.
+    /// The room the piece takes: its height and the border below it.
     pub(crate) fn room(&self) -> f64 {
         self.height + self.below
+    }
+
+    /// The least room that puts the same piece as `room`, which put this one. It is `room`
+    /// itself for a piece taller than that, as the first on a page that holds nothing else
+    /// may be: the height of what makes it so tall, such as a nested table, would put more
+    /// lines of the other cells beside it.
+    pub(crate) fn least_room(&self, room: f64) -> f64 {
+        self.room().min(room)
     }
 }
 
@@ -2463,7 +2583,7 @@ impl Trial<'_, '_> {
 /// piece's top, and the least room of a piece that ends right under it, its cell's
 /// margin and the border below included (`None` in a band no page cuts,
 /// `Prepared::cuts`: of several rows, a row of exact height, or a row Word could not
-/// hold).
+/// hold), and whether a page may end right under it in its paragraph.
 #[derive(Clone, Copy)]
 pub(crate) struct TrialLine<'l, 'd> {
     pub(crate) paragraph: &'d Paragraph,
@@ -2474,6 +2594,7 @@ pub(crate) struct TrialLine<'l, 'd> {
     pub(crate) top: f64,
     pub(crate) bottom: f64,
     pub(crate) room: Option<f64>,
+    pub(crate) ends: bool,
 }
 
 /// Where the content of a cell of a piece sits ([`Stacked::lines`]): the cell, counted
@@ -2683,6 +2804,7 @@ impl<'d> Stacked<'d> {
                         room: frame
                             .close
                             .map(|close| frame.top + self.extent(from, index + 1) + close),
+                        ends: self.units.get(index + 1).is_none_or(|next| next.breaks),
                     })
                 }
                 Part::Table { .. } => None,
@@ -2860,8 +2982,10 @@ impl<'d> Stacked<'d> {
 }
 
 /// Lays out `blocks`, a cell's content, one under the other, `width` wide, on
-/// `background`, as a header stacks its paragraphs: the space above the first, between
-/// each two, and below the last, all in its height; each nested table band by band.
+/// `background`, as a header stacks its paragraphs: the space above the first and below the
+/// last, but no automatic one ([`paragraph::first_space_before`],
+/// [`paragraph::last_space_after`]), and between each two, all in its height; each nested
+/// table band by band.
 /// The empty paragraph that ends a cell after a nested table takes no room (Word's
 /// renders of `E-table-autofit-15.docx` and `E-table-row-split-nested.docx`, in Word
 /// 2013's mode; a hypothesis for earlier modes).
@@ -2898,6 +3022,7 @@ fn stack<'d>(
                 let props = paragraph.props();
                 let space = match above {
                     Some(above) => paragraph::space_between(document, above.props(), props).0,
+                    None if index == 0 => paragraph::first_space_before(document, props).0,
                     None => paragraph::space_before(document, props).0,
                 };
                 height += space;
@@ -2947,12 +3072,18 @@ fn stack<'d>(
                 // ignores it in a cell (MS-OI29500 2.1.66 a) and cuts a paragraph of two
                 // lines after its first (its render of
                 // `business/contract-hhs-teaming-agreement`, mode 14; that modes 11 and 12
-                // do too is a hypothesis). Keeping a paragraph's lines together
+                // do too is a hypothesis), but not one that references a footnote: a
+                // paragraph of three lines whose note finds no room under its third, or under
+                // its second, goes to the next page whole (the Word sweep's family 5, mode 14,
+                // cases S5-1067 and S5-1069, rows of that paragraph alone; #727). That such a
+                // paragraph follows it too where its note fits, and that what is above it in
+                // its row stays, are hypotheses. Keeping a paragraph's lines together
                 // (`w:keepLines`) keeps them on one page as in the body in every mode: a
                 // hypothesis until a Word render, since MS-OI29500 2.1.46 a says that Word
                 // ignores it in a cell too.
                 let widow = props.widow_control()
-                    && document.settings().compat_mode() >= CompatMode::Word2013;
+                    && (document.settings().compat_mode() >= CompatMode::Word2013
+                        || crate::pages::references_footnote(document, paragraph.inlines(), true));
                 let together = props.keep_lines();
                 let count = layout.lines.len();
                 // The room of its borders goes with its first and last lines, so that a page
@@ -3019,7 +3150,7 @@ fn stack<'d>(
         location.pop();
     }
     if let Some(last) = above {
-        height += paragraph::space_after(document, last.props()).0;
+        height += paragraph::last_space_after(document, last.props()).0;
     }
     stacked.height = height;
     // Where a page may end next, from each unit on.
@@ -3310,9 +3441,6 @@ fn report_unsupported(table: &Table, location: &Location, fonts: &mut Fonts<'_>)
     if props.cell_spacing().0 > 0.0 {
         notes.push("spacing between table cells is laid out as none");
     }
-    if props.floating() {
-        notes.push("floating tables are laid out in the text where they are anchored");
-    }
     if props.bidi_visual() {
         notes.push("right-to-left tables are laid out left to right");
     }
@@ -3565,6 +3693,7 @@ pub(crate) fn border_line(
         width: border.width(),
         style,
         color,
+        of_text: false,
     }));
 }
 
@@ -6356,6 +6485,140 @@ mod tests {
             "{rects:?}"
         );
         assert!(reported(&document, &table(true), 400.0).is_empty());
+    }
+
+    #[test]
+    fn no_automatic_space_stands_above_the_first_or_below_the_last_paragraph_of_a_cell() {
+        // #879. Word's renders of `business/form-ec-state-aid-notification-de`, `-el` and
+        // `-bg` (mode 14): in 17 rows the first paragraph of a cell, 5 pt and automatic
+        // spacing before and after, starts right below the row's top border, neither 14 nor
+        // 5 pt lower, and the next paragraph 14 pt below it. Lines of exactly 20 pt here.
+        let spaced = |style, (before_auto, after_auto): (bool, bool)| -> Block {
+            let spacing = Spacing::default()
+                .with_before(Pt(5.0))
+                .with_before_auto(before_auto)
+                .with_after(Pt(if after_auto { 5.0 } else { 0.0 }))
+                .with_after_auto(after_auto)
+                .with_line(LineSpacing::Exact(Pt(20.0)));
+            Paragraph::new(style)
+                .with_props(ParagraphProps::default().with_spacing(spacing))
+                .with_inlines([Inline::text("A", style)])
+                .into()
+        };
+        for (mode, html) in [
+            (CompatMode::Word2007, true),
+            (CompatMode::Word2010, true),
+            (CompatMode::Word2013, true),
+            (CompatMode::Word2010, false),
+        ] {
+            let flags = (!html).then_some(crate::ir::CompatFlag::DoNotUseHTMLParagraphAutoSpacing);
+            let settings = DocumentSettings::default()
+                .with_compat_mode(mode)
+                .with_compat_flags(flags);
+            let mut document = Document::new(settings);
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let plain = || lines(style, 1, "A");
+            let table = |blocks: Vec<Block>| {
+                Table::default()
+                    .with_grid([Pt(100.0)])
+                    .with_props(fixed_props())
+                    .with_rows(vec![row(vec![cell(blocks)])])
+            };
+            // Where the line of each paragraph of a cell of `blocks` starts, and the height
+            // of its row.
+            let drawn = |blocks: Vec<Block>| -> (Vec<f64>, f64) {
+                let (_, plain) = laid(&document, &table(vec![plain()]), (400.0, &[]));
+                let flush = glyphs(&plain[0])[0].1;
+                let (_, bands) = laid(&document, &table(blocks), (400.0, &[]));
+                let lines = glyphs(&bands[0]);
+                let top = |y: f64| ((y - flush) * 1e6).round() / 1e6;
+                let tops = lines.iter().map(|(_, y, _)| top(*y)).collect();
+                (tops, bands[0].height.0)
+            };
+            // What automatic spacing puts above the first paragraph and elsewhere: the
+            // explicit 5 pt where the document turns it off.
+            let (first, other) = if html { (0.0, 14.0) } else { (5.0, 5.0) };
+            let auto = |after| spaced(style, (true, after));
+            assert_eq!(
+                drawn(vec![auto(true), plain()]),
+                (
+                    vec![first, first + 20.0 + other],
+                    first + 20.0 + other + 20.0
+                ),
+                "{mode:?} {html}: before the first paragraph, and after it"
+            );
+            assert_eq!(
+                drawn(vec![auto(false)]),
+                (vec![first], first + 20.0),
+                "{mode:?} {html}: a paragraph alone"
+            );
+            assert_eq!(
+                drawn(vec![plain(), auto(false)]),
+                (vec![0.0, 20.0 + other], 40.0 + other),
+                "{mode:?} {html}: before the second paragraph"
+            );
+            // Explicit space stays above the first paragraph.
+            assert_eq!(
+                drawn(vec![spaced(style, (false, false))]),
+                (vec![5.0], 25.0),
+                "{mode:?} {html}: explicit space"
+            );
+            // None below the last paragraph either: `E-autospacing-first`, cases 16 (alone),
+            // 18 (both paragraphs with automatic space) and 14 (the last of two).
+            assert_eq!(
+                drawn(vec![auto(true)]),
+                (vec![first], first + 20.0 + first),
+                "{mode:?} {html}: a paragraph alone, after it"
+            );
+            assert_eq!(
+                drawn(vec![auto(true), auto(true)]),
+                (
+                    vec![first, first + 20.0 + other],
+                    first + 20.0 + other + 20.0 + first
+                ),
+                "{mode:?} {html}: two paragraphs"
+            );
+            assert_eq!(
+                drawn(vec![plain(), auto(true)]),
+                (vec![0.0, 20.0 + other], 40.0 + other + first),
+                "{mode:?} {html}: after the last paragraph"
+            );
+            // A hypothesis: automatic space stays below a paragraph before a nested table and
+            // above the first one after it.
+            assert_eq!(
+                drawn(vec![auto(true), table(vec![plain()]).into()]),
+                (vec![first, first + 20.0 + other], first + 40.0 + other),
+                "{mode:?} {html}: before a nested table"
+            );
+            assert_eq!(
+                drawn(vec![table(vec![plain()]).into(), auto(false)]),
+                (vec![0.0, 20.0 + other], 40.0 + other),
+                "{mode:?} {html}: after a nested table"
+            );
+            // The cells of the footers of `business/contract-hhs-sow-usability-testing` and
+            // `business/report-hhs-usability-test-plan` and `-report` (mode 12) are centred in
+            // a row of exact height, and the text of one that starts with automatic space
+            // stands level with that of one without it: the space is not in the height that
+            // is centred.
+            let centred = |blocks| cell(blocks).with_vertical_align(CellVerticalAlign::Center);
+            let footer = Table::default()
+                .with_grid([Pt(100.0), Pt(100.0)])
+                .with_props(fixed_props())
+                .with_rows(vec![
+                    row(vec![centred(vec![plain()]), centred(vec![auto(false)])])
+                        .with_height(RowHeight::Exact(Pt(60.0))),
+                ]);
+            let (_, bands) = laid(&document, &footer, (400.0, &[]));
+            let level = glyphs(&bands[0]);
+            assert!(
+                (level[1].1 - level[0].1 - first / 2.0).abs() < 1e-9,
+                "{mode:?} {html}: {level:?}"
+            );
+        }
     }
 
     #[test]

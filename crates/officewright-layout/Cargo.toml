@@ -31,8 +31,9 @@ unstable-ir = []
 # Entry points for the fuzz targets, the examples and the tests that use the repository's
 # test fonts. Not part of the API.
 fuzzing = []
-# Rendering into PDF (`render_pdf`), painting with officewright-pdf.
-pdf = ["dep:officewright-pdf"]
+# Rendering into PDF (`render_pdf`), painting with officewright-pdf, and EMF and WMF pictures
+# with officewright-metafile.
+pdf = ["dep:officewright-metafile", "dep:officewright-pdf"]
 
 [dependencies]
 # Pinned exactly: HarfRust is 0.x, and the layout follows its API behind one private
@@ -40,6 +41,8 @@ pdf = ["dep:officewright-pdf"]
 harfrust = { version = "=0.16.0", default-features = false, features = ["std"] }
 officewright-core.workspace = true
 officewright-font.workspace = true
+# Our own reader of EMF and WMF pictures, for rendering.
+officewright-metafile = { workspace = true, optional = true }
 # Our own PDF writer, for rendering; it depends on neither this crate nor officewright-doc.
 officewright-pdf = { workspace = true, optional = true }
 # The Unicode line breaking algorithm (UAX #14), where lines may end (approved with

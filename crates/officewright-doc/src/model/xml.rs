@@ -102,7 +102,7 @@ pub(crate) enum Token {
 }
 
 /// The tokens of one element and everything in it, in a document's token list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Span {
     start: u32,
     end: u32,

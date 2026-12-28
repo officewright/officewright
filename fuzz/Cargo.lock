@@ -190,6 +190,7 @@ dependencies = [
  "harfrust",
  "officewright-core",
  "officewright-font",
+ "officewright-metafile",
  "officewright-pdf",
  "unicode-linebreak",
  "unicode-script",

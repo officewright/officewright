@@ -5,13 +5,15 @@ use std::collections::BTreeMap;
 use officewright_core::Color;
 
 use crate::bytes::Fields;
+use crate::codepage::{SYMBOL, decode};
 use crate::dc::{
     Arcs, Brush, Dc, Line, MAX_DASHES, MapMode, Object, PenObject, TRANSPARENT, color,
     draws_without_source, map_mode, point, points,
 };
 use crate::geometry::{Rect, Transform};
 use crate::picture::{FillRule, Omission};
-use crate::{Error, Limits, Metafile, Point, Result};
+use crate::text::{Alignment, FontObject, Written};
+use crate::{Error, FontDesign, Limits, Metafile, Point, Result};
 
 const HEADER: u32 = 1;
 const EOF: u32 = 14;
@@ -97,7 +99,7 @@ pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
     // Word fills a box from its left to its right and from its top to its bottom, as the
     // record gives them (its reference of E-barcode-pictures).
     let mut player = Player {
-        dc: Dc::new(limits, header.frame, 1.0, false),
+        dc: Dc::new(limits, header.frame, 1.0, false).with_shape(header.per_millimetre),
         objects: BTreeMap::new(),
         device: header.device,
         per_millimetre: header.per_millimetre,
@@ -290,6 +292,12 @@ impl Player<'_> {
                     FillRule::EvenOdd
                 };
             }
+            22 => dc.state.alignment = Alignment(field!(fields.u32())),
+            24 => dc.state.text_color = field!(color(&mut fields)),
+            120 => {
+                let [extra, spaces] = field!(numbers(&mut fields));
+                dc.state.spacing.1 = if spaces > 0.0 { extra / spaces } else { 0.0 };
+            }
             18 => dc.state.opaque = field!(fields.u32()) != TRANSPARENT,
             20 => dc.state.mix = field!(fields.u32()),
             25 => dc.state.background = field!(color(&mut fields)),
@@ -346,7 +354,17 @@ impl Player<'_> {
                 let pen = field!(self.extended_pen(&mut fields));
                 self.objects.insert(handle, Object::Pen(pen));
             }
-            49 | 82 | 99 | 122 => {
+            82 => {
+                let handle = field!(fields.u32());
+                // GDI takes what a shorter record lacks as zeros ([MS-EMF] appendix A on
+                // 2.3.7.8).
+                let data = fields.padded::<92>();
+                let font = FontObject::read(&mut Fields::new(&data), false, |fields| {
+                    Some(wide(fields.take(64)?))
+                });
+                self.objects.insert(handle, Object::Font(field!(font)));
+            }
+            49 | 99 | 122 => {
                 self.objects.insert(field!(fields.u32()), Object::Other);
             }
             // Shapes.
@@ -436,21 +454,44 @@ impl Player<'_> {
             }
             79..=81 | 114 | 116 => dc.omit(Omission::Bitmaps),
             118 => dc.omit(Omission::Gradients),
-            // Text, of which only the box behind it is drawn.
-            83 | 84 => {
-                field!(fields.take(28)); // bounds, graphics mode and scales
-                field!(fields.take(8)); // where the text stands
-                let count = field!(fields.u32());
-                field!(fields.u32());
-                let options = field!(fields.u32());
-                if options & 2 != 0 {
-                    dc.fill_background(field!(rect(&mut fields)))?;
-                }
-                if count > 0 {
-                    dc.omit(Omission::Text);
+            // Text.
+            kind @ (83 | 84 | 96 | 97) => {
+                field!(fields.take(16)); // bounds
+                let advanced = field!(fields.u32()) == 2;
+                field!(fields.take(8)); // the scales of the compatible mode
+                let texts = if kind >= 96 { field!(fields.u32()) } else { 1 };
+                for _ in 0..texts {
+                    let text = field!(text_of(record.data, &mut fields, matches!(kind, 84 | 97)));
+                    field!(write(dc, text, advanced)?);
                 }
             }
-            96 | 97 | 108 => dc.omit(Omission::Text),
+            108 => {
+                let at = field!(point(&mut fields, false));
+                let count = field!(fields.u32()) as usize;
+                let options = field!(fields.u32());
+                let advanced = field!(fields.u32()) == 2;
+                field!(fields.take(8)); // the scales of the compatible mode
+                let rect = if options & NO_RECT == 0 {
+                    Some(field!(rect(&mut fields)))
+                } else {
+                    None
+                };
+                let size = if options & SMALL_CHARS == 0 { 2 } else { 1 };
+                let characters = field!(count.checked_mul(size).and_then(|size| fields.take(size)));
+                let text = RecordText {
+                    at,
+                    options,
+                    rect: rect.unwrap_or_default(),
+                    characters: if size == 2 {
+                        Characters::Wide(characters)
+                    } else {
+                        // The low halves of characters of 16 bits.
+                        Characters::Low(characters)
+                    },
+                    advances: Vec::new(),
+                };
+                field!(write(dc, text, advanced)?);
+            }
             // A comment, which may hold the drawing in EMF+ records too. A picture in both
             // forms says so in the flags of its first EMF+ record ([MS-EMFPLUS] 2.3.3.3),
             // and its EMF records then draw all of it.
@@ -470,11 +511,12 @@ impl Player<'_> {
             }
             // The path's outline, a region's outline, a flood fill and OpenGL.
             53 | 66 | 72 | 102 | 103 => dc.omit(Omission::Other),
-            // What changes nothing here: settings of brushes, bitmaps, text, palettes and
+            // What changes nothing here: settings of brushes, bitmaps, palettes and
             // colour management, flattened paths and messages to a printer.
             13
             | 16
-            | 21..=24
+            | 21
+            | 23
             | 48
             | 50..=52
             | 65
@@ -520,6 +562,10 @@ impl Player<'_> {
 fn stock(handle: u32) -> Option<Object> {
     let grey = |level| Object::Brush(Brush::Solid(Color::rgb(level, level, level)));
     let pen = |style, color| Object::Pen(PenObject::new(style, 0.0, color, &[]));
+    let font = |family: &str, design| {
+        // As high as the fonts of 8 points on a screen of 96 pixels to an inch.
+        Object::Font(FontObject::stock(family, 400, design, 13.0))
+    };
     Some(match handle.checked_sub(0x8000_0000)? {
         0 | 18 => grey(0xFF),
         1 => grey(0xC0),
@@ -530,8 +576,172 @@ fn stock(handle: u32) -> Option<Object> {
         6 => pen(0, Color::WHITE),
         7 | 19 => pen(0, Color::BLACK),
         8 => pen(5, Color::BLACK),
+        10 | 11 | 16 => font("Courier New", FontDesign::Monospace),
+        12 | 14 | 17 => font("Microsoft Sans Serif", FontDesign::SansSerif),
+        13 => Object::Font(FontObject::system()),
         _ => Object::Other,
     })
+}
+
+/// Options of a text ([MS-EMF] 2.1.11, ExtTextOutOptions).
+const OPAQUE: u32 = 2;
+const CLIPPED: u32 = 4;
+const GLYPH_INDEX: u32 = 0x10;
+const RIGHT_TO_LEFT: u32 = 0x80;
+const NO_RECT: u32 = 0x100;
+const SMALL_CHARS: u32 = 0x200;
+/// Each distance between two characters has one down after it.
+const DOWN_TOO: u32 = 0x2000;
+
+/// The characters of a text as its record holds them.
+enum Characters<'a> {
+    /// UTF-16.
+    Wide(&'a [u8]),
+    /// UTF-16 of characters below 256, their high halves left out.
+    Low(&'a [u8]),
+    /// In the code page of the font.
+    Bytes(&'a [u8]),
+}
+
+/// A text of a record.
+struct RecordText<'a> {
+    at: Point,
+    options: u32,
+    rect: Rect,
+    characters: Characters<'a>,
+    /// One for each unit of `characters`, or none.
+    advances: Vec<f64>,
+}
+
+/// The text `fields` describes ([MS-EMF] 2.2.5, EmrText), whose characters and distances lie
+/// at offsets of the record `data`. Reading it takes time by its length, which [`write`]
+/// counts.
+fn text_of<'a>(data: &'a [u8], fields: &mut Fields<'_>, wide: bool) -> Option<RecordText<'a>> {
+    let at = point(fields, false)?;
+    let count = fields.u32()? as usize;
+    let characters = fields.u32()? as usize;
+    let options = fields.u32()?;
+    let rect = rect(fields)?;
+    let distances = fields.u32()? as usize;
+    let part = |offset: usize, size: usize| {
+        let start = offset.checked_sub(RECORD_HEADER)?;
+        data.get(start..start.checked_add(size)?)
+    };
+    if count == 0 {
+        return Some(RecordText {
+            at,
+            options,
+            rect,
+            characters: Characters::Wide(&[]),
+            advances: Vec::new(),
+        });
+    }
+    let size = count.checked_mul(if wide { 2 } else { 1 })?;
+    let found = part(characters, size)?;
+    let step = if options & DOWN_TOO == 0 { 1 } else { 2 };
+    // Distances that are not there, or not whole, are left to the font.
+    let advances = count
+        .checked_mul(4 * step)
+        .filter(|_| distances != 0)
+        .and_then(|size| part(distances, size))
+        .map(|data| {
+            let mut fields = Fields::new(data);
+            let all = std::iter::from_fn(|| fields.i32().map(f64::from));
+            all.step_by(step).collect()
+        });
+    Some(RecordText {
+        at,
+        options,
+        rect,
+        characters: if wide {
+            Characters::Wide(found)
+        } else {
+            Characters::Bytes(found)
+        },
+        advances: advances.unwrap_or_default(),
+    })
+}
+
+/// The characters of UTF-16, up to the first zero.
+fn wide(bytes: &[u8]) -> String {
+    let units = bytes.chunks_exact(2);
+    let units = units.map(|unit| {
+        unit.iter()
+            .rev()
+            .fold(0, |all, &byte| all << 8 | u16::from(byte))
+    });
+    let name: Vec<u16> = units.take_while(|&unit| unit != 0).collect();
+    String::from_utf16_lossy(&name)
+}
+
+/// Draws `text`; `None` when it is damaged.
+fn write(dc: &mut Dc<'_>, text: RecordText<'_>, advanced: bool) -> Result<Option<()>> {
+    let options = text.options;
+    dc.count_characters(match text.characters {
+        Characters::Wide(units) => units.len() / 2,
+        Characters::Low(bytes) | Characters::Bytes(bytes) => bytes.len(),
+    })?;
+    if options & OPAQUE != 0 {
+        dc.fill_background(text.rect)?;
+    }
+    if options & GLYPH_INDEX != 0 {
+        // The numbers of glyphs of a font that is not there.
+        dc.omit(Omission::Text);
+        return Ok(Some(()));
+    }
+    let charset = dc.state.font.charset;
+    let mut advances = text.advances.into_iter();
+    let mut written = Written {
+        at: text.at,
+        right_to_left: options & RIGHT_TO_LEFT != 0,
+        advanced,
+        ..Written::default()
+    };
+    match text.characters {
+        Characters::Bytes(bytes) => match decode(bytes, charset) {
+            Some(text) => {
+                written.text = text;
+                written.advances = advances.collect();
+            }
+            None => {
+                dc.omit(Omission::Text);
+                return Ok(Some(()));
+            }
+        },
+        Characters::Low(bytes) => {
+            let symbol = |byte: u8| symbol(char::from(byte), charset);
+            written.text = bytes.iter().map(|&byte| symbol(byte)).collect();
+        }
+        Characters::Wide(bytes) => {
+            let units = bytes.chunks_exact(2).map(|unit| {
+                unit.iter()
+                    .rev()
+                    .fold(0, |all, &byte| all << 8 | u16::from(byte))
+            });
+            // A character of two units is as wide as both together.
+            for character in char::decode_utf16(units) {
+                let character = character.unwrap_or(char::REPLACEMENT_CHARACTER);
+                written.text.push(symbol(character, charset));
+                let width = advances.by_ref().take(character.len_utf16());
+                written
+                    .advances
+                    .extend(width.reduce(|all, next| all + next));
+            }
+        }
+    }
+    let clip = (options & CLIPPED != 0).then_some(text.rect);
+    dc.write(written, clip)?;
+    Ok(Some(()))
+}
+
+/// `character` of a font of `charset`: a symbol font has its characters from U+F000 on.
+fn symbol(character: char, charset: u8) -> char {
+    match u32::from(character) {
+        code @ 0x20..=0xFF if charset == SYMBOL => {
+            char::from_u32(0xF000 + code).unwrap_or(character)
+        }
+        _ => character,
+    }
 }
 
 fn numbers<const N: usize>(fields: &mut Fields<'_>) -> Option<[f64; N]> {

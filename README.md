@@ -64,16 +64,16 @@ numbers.
 List items get their numbers and bullets, counted as Word counts them. Tables get their
 columns fitted to their content as Word fits them (the grid's widths in fixed layout),
 merged cells, borders and shading, and their rows are cut across pages with the header
-rows repeated. It draws inline PNG and JPEG pictures and floating ones where they are
-anchored, text boxes in the line and floating with their paragraphs, insets, fill and
-line, the numbers of references to footnotes and endnotes, footnotes under their
-separator at the bottom of the page of their reference, or beneath the page's text
-where the section places them so (a note that does not fit below its line is cut where
-its widow control lets it: what fits stays, followed by the continuation notice if the
-document has one, and the rest goes on at the top of the next page's notes under the
-continuation separator; where not even the start of the note fits, the line moves to the
-next page with it, or, in documents in the compatibility mode of Word 2010 or older, the
-note goes there whole), and underlines, strikethrough, highlight and shading.
+rows repeated. It draws PNG, JPEG, EMF and WMF pictures in the line and floating ones
+where they are anchored, text boxes in the line and floating with their paragraphs,
+insets, fill and line, the numbers of references to footnotes and endnotes, footnotes
+under their separator at the bottom of the page of their reference, or beneath the
+page's text where the section places them so (a note that does not fit below its line is
+cut where its widow control lets it: what fits stays, followed by the continuation
+notice if the document has one, and the rest goes on at the top of the next page's notes
+under the continuation separator; where not even the start of the note fits, the line
+moves to the next page with it, or, in documents in the compatibility mode of Word 2010
+or older, the note goes there whole), and underlines, strikethrough, highlight and shading.
 Much of what it shows otherwise than Word would, such as a substituted font or something
 not laid out yet, it reports: the command line prints it as notes, and the C library and
 Rust return it as a report.
@@ -106,22 +106,26 @@ The main things not laid out yet:
 - links, which keep their look but cannot be clicked, and automatic hyphenation;
 - what a crop cuts off a JPEG picture that is damaged or of a rare kind, which is hidden,
   but can still be taken out of the PDF;
-- rotated or mirrored pictures, which are drawn upright and not mirrored, pictures in
-  formats other than PNG and JPEG, such as the WMF and EMF previews most embedded objects
-  are shown by, which are drawn as grey boxes, and the outlines and colour adjustments of
-  pictures;
+- rotated or mirrored EMF and WMF pictures, which are drawn upright, pictures in
+  formats other than PNG, JPEG, EMF and WMF, which are drawn as grey boxes, and the outlines
+  and colour adjustments of pictures;
+- the bitmaps, patterns and gradients inside EMF and WMF pictures, whose lines, filled shapes
+  and text are drawn; a picture that holds nothing else is a grey box, and so is one whose
+  text cannot all be drawn, such as one with right-to-left text;
 - fields other than page numbers and page counts, which show the result stored in the
-  document, and page numbers in table header rows repeated on later pages or in a table
+  document, but for the drop-down lists of legacy forms, which show their chosen entry, and
+  their check boxes, which are left out, and page numbers in table header rows repeated on later pages or in a table
   row cut across pages, which show the number of one page.
 
 Of this list, the report names everything but links
 ([#303](https://github.com/officewright/officewright/issues/303)) and the rows of a
 table in a table cell that move whole to the next page. It also names smaller
-differences that the list leaves out, such as absolute position tabs. Comments are left
-out and tracked changes are shown as accepted, as in Word's PDF of a document without
-markup, except that deleted paragraph marks, table rows and table cells stay, so a
-deleted paragraph leaves an empty line; the report names those. DOC and RTF files, and
-files that need a password to open, cannot be opened yet.
+differences that the list leaves out, such as pictures in raised or lowered text, which
+are drawn on the baseline. Comments are left out and tracked changes are shown as
+accepted, as in Word's PDF of a document without markup, except that deleted paragraph
+marks, table rows and table cells stay, so a deleted paragraph leaves an empty line; the
+report names those. DOC and RTF files, and files that need a password to open, cannot be
+opened yet.
 
 From the command line:
 

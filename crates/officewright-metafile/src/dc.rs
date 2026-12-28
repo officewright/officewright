@@ -9,7 +9,8 @@ use officewright_core::Color;
 use crate::bytes::Fields;
 use crate::geometry::{Rect, Transform};
 use crate::picture::{FillRule, LineCap, LineJoin, Omission, Pen, Step};
-use crate::{Error, Limits, Path, Point, Result, Segment};
+use crate::text::{Alignment, FontObject, Written};
+use crate::{Error, FontSize, Limits, Path, Point, Result, Segment, Text, TextAlign};
 
 /// A pen as it was made, its width in logical units.
 #[derive(Clone, Debug, PartialEq)]
@@ -147,7 +148,8 @@ pub(crate) enum Object {
     Pen(PenObject),
     Brush(Brush),
     Region,
-    /// Fonts and palettes.
+    Font(FontObject),
+    /// Palettes.
     Other,
 }
 
@@ -272,6 +274,14 @@ pub(crate) struct State {
     /// background is `opaque`.
     pub(crate) background: Color,
     pub(crate) opaque: bool,
+    pub(crate) font: FontObject,
+    pub(crate) text_color: Color,
+    pub(crate) alignment: Alignment,
+    /// What is added to the width of each character, and of each space.
+    pub(crate) spacing: (f64, f64),
+    /// Where the last text ended that moved the current position by a length only its font
+    /// knows: about there.
+    after_text: Option<Point>,
     pub(crate) rule: FillRule,
     /// How colours mix with what lies under them (ROP2).
     pub(crate) mix: u32,
@@ -317,6 +327,8 @@ pub(crate) struct Dc<'l> {
     offset: Point,
     /// A pixel of the device, in its units.
     pixel: f64,
+    /// How much higher than wide a pixel of the device is.
+    shape: f64,
     /// Whether boxes end a pixel before their right and their bottom, as GDI draws them.
     exclusive: bool,
     /// The byte offset of the record being played, for errors.
@@ -328,6 +340,7 @@ pub(crate) struct Dc<'l> {
 }
 
 impl<'l> Dc<'l> {
+    /// On a device whose pixels are square, unless [`with_shape`](Self::with_shape) says other.
     pub(crate) fn new(limits: &'l Limits, frame: Rect, pixel: f64, exclusive: bool) -> Self {
         let one = Point::new(1.0, 1.0);
         Self {
@@ -341,6 +354,11 @@ impl<'l> Dc<'l> {
                 brush: Brush::Solid(Color::WHITE),
                 background: Color::WHITE,
                 opaque: true,
+                font: FontObject::system(),
+                text_color: Color::BLACK,
+                alignment: Alignment::default(),
+                spacing: (0.0, 0.0),
+                after_text: None,
                 rule: FillRule::EvenOdd,
                 mix: COPY_PEN,
                 miter_limit: 10.0,
@@ -354,12 +372,21 @@ impl<'l> Dc<'l> {
             size: (frame.width(), frame.height()),
             offset: Point::new(-frame.left, -frame.top),
             pixel,
+            shape: 1.0,
             exclusive,
             at: 0,
             steps: Vec::new(),
             segments: 0,
             open: Vec::new(),
             omissions: BTreeSet::new(),
+        }
+    }
+
+    /// On a device of `per_millimetre` units across and down.
+    pub(crate) fn with_shape(self, (across, down): (f64, f64)) -> Self {
+        Self {
+            shape: across / down,
+            ..self
         }
     }
 
@@ -394,12 +421,18 @@ impl<'l> Dc<'l> {
         match object {
             Object::Pen(pen) => self.state.pen = pen.clone(),
             Object::Brush(brush) => self.state.brush = *brush,
+            Object::Font(font) => self.state.font = font.clone(),
             Object::Region | Object::Other => {}
         }
     }
 
     /// From logical units to those of the picture.
     fn transform(&self) -> Transform {
+        self.state.world.then(self.page())
+    }
+
+    /// From the units of the page, after the world transformation, to those of the picture.
+    fn page(&self) -> Transform {
         let State {
             window, viewport, ..
         } = self.state;
@@ -417,14 +450,14 @@ impl<'l> Dc<'l> {
             }
             MapMode::Anisotropic => (x, y),
         };
-        self.state.world.then(Transform {
+        Transform {
             m11: x,
             m12: 0.0,
             m21: 0.0,
             m22: y,
             dx: viewport.0.x + self.offset.x - window.0.x * x,
             dy: viewport.0.y + self.offset.y - window.0.y * y,
-        })
+        }
     }
 
     fn over(&self, what: &'static str, maximum: usize) -> Error {
@@ -618,7 +651,13 @@ impl<'l> Dc<'l> {
             self.omit(Omission::Damaged);
             return Ok(false);
         }
-        self.count(path.len())?;
+        self.enter(path.len())?;
+        Ok(true)
+    }
+
+    /// Counts `segments` and sets the clips that hold for what is drawn next.
+    fn enter(&mut self, segments: usize) -> Result<()> {
+        self.count(segments)?;
         let wanted: Vec<Clip> = self.wanted().cloned().collect();
         let same = self
             .open
@@ -635,7 +674,155 @@ impl<'l> Dc<'l> {
             self.steps.push(Step::PushClip { path, rule });
             self.open.push(clip);
         }
-        Ok(true)
+        Ok(())
+    }
+
+    // Text.
+
+    /// Counts the characters of a text, each as a segment. It comes before they are read,
+    /// since many texts of one record can name the same ones.
+    pub(crate) fn count_characters(&mut self, characters: usize) -> Result<()> {
+        self.count(characters)
+    }
+
+    /// Draws a line of text, inside `clip` alone when there is one.
+    pub(crate) fn write(&mut self, mut written: Written, clip: Option<Rect>) -> Result<()> {
+        let alignment = self.state.alignment;
+        if alignment.at_position() {
+            written.at = self.state.position;
+        }
+        if written.text.is_empty() {
+            return Ok(());
+        }
+        let follows = alignment.at_position() && self.state.after_text == Some(written.at);
+        let (placed, along) = self.place(&written);
+        if alignment.at_position() {
+            let known = !written.advances.is_empty();
+            let length = if known {
+                written.advances.iter().sum()
+            } else {
+                // About as long as the text is; `follows` tells who draws it to look.
+                let height = self.state.font.height.abs();
+                written.text.chars().count() as f64 * height / 2.0
+            };
+            let by = match alignment.along() {
+                TextAlign::Left => length,
+                TextAlign::Center => 0.0,
+                TextAlign::Right => -length,
+            };
+            let at = written.at;
+            self.state.position = Point::new(at.x + along.x * by, at.y + along.y * by);
+            // The text after it goes on from an end that is not known either.
+            self.state.after_text = (!known || follows).then_some(self.state.position);
+        }
+        let Some(text) = placed.filter(|_| self.path.is_none()) else {
+            // The outlines of the characters would be part of the path.
+            self.omit(Omission::Text);
+            return Ok(());
+        };
+        let clips = clip.map(|clip| {
+            let clips = self.state.clips.clone();
+            self.clip_rect(clip);
+            clips
+        });
+        let entered = self.enter(0);
+        if let Some(clips) = clips {
+            self.state.clips = clips;
+        }
+        entered?;
+        self.steps
+            .push(Step::Text(Box::new(Text { follows, ..text })));
+        Ok(())
+    }
+
+    /// `written` in the picture, and the way it runs in logical units; `None` for a text that
+    /// is mirrored or has no size. How a font is turned and stretched is in [MS-EMF] 2.1.16
+    /// (GraphicsMode): in the advanced mode it goes with the world transformation, in the
+    /// compatible one it stands upright on the device whatever the mapping, as high as the
+    /// scale down the page makes it and as wide as its shapes are. GDI knows no world
+    /// transformation in the compatible mode, but programs write one beside texts of that mode:
+    /// its scale counts, not its turn.
+    ///
+    /// A device whose pixels the header gives as narrower than high, or wider, is the exception:
+    /// a mapping that makes up for them stretches the letters too, up to the shape of a pixel.
+    /// The pictures Word writes on such a device give their letters places that fit only that,
+    /// and those whose mapping leaves the pixels as they are places that fit letters in their
+    /// own shapes. A hypothesis until a Word render (#898).
+    fn place(&self, written: &Written) -> (Option<Text>, Point) {
+        let font = &self.state.font;
+        let world = self.state.world;
+        // The scales of the page, and whether its units grow against those of the device.
+        let page = self.page();
+        let (across, down) = (page.m11.abs(), page.m22.abs());
+        let flipped = page.m22 < 0.0;
+        let up = if flipped { 1.0 } else { -1.0 };
+        let (sin, cos) = font.escapement.to_radians().sin_cos();
+        let along = Point::new(cos * page.m11.signum(), sin * up);
+        // Without the mirroring of the page, which turns no text around.
+        let mirror = if flipped != (page.m11 < 0.0) {
+            -1.0
+        } else {
+            1.0
+        };
+        // The scales of the compatible mode, for places and for letters.
+        let places = (
+            across * world.m11.hypot(world.m12),
+            down * world.m21.hypot(world.m22),
+        );
+        let (least, most) = (self.shape.min(1.0), self.shape.max(1.0));
+        let letters = places.1 * (places.0 / places.1).max(least).min(most);
+        let turned = |x: f64, y: f64| {
+            if !written.advanced {
+                return Point::new(x * letters, y * places.1);
+            }
+            Point::new(
+                (x * world.m11 + y * world.m21 * mirror) * across,
+                (x * world.m12 * mirror + y * world.m22) * down,
+            )
+        };
+        let (run, fall) = (turned(cos, -sin), turned(sin, cos));
+        let wide = run.x.hypot(run.y);
+        let area = run.x * fall.y - run.y * fall.x;
+        let high = area / wide;
+        // How long a unit along the line is.
+        let unit = if written.advanced {
+            wide
+        } else {
+            (cos * places.0).hypot(sin * places.1)
+        };
+        let height = font.height.abs() * high;
+        let at = self.transform().apply(written.at);
+        // Letters keep a width where the scale across is nothing, which leaves none to see.
+        let flat = !written.advanced && places.0 <= 0.0;
+        if !area.is_finite() || area <= 0.0 || !wide.is_finite() || flat {
+            return (None, along);
+        }
+        let alignment = self.state.alignment;
+        let (character_spacing, word_spacing) = self.state.spacing;
+        let text = Text {
+            font: Arc::clone(&font.font),
+            size: match font.height {
+                0.0 => FontSize::Line(font.pixels * self.pixel),
+                below if below < 0.0 => FontSize::Em(height),
+                _ => FontSize::Line(height),
+            },
+            stretch: wide / high,
+            average_width: (font.width > 0.0).then_some(font.width * unit),
+            color: self.state.text_color,
+            background: self.state.opaque.then_some(self.state.background),
+            at,
+            align: alignment.along(),
+            origin: alignment.across(),
+            advances: written.advances.iter().map(|by| by * unit).collect(),
+            character_spacing: character_spacing * unit,
+            word_spacing: word_spacing * unit,
+            // Without the sign of a zero.
+            angle: (-run.y).atan2(run.x).to_degrees() + 0.0,
+            right_to_left: written.right_to_left || alignment.right_to_left(),
+            follows: false,
+            text: written.text.clone(),
+        };
+        (Some(text).filter(Text::is_finite), along)
     }
 
     // Clips.

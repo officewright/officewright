@@ -116,9 +116,8 @@ impl CutAllowance {
     /// tenth, takes less, and five seconds.
     const WORK: u64 = 4 << 30;
 
-    /// The room of a document, 96 MiB, which writing the PDF needs a second time: enough for
-    /// the same report, or for six parts of a photo of 12 million pixels, or thirty when it is a
-    /// JPEG file.
+    /// The room of a document, 96 MiB: enough for the same report, or for six parts of a photo of
+    /// 12 million pixels, or thirty when it is a JPEG file.
     const ROOM: usize = 96 << 20;
 
     /// How many bytes read take as long as writing a byte of the compressed part.

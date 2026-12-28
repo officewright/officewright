@@ -143,12 +143,13 @@ fn a_picture_without_a_place_takes_its_first_window() {
         let size = read(records).map(|picture| (picture.width(), picture.height()));
         assert_eq!(size.ok(), (records.len() == 4).then_some((10.0, 8.0)));
     }
-    for nothing in [&[][..], &[(0x0521, i16s(&[1, 65, 0, 0]))]] {
-        assert_eq!(
-            read(nothing).expect_err("no size").to_string(),
-            "metafile: a WMF picture that does not say its size at byte 0"
-        );
-    }
+    // A text is about as long as it has characters.
+    let texts = read(&[(0x0521, i16s(&[2, 0x4141, 0, 0]))]).expect("a picture");
+    assert_eq!((texts.width(), texts.height()), (16.0, 16.0));
+    assert_eq!(
+        read(&[]).expect_err("no size").to_string(),
+        "metafile: a WMF picture that does not say its size at byte 0"
+    );
 }
 
 #[test]
@@ -560,10 +561,12 @@ fn fills_without_a_bitmap_and_boxes_behind_texts() {
         ]
     };
     assert_eq!(draw(&text(0)), [format!("fill #0000FF nonzero: {area}")]);
-    assert_eq!(left_out(&open(&text(2))), ["text"]);
     assert_eq!(
-        left_out(&open(&[(0x0521, i16s(&[2, 0x4141, 5, 5]))])),
-        ["text"]
+        draw(&text(2)),
+        [
+            format!("fill #0000FF nonzero: {area}"),
+            "text \"AA\" line 16 at 0,0 on #0000FF".into()
+        ]
     );
 }
 
@@ -785,13 +788,20 @@ fn bitmaps_drawn_larger_or_smaller() {
 
 #[test]
 fn a_text_counts_from_its_first_character() {
-    let plain = |count| left_out(&open(&[(0x0521, i16s(&[count, 0x41, 5, 5]))]));
+    let clear = (0x0102, i16s(&[1]));
+    let draw = |record| draw(&[clear.clone(), record]);
+    let plain = |count| draw((0x0521, i16s(&[count, 0x41, 5, 7])));
     assert_eq!(plain(0), [""; 0]);
-    assert_eq!(plain(1), ["text"]);
+    assert_eq!(plain(1), ["text \"A\" line 16 at 7,5"]);
     // Cut to a box, which is not filled.
-    let cut = open(&[(0x0A32, i16s(&[0, 0, 1, 5, 10, 20, 40, 60, 0x41]))]);
-    assert_eq!(steps(&cut), [""; 0]);
-    assert_eq!(left_out(&cut), ["text"]);
+    assert_eq!(
+        draw((0x0A32, i16s(&[5, 7, 1, 5, 10, 20, 40, 60, 0x41]))),
+        [
+            "clip nonzero: M10,20 L40,20 L40,60 L10,60 Z",
+            "text \"A\" line 16 at 7,5",
+            "unclip"
+        ]
+    );
 }
 
 #[test]

@@ -186,9 +186,9 @@ fn reports_an_embedded_font_it_cannot_read_once_and_renders_without_it() {
         "Broken",
         r#"<w:embedRegular r:id="rId1"/><w:embedBold r:id="rId1"/>"#,
     );
-    // A paragraph with an absolute position tab, which the translation leaves out.
+    // A paragraph with a date placeholder, which the translation leaves out.
     let body = format!(
-        r#"<w:p><w:r><w:ptab w:relativeTo="margin" w:alignment="left" w:leader="none"/></w:r></w:p>{}"#,
+        r#"<w:p><w:r><w:dayShort/></w:r></w:p>{}"#,
         text_in_test_font("A")
     );
     let document = Document::from_bytes(package_with_body_and_fonts(
@@ -220,7 +220,7 @@ fn reports_an_embedded_font_it_cannot_read_once_and_renders_without_it() {
     // The translation's entries come first, then the fonts', then the layout's.
     assert_eq!(
         listed[0],
-        "sections[0].blocks[0].inlines: an absolute position tab is left out (w:ptab)"
+        "sections[0].blocks[0].inlines: an element in a run is left out (w:dayShort)"
     );
     assert_eq!(broken[0], 1, "{listed:?}");
     assert!(

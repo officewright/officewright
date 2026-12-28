@@ -2,6 +2,7 @@
 
 use officewright_core::Pt;
 
+use super::image::{HorizontalAnchor, Insets, VerticalAnchor, insets_non_negative};
 use super::macros::{ir_struct, no_rules};
 use super::paragraph::{Block, Border, Shading};
 use super::rules::{self, WORD_MAX_LENGTH, WORD_MAX_SHORT_LENGTH};
@@ -105,11 +106,42 @@ ir_struct! {
         copy borders: TableBorders = TableBorders::default() => with_borders;
         /// The shading behind the whole table.
         copy shading: Option<Shading> = None => with_shading;
-        /// Whether the table floats at a position of its own (`w:tblpPr`). Floating tables
-        /// are laid out in the text flow for now, and reported.
-        copy floating: bool = false => with_floating;
+        /// Where the table floats, if it does (`w:tblpPr`): out of the text, at a position
+        /// of its own. None for a table in the text.
+        opt_box position: TablePosition = None => with_position;
         /// Whether the columns run from right to left. Not laid out yet: reported.
         copy bidi_visual: bool = false => with_bidi_visual;
+    }
+}
+
+ir_struct! {
+    /// Where a floating table is, and how near it text may come (`w:tblpPr`). The table's
+    /// alignment and its indent place only a table in the text.
+    ///
+    /// The table is anchored to the paragraph after it, past other floating tables between
+    /// them: a position measured from a paragraph is measured from that one, and the table
+    /// is on its page, measured from its column in a section of several. The body's text goes
+    /// around it, at both sides where they have room, but for that of the columns before.
+    /// Laid out in the text where it stands, and reported: a floating table
+    /// with no such paragraph after it in its section, header or footer, one in a table
+    /// cell, a note or a text box, one that holds the reference of a footnote, and in the
+    /// body one that the page of its paragraph has no room for: measured from the paragraph,
+    /// one that would end below the body or its column, else one taller than the page.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct TablePosition {
+        /// Where it is across the page. Its text or its edge is there, as in the text: in
+        /// Word 2013's mode the outer edge of its start border, in earlier modes the text
+        /// of its first cell.
+        copy horizontal: HorizontalAnchor = HorizontalAnchor::default() => with_horizontal;
+        /// Where it is down the page.
+        copy vertical: VerticalAnchor = VerticalAnchor::default() => with_vertical;
+        /// The space kept free between it and the text around it (`w:leftFromText` and
+        /// the others).
+        copy distances: Insets = Insets::default() => with_distances,
+            check insets_non_negative;
+        /// Whether it may overlap other floating tables (`w:tblOverlap`). Not laid out yet:
+        /// one that may not and does is reported.
+        copy allow_overlap: bool = true => with_allow_overlap;
     }
 }
 

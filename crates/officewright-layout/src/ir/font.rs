@@ -16,6 +16,9 @@ ir_struct! {
         opt_str alternative_name: Option<Arc<str>> => with_alternative_name;
         /// The kind of design.
         copy design: FontDesign => with_design;
+        /// Whether it is a font for East Asian text: its character set (`w:charset`) is
+        /// Japanese, Korean or Chinese.
+        copy east_asian: bool => with_east_asian;
     }
 }
 
@@ -26,6 +29,7 @@ impl FontDescription {
             name: name.into(),
             alternative_name: None,
             design: FontDesign::Unknown,
+            east_asian: false,
         }
     }
 }

@@ -1,5 +1,9 @@
 //! Builds ZIP archives and packages for tests, including ones that tests then break.
 
+use miniz_oxide::deflate::core::{
+    CompressorOxide, TDEFLFlush, compress, create_comp_flags_from_zip_params,
+};
+
 use crate::zip::crc32;
 
 /// One entry for [`build`].
@@ -12,6 +16,8 @@ pub(crate) struct TestEntry {
     data_descriptor: bool,
     descriptor_signature: bool,
     trailing: Vec<u8>,
+    padding: usize,
+    padding_after_data: bool,
 }
 
 impl TestEntry {
@@ -24,6 +30,8 @@ impl TestEntry {
             data_descriptor: false,
             descriptor_signature: true,
             trailing: Vec::new(),
+            padding: 0,
+            padding_after_data: false,
         }
     }
 
@@ -65,6 +73,24 @@ impl TestEntry {
             ..self
         }
     }
+
+    /// Puts `quads` times four empty blocks before the entry's deflated data.
+    pub(crate) fn padded(self, quads: usize) -> Self {
+        Self {
+            padding: quads,
+            ..self
+        }
+    }
+
+    /// Puts `quads` times four empty blocks after the entry's deflated data, which then ends
+    /// in an empty stored block, and before a last block, also empty.
+    pub(crate) fn padded_after(self, quads: usize) -> Self {
+        Self {
+            padding: quads,
+            padding_after_data: true,
+            ..self
+        }
+    }
 }
 
 /// A built archive and the offsets of its records, for tests that patch them.
@@ -88,7 +114,23 @@ pub(crate) fn build(entries: &[TestEntry], comment: &[u8]) -> Layout {
     let mut stored = Vec::new();
     for entry in entries {
         let mut data = if entry.deflate {
-            miniz_oxide::deflate::compress_to_vec(&entry.data, 6)
+            // An empty block of fixed codes is the bits 0, 10 and 0000000: four of them take
+            // five bytes, so the blocks after them start at a byte's edge as before.
+            let mut data = [0x02, 0x08, 0x20, 0x80, 0x00].repeat(entry.padding);
+            if entry.padding_after_data {
+                let mut compressor =
+                    CompressorOxide::new(create_comp_flags_from_zip_params(6, 0, 0));
+                let mut flushed = vec![0; entry.data.len() + 64];
+                let (_, _, len) =
+                    compress(&mut compressor, &entry.data, &mut flushed, TDEFLFlush::Sync);
+                flushed.truncate(len);
+                data.splice(0..0, flushed);
+                // An empty last block of fixed codes: the bits 1, 10 and 0000000.
+                data.extend([0x03, 0x00]);
+            } else {
+                data.extend(miniz_oxide::deflate::compress_to_vec(&entry.data, 6));
+            }
+            data
         } else {
             entry.data.clone()
         };

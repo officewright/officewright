@@ -40,7 +40,13 @@ pub enum ImageFormat {
     Png,
     /// JPEG.
     Jpeg,
-    /// Any other, by a short name such as `emf` or `svg`. Shown as a placeholder of the
+    /// EMF, an enhanced metafile of Windows. Drawn as vector graphics; what it holds and the
+    /// layout does not draw is reported.
+    Emf,
+    /// WMF, the older metafile of Windows, with or without the header that places it. Drawn
+    /// like EMF.
+    Wmf,
+    /// Any other, by a short name such as `gif` or `svg`. Shown as a placeholder of the
     /// same size, and reported.
     Other(String),
 }
@@ -57,7 +63,8 @@ ir_struct! {
         copy crop: Option<Crop> => with_crop;
         /// The rotation clockwise, in degrees (`a:xfrm`'s `rot` counts 60000 to a degree,
         /// clockwise as in Word, MS-OI29500 2.1.1283 a). A negative value turns
-        /// counter-clockwise; nothing brings it within a turn.
+        /// counter-clockwise; nothing brings it within a turn. What the crop leaves is
+        /// mirrored first and turned then, about the centre of the frame.
         copy rotation: f64 => with_rotation;
         /// Whether the picture is mirrored left to right.
         copy flip_horizontal: bool => with_flip_horizontal;
@@ -444,7 +451,7 @@ ir_struct! {
     }
 }
 
-fn insets_non_negative(insets: &Insets, checker: &mut Checker<'_>) -> Result<()> {
+pub(super) fn insets_non_negative(insets: &Insets, checker: &mut Checker<'_>) -> Result<()> {
     for (side, value) in [
         ("left", insets.left),
         ("top", insets.top),
@@ -586,10 +593,11 @@ pub enum AnchorVerticalAlign {
 }
 
 /// How text wraps around an anchored object: the lines of its paragraph and of the
-/// paragraphs after it on its page go beside it or below it, its distances away. Lines
-/// above its paragraph, tables, and the text of headers, footers and notes do not wrap
+/// paragraphs after it on its page go beside it or below it, its distances away, as beside
+/// a floating table. Lines above its paragraph, tables and the text of footnotes do not wrap
 /// around it yet, nor does text around the floating objects of headers, footers and notes:
-/// they run over or under it, and that is reported.
+/// they run over or under it, and that is reported. The text of headers and footers is laid
+/// out without regard to it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Wrap {

@@ -453,15 +453,14 @@ fn fills_without_a_bitmap_and_boxes_behind_texts() {
         (0, vec!["bitmaps".into()])
     );
     // The box behind a text without characters is drawn, and nothing is missing then.
-    let text = |count: i32| {
-        let data = bytes()
-            .i32(&[0, 0, 0, 0, 1])
-            .f32(&[1.0, 1.0])
-            .i32(&[0, 0, count, 76, 2, 10, 20, 40, 60, 0]);
-        [(25, i32s(&[BLUE])), (84, data.0)]
-    };
-    assert_eq!(draw(&text(0)), [format!("fill #0000FF nonzero: {area}")]);
-    assert_eq!(left_out(&open(&text(3))), ["text"]);
+    let data = bytes()
+        .i32(&[0, 0, 0, 0, 1])
+        .f32(&[1.0, 1.0])
+        .i32(&[0, 0, 0, 76, 2, 10, 20, 40, 60, 0]);
+    assert_eq!(
+        draw(&[(25, i32s(&[BLUE])), (84, data.0)]),
+        [format!("fill #0000FF nonzero: {area}")]
+    );
 }
 
 #[test]
@@ -767,13 +766,13 @@ fn windows_has_pens_and_brushes_of_its_own() {
 
 #[test]
 fn records_that_change_nothing_leave_nothing_out() {
-    let settings = [13, 16, 48, 65, 98, 100, 101];
-    let ranges = [21..=24, 50..=52, 104..=106, 109..=113, 119..=121];
+    let settings = [13, 16, 21, 23, 48, 65, 98, 100, 101, 119, 121];
+    let ranges = [50..=52, 104..=106, 109..=113];
     for kind in settings.into_iter().chain(ranges.into_iter().flatten()) {
         assert_eq!(left_out(&open(&[(kind, Vec::new())])), [""; 0], "{kind}");
     }
-    // Palettes, fonts and colour spaces are objects, which can be selected.
-    for kind in [49, 82, 99, 122] {
+    // Palettes and colour spaces are objects, which can be selected.
+    for kind in [49, 99, 122] {
         assert_eq!(
             left_out(&open(&[(kind, i32s(&[3])), select(3)])),
             [""; 0],
@@ -786,7 +785,6 @@ fn records_that_change_nothing_leave_nothing_out() {
 fn each_record_that_is_not_drawn_is_named() {
     for (name, kinds) in [
         ("bitmaps", &[79, 80, 81, 114, 116][..]),
-        ("text", &[96, 97, 108]),
         ("colours mixed with what lies under them", &[73]),
         ("some drawing records", &[53, 66, 72, 102, 103]),
     ] {
@@ -1166,22 +1164,28 @@ fn operations_that_need_no_bitmap_are_drawn_without_it() {
 
 #[test]
 fn a_text_has_a_box_only_when_it_says_so() {
-    let text = |kind: u32, count: i32, options: i32| {
+    let text = |kind: u32, options: i32| {
         let data = bytes()
             .i32(&[0, 0, 0, 0, 1])
             .f32(&[1.0, 1.0])
-            .i32(&[0, 0, count, 76, options, 10, 20, 40, 60, 0]);
-        open(&[(kind, data.0)])
+            .i32(&[0, 0, 1, 76, options, 10, 20, 40, 60, 0])
+            .i16(&[0x41]);
+        draw(&[(18, i32s(&[1])), (kind, data.0)])
     };
+    let area = "M10,20 L40,20 L40,60 L10,60 Z";
+    let letter = "text \"A\" line 16 at 0,0";
     for kind in [83, 84] {
-        let boxed = text(kind, 1, 2);
-        assert_eq!(
-            steps(&boxed),
-            ["fill #FFFFFF nonzero: M10,20 L40,20 L40,60 L10,60 Z"]
-        );
-        assert_eq!(left_out(&boxed), ["text"]);
+        let filled = format!("fill #FFFFFF nonzero: {area}");
+        assert_eq!(text(kind, 2), [filled, letter.into()]);
         // Cut to the box, which is not filled.
-        assert_eq!(steps(&text(kind, 1, 5)), [""; 0]);
+        assert_eq!(
+            text(kind, 5),
+            [
+                format!("clip nonzero: {area}"),
+                letter.into(),
+                "unclip".into()
+            ]
+        );
     }
 }
 

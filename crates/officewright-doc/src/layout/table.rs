@@ -11,9 +11,10 @@ use officewright_layout::ir;
 use super::paragraph::border;
 use super::{Once, Step, Translator};
 use crate::model::{
-    Block, Border, BorderStyle, CellMerge, HeightRule, PositionAnchor, RowContent, Table,
-    TableBorders, TableCell, TableCellProperties, TableContent, TableJustification, TableLayout,
-    TablePosition, TableProperties, TableRow, TableWidth, TextDirection, VerticalJustification,
+    Block, Border, BorderStyle, CellMerge, HeightRule, HorizontalAlignment, PositionAnchor,
+    RowContent, Table, TableBorders, TableCell, TableCellProperties, TableContent,
+    TableJustification, TableLayout, TableOverlap, TablePosition, TableProperties, TableRow,
+    TableWidth, TextDirection, VerticalAlignment, VerticalJustification,
 };
 
 impl<'a> Translator<'a> {
@@ -219,7 +220,12 @@ impl<'a> Translator<'a> {
                     .shading()
                     .and_then(|shading| self.shading(shading)),
             )
-            .with_floating(self.floats_here(&properties))
+            .with_position(
+                properties
+                    .position()
+                    .filter(|_| self.floats_here(&properties))
+                    .map(|written| position(written, properties.overlap())),
+            )
             .with_bidi_visual(properties.right_to_left().unwrap_or(false))
     }
 
@@ -845,6 +851,74 @@ fn floats(position: Option<&TablePosition>) -> bool {
         && position.horizontal_anchor().unwrap_or(PositionAnchor::Text) == PositionAnchor::Text
         && position.vertical_anchor().unwrap_or(PositionAnchor::Margin) != PositionAnchor::Text;
     !ignored
+}
+
+/// Where a floating table is. Without anchors Word measures from the text across and from
+/// the margin down (MS-OI29500 §17.4.57(c)), and always from the left edge (§17.4.57(a));
+/// the text is the column across and the paragraph after the table down. It reads 1 twip
+/// as 0 (§17.4.57(e)). An alignment wins over a distance. Hypotheses, as no reference
+/// shows them: down from the text there is none, so that `w:tblpY` counts there, and
+/// `inline` is the top of the paragraph after the table. A negative distance from the text
+/// around the table, which Word does not allow (§17.4.57(d)), the reader does not take.
+fn position(position: &TablePosition, overlap: Option<TableOverlap>) -> ir::TablePosition {
+    let offset = |distance: Option<Pt>| {
+        distance
+            .filter(|distance| (distance.0 - 0.05).abs() > 1e-6)
+            .unwrap_or_default()
+    };
+    let across = ir::HorizontalAnchor::default()
+        .with_relative_to(match position.horizontal_anchor() {
+            Some(PositionAnchor::Page) => ir::HorizontalReference::Page,
+            Some(PositionAnchor::Margin) => ir::HorizontalReference::Margin,
+            Some(PositionAnchor::Text) | None => ir::HorizontalReference::Column,
+        })
+        .with_placement(match position.horizontal_alignment() {
+            Some(alignment) => ir::HorizontalPlacement::Align(match alignment {
+                HorizontalAlignment::Left => ir::AnchorHorizontalAlign::Left,
+                HorizontalAlignment::Center => ir::AnchorHorizontalAlign::Center,
+                HorizontalAlignment::Right => ir::AnchorHorizontalAlign::Right,
+                HorizontalAlignment::Inside => ir::AnchorHorizontalAlign::Inside,
+                HorizontalAlignment::Outside => ir::AnchorHorizontalAlign::Outside,
+            }),
+            None => ir::HorizontalPlacement::Offset(offset(position.x())),
+        });
+    let reference = match position.vertical_anchor() {
+        Some(PositionAnchor::Page) => ir::VerticalReference::Page,
+        Some(PositionAnchor::Text) => ir::VerticalReference::Paragraph,
+        Some(PositionAnchor::Margin) | None => ir::VerticalReference::Margin,
+    };
+    let align = |align| (reference, ir::VerticalPlacement::Align(align));
+    let from_text = reference == ir::VerticalReference::Paragraph;
+    let (reference, placement) = match position.vertical_alignment().filter(|_| !from_text) {
+        Some(VerticalAlignment::Inline) => (
+            ir::VerticalReference::Paragraph,
+            ir::VerticalPlacement::Offset(Pt(0.0)),
+        ),
+        Some(VerticalAlignment::Top) => align(ir::AnchorVerticalAlign::Top),
+        Some(VerticalAlignment::Center) => align(ir::AnchorVerticalAlign::Center),
+        Some(VerticalAlignment::Bottom) => align(ir::AnchorVerticalAlign::Bottom),
+        Some(VerticalAlignment::Inside) => align(ir::AnchorVerticalAlign::Inside),
+        Some(VerticalAlignment::Outside) => align(ir::AnchorVerticalAlign::Outside),
+        None => (
+            reference,
+            ir::VerticalPlacement::Offset(offset(position.y())),
+        ),
+    };
+    ir::TablePosition::default()
+        .with_horizontal(across)
+        .with_vertical(
+            ir::VerticalAnchor::default()
+                .with_relative_to(reference)
+                .with_placement(placement),
+        )
+        .with_distances(
+            ir::Insets::default()
+                .with_left(position.left_from_text().unwrap_or_default())
+                .with_top(position.top_from_text().unwrap_or_default())
+                .with_right(position.right_from_text().unwrap_or_default())
+                .with_bottom(position.bottom_from_text().unwrap_or_default()),
+        )
+        .with_allow_overlap(overlap != Some(TableOverlap::Never))
 }
 
 /// Whether a cell holds anything but a single empty paragraph.
