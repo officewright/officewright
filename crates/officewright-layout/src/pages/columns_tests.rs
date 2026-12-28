@@ -13,12 +13,13 @@ use super::{Page, Paginated, paginate, paginate_wrapping};
 use crate::display::{DisplayItem, LineStyle};
 use crate::fonts::Fonts;
 use crate::ir::{
-    AnchoredObject, Block, BreakClear, Cell, Column, Columns, CompatFlag, CompatMode, Document,
-    DocumentSettings, Field, FieldKind, HorizontalAnchor, HorizontalPlacement, HorizontalReference,
-    ImageData, ImageFormat, Inline, Insets, LineSpacing, Margins, Note, NoteId, NoteKind,
-    NotePosition, NoteProps, NoteSeparators, ObjectContent, PageSetup, Paragraph, ParagraphProps,
-    Picture, PreferredWidth, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size,
-    Spacing, Table, TableProps, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
+    AnchoredObject, Block, Border, BorderSide, BreakClear, Cell, Column, Columns, CompatFlag,
+    CompatMode, Document, DocumentSettings, Field, FieldKind, HorizontalAnchor,
+    HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, Inline, Insets, LineSpacing,
+    Margins, Note, NoteId, NoteKind, NotePosition, NoteProps, NoteSeparators, ObjectContent,
+    PageSetup, Paragraph, ParagraphProps, Picture, PreferredWidth, Row, RunFonts, RunStyle,
+    RunStyleId, Section, SectionStart, Size, Spacing, Table, TableBorders, TableProps,
+    VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
 };
 use crate::report::LayoutReport;
 use crate::shape::Shaper;
@@ -425,6 +426,56 @@ fn keep_and_widow_rules_take_a_column_for_a_page() {
                 first
             },
             vec![(6, 1..2, 20.0), (7, 0..1, 40.0)]
+        ]
+    );
+}
+
+#[test]
+fn a_chain_goes_on_from_no_lines_before_a_paragraph_split_over_columns() {
+    // Kept with the next: `first`, that ends a line above the end of the first column, and a
+    // paragraph of two lines, one in each column; then eight lines kept together, which the
+    // second column has no room for. Moving what is kept could not bring them to the last
+    // line of the two, so all of it stays.
+    let case = |first: &dyn Fn(RunStyleId) -> Vec<Block>| {
+        let document = in_columns(two(), |style| {
+            let mut blocks = first(style);
+            blocks.push(lines(style, 2, exact().with_keep_next(true)));
+            blocks.push(lines(style, 8, exact().with_keep_lines(true)));
+            blocks
+        });
+        let (laid, messages) = lay(&document);
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.starts_with("paragraphs kept with the next one do not fit")),
+            "{messages:?}"
+        );
+        laid.pages.iter().map(filled).collect::<Vec<_>>()
+    };
+    // Seven lines, the last of which could go on with the two.
+    assert_eq!(
+        case(&|style| vec![lines(style, 7, exact().with_keep_next(true))]),
+        [
+            vec![
+                vec![(0, 0..7, 20.0), (1, 0..1, 160.0)],
+                vec![(1, 1..2, 20.0)]
+            ],
+            vec![vec![(2, 0..8, 20.0)]]
+        ]
+    );
+    // A paragraph of a line, which could go whole.
+    let alone = |style| {
+        let mut blocks = one_line_each(style, 6);
+        blocks.push(lines(style, 1, exact().with_keep_next(true)));
+        blocks
+    };
+    let mut column = run_of(0, 7, 20.0);
+    column.push((7, 0..1, 160.0));
+    assert_eq!(
+        case(&alone),
+        [
+            vec![column, vec![(7, 1..2, 20.0)]],
+            vec![vec![(8, 0..8, 20.0)]]
         ]
     );
 }
@@ -861,6 +912,127 @@ fn reach(page: &Page) -> f64 {
 }
 
 #[test]
+fn a_paragraph_kept_with_a_table_goes_to_its_column() {
+    // Seven lines and one kept with a table, whose only row goes to the second column.
+    let document = in_columns(two(), |style| {
+        let mut blocks = one_line_each(style, 7);
+        blocks.push(lines(style, 1, exact().with_keep_next(true)));
+        blocks.push(table(style, 1));
+        blocks
+    });
+    assert_eq!(
+        areas(&document),
+        [vec![
+            run_of(0, 7, 20.0),
+            vec![(7, 0..1, 20.0), (8, 0..1, 40.0)]
+        ]]
+    );
+}
+
+#[test]
+fn a_table_keeps_the_widths_of_the_column_it_starts_in() {
+    // Eight lines fill the first column; then a table with a header row, every cell of it of
+    // two words, which starts in the narrow second column and goes on in the wide first one
+    // of page 2: its rows, and its header row there, are as high as in the narrow one.
+    let document = in_columns(wide(&[180.0, 60.0]), |style| {
+        let mut blocks = one_line_each(style, 8);
+        let row = |header: bool| {
+            let text = paragraph(style, vec![words(2, style)], exact());
+            Row::default()
+                .with_header(header)
+                .with_cells([Cell::default().with_blocks([text])])
+        };
+        blocks.push(
+            Table::default()
+                .with_props(TableProps::default().with_width(PreferredWidth::Percent(100.0)))
+                .with_grid([Pt(180.0)])
+                .with_rows((0..8).map(|n| row(n == 0)).collect::<Vec<_>>())
+                .into(),
+        );
+        blocks
+    });
+    let (laid, _) = lay(&document);
+    let heights = |page: usize, area: usize| -> Vec<f64> {
+        let page = &laid.pages[page];
+        let rows = page.area_fragments(area);
+        rows.iter().map(|row| row.height.0).collect()
+    };
+    let first = heights(0, 1);
+    assert!(first[0] > 20.0 && first.len() == 4, "{first:?}");
+    let next = heights(1, 0);
+    assert!(next.len() == 4, "{next:?}");
+    for height in first.iter().chain(&next) {
+        assert_eq!(*height, first[0], "{first:?} then {next:?}");
+    }
+}
+
+#[test]
+fn a_row_taller_than_a_column_is_cut_at_the_top_of_one() {
+    // A row of ten lines that may not split, after a line and a column break: the second
+    // column holds nothing else, so the row starts there.
+    let document = in_columns(two(), |style| {
+        let cell = Cell::default().with_blocks([lines(style, 10, exact())]);
+        let row = Row::default().with_cant_split(true).with_cells([cell]);
+        vec![
+            paragraph(
+                style,
+                vec![Inline::text("A", style), Inline::column_break(style)],
+                exact(),
+            ),
+            Table::default()
+                .with_grid([Pt(100.0)])
+                .with_rows([row])
+                .into(),
+        ]
+    });
+    assert_eq!(
+        areas(&document),
+        [
+            vec![run_of(0, 1, 20.0), vec![(1, 0..1, 20.0)]],
+            vec![vec![(1, 1..2, 20.0)]]
+        ]
+    );
+}
+
+#[test]
+fn the_line_that_closes_a_table_is_in_its_column() {
+    // A table with borders in the second column that goes on to the next page.
+    let document = in_columns(two(), |style| {
+        let line = BorderSide::Line(Border::default().with_width(Pt(1.0)));
+        let borders = TableBorders::default()
+            .with_top(line)
+            .with_bottom(line)
+            .with_inside_horizontal(line);
+        let row = || {
+            let cell = Cell::default().with_blocks([lines(style, 1, exact())]);
+            Row::default().with_cells([cell])
+        };
+        vec![
+            paragraph(
+                style,
+                vec![Inline::text("A", style), Inline::column_break(style)],
+                exact(),
+            ),
+            Table::default()
+                .with_props(TableProps::default().with_borders(borders))
+                .with_grid([Pt(100.0)])
+                .with_rows((0..9).map(|_| row()).collect::<Vec<_>>())
+                .into(),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    assert_eq!(laid.pages.len(), 2);
+    let page = &laid.pages[0];
+    let rows = page.area_fragments(1);
+    let bottom = rows.last().map(|row| row.top.0 + row.height.0).unwrap();
+    let drawn = drawn_lines(page);
+    // One above each row, and the one below the last.
+    assert_eq!(drawn.len(), rows.len() + 1, "{drawn:?}");
+    assert!(drawn.iter().all(|&(from, ..)| from > 140.0), "{drawn:?}");
+    assert!(drawn.iter().any(|&(.., y)| y >= bottom), "{drawn:?}");
+}
+
+#[test]
 fn a_table_is_fitted_to_the_column_its_first_row_starts_in() {
     // Eight lines fill the first column; then a table as wide as its column, of a cell of
     // eight words.
@@ -939,6 +1111,28 @@ fn a_table_is_reported_beside_the_floating_objects_of_its_columns() {
     assert!(!case(200.0, false, 2));
     assert!(case(200.0, false, 6));
     assert!(!case(100.0, false, 6));
+}
+
+#[test]
+fn a_column_break_at_the_end_of_the_last_column_starts_no_page_without_text() {
+    // Two columns, each of a line that ends in a column break, and a continuous section
+    // without text: nothing goes on after the second break.
+    let document = document(|style, _| {
+        let broken = || {
+            let inlines = vec![Inline::text("A", style), Inline::column_break(style)];
+            paragraph(style, inlines, exact())
+        };
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(vec![broken(), broken()]),
+            Section::new(setup()).with_start(SectionStart::Continuous),
+        ]
+    });
+    let (laid, messages) = lay(&document);
+    let pages: Vec<_> = laid.pages.iter().map(filled).collect();
+    assert_eq!(pages, [[run_of(0, 1, 20.0), run_of(1, 1, 20.0)]]);
+    assert!(messages.is_empty(), "{messages:?}");
 }
 
 #[test]
@@ -1161,6 +1355,50 @@ fn footnotes_are_at_the_foot_of_their_column() {
     ];
     assert_eq!(places(page), expected.concat());
     assert!(messages.is_empty(), "{messages:?}");
+}
+
+#[test]
+fn the_footnote_of_a_chain_that_moves_is_at_the_foot_of_its_new_column() {
+    // Seven lines and one kept with the next, which has a note and goes to the second column:
+    // it takes the line before it along, and is placed there again with its note.
+    let document = with_notes(&[1], |style, notes| {
+        let mut blocks = one_line_each(style, 7);
+        blocks.push(lines(style, 1, exact().with_keep_next(true)));
+        blocks.push(referencing(style, notes[0]));
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks),
+        ]
+    });
+    let (laid, messages) = lay(&document);
+    assert_eq!(laid.pages.len(), 1);
+    let page = &laid.pages[0];
+    assert_eq!(filled(page), [run_of(0, 7, 20.0), run_of(7, 2, 20.0)]);
+    let second = [down(160.0, 20.0, 2), down(160.0, 160.0, 1)].concat();
+    assert_eq!(places(page), [down(20.0, 20.0, 7), second].concat());
+    assert_eq!(drawn_lines(page).len(), 1);
+    assert!(messages.is_empty(), "{messages:?}");
+}
+
+#[test]
+fn a_floating_object_of_a_footnote_is_placed_from_its_column() {
+    let document = document(|style, document| {
+        let picture = picture(document, (30.0, 10.0), 5.0, Wrap::None);
+        let text = paragraph(style, vec![picture, Inline::text("A", style)], exact());
+        let note = document.add_note(Note::new(NoteKind::Footnote, [text]));
+        let mut blocks = one_line_each(style, 8);
+        blocks.push(referencing(style, note));
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    let places = pictures(&laid.pages[0]);
+    assert_eq!(places.len(), 1);
+    assert_eq!(places[0].0, 165.0);
 }
 
 #[test]
@@ -1493,7 +1731,12 @@ fn a_page_number_in_a_footnote_that_goes_on_to_another_page_is_reported() {
                     ]
                 }
                 in_text => {
-                    let mut inlines = vec![words(before, style)];
+                    let mut inlines = Vec::new();
+                    if in_text.is_some() {
+                        // A number in its first line, which is on its first page.
+                        inlines.extend([field(), Inline::text(" ", style)]);
+                    }
+                    inlines.push(words(before, style));
                     if in_text.is_some() {
                         inlines.extend([Inline::text(" ", style), field()]);
                     }
