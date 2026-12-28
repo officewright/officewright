@@ -2354,9 +2354,15 @@ mod tests {
         ] {
             let mut setup = Setup::new(vec![sans(), han()]);
             let style = setup.style(RunStyle::default().with_fonts(fonts));
-            let (itemized, _, families) = setup.run(&[Inline::text("中", style)]);
+            let (itemized, report, families) = setup.run(&[Inline::text("中", style)]);
             assert_eq!(families, [hani]);
             assert_eq!(lines(&itemized), [("中", drawn, true)]);
+            let messages = messages(&report);
+            let names = |family: &str| {
+                let entry = format!("on lines as high as those of \"{family}\"");
+                messages.iter().any(|(_, message)| message.contains(&entry))
+            };
+            assert!(names(malgun) && !names("SimSun"), "{messages:?}");
         }
         // White space and a character no font has, where the glyphs of the font that stands in
         // cannot be embedded.
