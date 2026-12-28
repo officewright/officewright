@@ -2033,6 +2033,8 @@ pub(crate) mod tests {
     /// Any work and room.
     const ANY: CutAllowance = CutAllowance {
         work: u64::MAX,
+        kept: 0,
+        most_kept: 0,
         room: usize::MAX,
         by_byte: (0, 0),
         held: usize::MAX,

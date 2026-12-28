@@ -693,6 +693,11 @@ impl Document {
                 }
             }
         }
+        let mut allowance = self.image_allowance.clone();
+        // The work that is kept for each file that one part alone is cut out of, and for all of
+        // them that are still to come.
+        let mut kept_for: HashMap<*const u8, u64> = HashMap::new();
+        let mut kept = 0_u64;
         for (file, parts) in &parts_of {
             if !whole_of.contains_key(file) {
                 let part = parts.first().and_then(|&index| images.get(index));
@@ -702,9 +707,14 @@ impl Document {
                     _ => &mut files.in_parts,
                 };
                 *of_these = of_these.saturating_add(length);
+                if let ([_], Some(part)) = (parts.as_slice(), part) {
+                    let work = allowance.work_for(part.borrow());
+                    kept_for.insert(*file, work);
+                    kept = kept.saturating_add(work);
+                }
             }
         }
-        let mut allowance = self.image_allowance.clone();
+        allowance.keep_work(kept);
         let in_memory = (out.memory)(&mut out.inner).is_some();
         allowance.beside(files, in_memory);
         let by_byte = allowance.room_by_byte();
@@ -730,6 +740,11 @@ impl Document {
                 }
                 continue;
             };
+            let kept_for_it = file.and_then(|file| kept_for.remove(&file));
+            if let Some(work) = kept_for_it {
+                kept = kept.saturating_sub(work);
+                allowance.give_kept_work();
+            }
             let others = allowance.begin_file(by_byte, parts.len(), whole.is_some());
             let mut due = vec![image];
             due.extend(
@@ -812,6 +827,9 @@ impl Document {
                 }
             }
             allowance.end_file(others);
+            if kept_for_it.is_some() {
+                allowance.keep_work(kept);
+            }
         }
         // They are named in the order of the images, not in that of cutting.
         uncut.sort_by_key(|&(index, _)| index);

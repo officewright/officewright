@@ -128,6 +128,10 @@ pub struct UncutPart {
 pub(crate) struct CutAllowance {
     /// The work, as [`PixelRows::cost`], [`Reading`] and the constants of `jpeg.rs` count it.
     pub(crate) work: u64,
+    /// The work that is kept beside `work` for files that one part alone is cut out of, and the
+    /// most that may be.
+    pub(crate) kept: u64,
+    pub(crate) most_kept: u64,
     /// The bytes of the compressed parts and of the files of JPEG parts.
     pub(crate) room: usize,
     /// The work that each byte of a file adds, and the room, in parts of a byte
@@ -179,6 +183,8 @@ impl Default for CutAllowance {
     fn default() -> Self {
         Self {
             work: Self::WORK,
+            kept: 0,
+            most_kept: Self::KEPT,
             room: Self::ROOM,
             by_byte: (Self::WORK_BY_BYTE, Self::ROOM_BY_BYTE),
             held: Self::HELD,
@@ -205,6 +211,16 @@ impl CutAllowance {
     /// Pictures that compress better take more, but are small: the work beside that of the files
     /// is enough for a hundred charts of 12 million pixels with an alpha.
     const WORK_BY_BYTE: u64 = 1250;
+
+    /// The most work that is kept for the files that one part alone is cut out of, half of that
+    /// of a document: the many crops of one picture must not make grey boxes of the pictures
+    /// after it.
+    const KEPT: u64 = Self::WORK / 2;
+
+    /// About the work of such a file, however small it is, and of each of its pixels: a little
+    /// more than that of a chart with an alpha.
+    const OF_A_FILE: u64 = 1_500_000;
+    const OF_A_PIXEL: u64 = 100;
 
     /// The room of a document beside that of its files, 96 MiB.
     const ROOM: usize = 96 << 20;
@@ -271,6 +287,8 @@ impl CutAllowance {
     pub(crate) fn fixed(work: u64, room: usize) -> Self {
         Self {
             work,
+            kept: 0,
+            most_kept: 0,
             room,
             by_byte: (0, 0),
             held: Self::HELD,
@@ -330,6 +348,28 @@ impl CutAllowance {
         self.by_byte.1 = self.by_byte.1.min(of_a_byte);
         let by_files = Self::scaled(in_parts, self.by_byte.1, Self::OF_A_BYTE);
         self.room = self.room.min(left.saturating_sub(by_files));
+    }
+
+    /// About the work that cutting one part out of an image of `pixels` pixels takes beside what
+    /// the `length` bytes of its file add.
+    pub(crate) fn beside_its_bytes(&self, pixels: u64, length: usize) -> u64 {
+        let length = u64::try_from(length).unwrap_or(u64::MAX);
+        let added = length.saturating_mul(self.by_byte.0);
+        let work = pixels.saturating_mul(Self::OF_A_PIXEL);
+        work.saturating_add(Self::OF_A_FILE).saturating_sub(added)
+    }
+
+    /// Keeps `work`, or as much of it as may be kept, from the files that several parts are cut
+    /// out of, for those with one part alone that are still to come.
+    pub(crate) fn keep(&mut self, work: u64) {
+        self.give_kept();
+        self.kept = work.min(self.most_kept).min(self.work);
+        self.work -= self.kept;
+    }
+
+    /// Gives all that is kept back, before a file that one part alone is cut out of.
+    pub(crate) fn give_kept(&mut self) {
+        self.work = self.work.saturating_add(std::mem::take(&mut self.kept));
     }
 
     /// Begins a file that `parts` parts are cut out of: each of its bytes adds the room
@@ -1471,6 +1511,35 @@ mod tests {
         allowance.add_file(100_000_000);
         assert!(allowance.work <= 215_000_000_000);
         assert!(allowance.room <= 300_000_000 + (1 << 20));
+    }
+
+    #[test]
+    fn half_of_the_work_at_most_is_kept_for_files_with_one_part() {
+        let mut allowance = CutAllowance::default();
+        // A picture of 12 million pixels, whose file adds none, some and enough of the work.
+        let of = |length| allowance.beside_its_bytes(12_000_000, length);
+        assert_eq!(of(0), 1_201_500_000);
+        assert_eq!(of(100_000), 1_201_500_000 - 100_000 * 1250);
+        assert_eq!(of(1_000_000), 0);
+        // What is kept takes the place of what was, and is given back whole.
+        let all = CutAllowance::WORK;
+        for (work, kept) in [(5_000, 5_000), (3_000, 3_000), (u64::MAX, all / 2), (0, 0)] {
+            allowance.keep(work);
+            assert_eq!((allowance.work, allowance.kept), (all - kept, kept));
+        }
+        allowance.keep(5_000);
+        for _ in 0..2 {
+            allowance.give_kept();
+            assert_eq!((allowance.work, allowance.kept), (all, 0));
+        }
+        // Not more than there is.
+        allowance.work = 7;
+        allowance.keep(u64::MAX);
+        assert_eq!((allowance.work, allowance.kept), (0, 7));
+        // An allowance whatever the files are keeps nothing.
+        let mut fixed = CutAllowance::fixed(9, 9);
+        fixed.keep(u64::MAX);
+        assert_eq!(fixed.work, 9);
     }
 
     #[test]

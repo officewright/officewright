@@ -667,6 +667,23 @@ impl ImageAllowance {
         self.parts.beside(files, in_memory);
     }
 
+    /// About the work that the only part of the file of `image` takes beside what the file adds
+    /// ([`CutAllowance::beside_its_bytes`]).
+    pub(crate) fn work_for(&self, image: &Image) -> u64 {
+        let pixels = image.pixels_to_cut().unwrap_or(0);
+        self.parts.beside_its_bytes(pixels, image.file_len())
+    }
+
+    /// Keeps `work` for the files that one part alone is cut out of ([`CutAllowance::keep`]).
+    pub(crate) fn keep_work(&mut self, work: u64) {
+        self.parts.keep(work);
+    }
+
+    /// Gives what is kept back, before one of those files ([`CutAllowance::give_kept`]).
+    pub(crate) fn give_kept_work(&mut self) {
+        self.parts.give_kept();
+    }
+
     /// Begins the parts of a file ([`CutAllowance::begin_file`]).
     pub(crate) fn begin_file(&mut self, by_byte: usize, parts: usize, whole: bool) -> usize {
         self.parts.begin_file(by_byte, parts, whole)
@@ -5498,6 +5515,58 @@ pub(crate) mod tests {
         assert!(parts[0].is_ok());
         let taken = work + added - allowance.parts.work;
         assert!(60 * taken <= work + 60 * added, "{taken}");
+    }
+
+    #[test]
+    fn the_crops_of_one_picture_leave_work_for_those_with_one_crop() {
+        // Forty parts of a picture, which is cut before the others, as it is the largest.
+        let many: Vec<[u32; 4]> = (1..41).map(|x| [x, 0, 60, 120]).collect();
+        let many = parts_to_cut(&Png::new(120, 120, 2, 8).encode(), &many);
+        let charts = (0..4).map(|kind| {
+            let chart = flat(Png::new(80 + kind, 80, 6, 8));
+            parts_to_cut(&chart.encode(), &[[0, 1, 80, 79]]).remove(0)
+        });
+        let charts: Vec<Image> = charts.collect();
+        let uncut_of = |others: &[Image], work: u64, most_kept: u64| {
+            let images: Vec<&Image> = many.iter().chain(others).collect();
+            let mut doc = document_with(&images);
+            let mut allowance = ImageAllowance::default().with_cutting(work, 1 << 30);
+            allowance.parts.most_kept = most_kept;
+            doc.set_image_allowance(allowance);
+            let uncut = doc.write_naming_uncut(io::sink()).unwrap();
+            let charts = uncut.iter().filter(|uncut| uncut.part.height() == 79);
+            (uncut.len(), charts.count())
+        };
+        let uncut = |work, most_kept| uncut_of(&charts, work, most_kept);
+        let all = 200_000_000;
+        assert_eq!(uncut(all, 0), (0, 0));
+        assert_eq!(uncut(all, u64::MAX), (0, 0));
+        // The many parts take twice this, and leave nothing unless some is kept for the charts.
+        let half = 40_000_000;
+        let (without, of_charts) = uncut(half, 0);
+        assert!(without < 44 && of_charts == 4, "{without} {of_charts}");
+        let (with, of_charts) = uncut(half, half / 2);
+        assert!(with < 40 && of_charts == 0, "{with} {of_charts}");
+        // A little is kept for some of them.
+        let (_, of_charts) = uncut(half, 3_000_000);
+        assert!((1..4).contains(&of_charts), "{of_charts}");
+        // What is kept for charts that are cut before the picture is not kept from it any more.
+        let large = (0..2).map(|kind| {
+            let chart = flat(Png::new(130 + kind, 130, 6, 8));
+            parts_to_cut(&chart.encode(), &[[0, 1, 80, 79]]).remove(0)
+        });
+        let large: Vec<Image> = large.collect();
+        assert_eq!(uncut_of(&large, half, half / 2), uncut_of(&large, half, 0));
+        // That for the charts that come after it still is.
+        let around: Vec<Image> = large.iter().chain(&charts).cloned().collect();
+        let (with, of_charts) = uncut_of(&around, half, half / 2);
+        assert!(with < 40 && of_charts == 0, "{with} {of_charts}");
+        // Nothing is kept for a picture with two crops.
+        let chart = flat(Png::new(80, 80, 6, 8)).encode();
+        let two = parts_to_cut(&chart, &[[0, 1, 80, 79], [1, 1, 79, 79]]);
+        let without = uncut_of(&two, half, 0);
+        assert_eq!(without.1, 2);
+        assert_eq!(uncut_of(&two, half, half / 2), without);
     }
 
     #[test]
