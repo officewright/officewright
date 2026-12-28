@@ -652,7 +652,7 @@ class Control(unittest.TestCase):
         missing = self.row(font="KaiTi", found="SimSun")
         self.assertEqual(self.check(self.row(), missing),
                          ((2, ["S9-2: KaiTi asked for, SimSun in the PDF"]), (1, [])))
-        for asked, group in (("SimHei", "lines14"), ("Georgia", "pages")):
+        for asked, group in (("SimHei", "optional14"), ("Georgia", "pages")):
             self.assertEqual(self.check(self.row(font=asked, group=group, found="Calibri"))[0],
                              (1, [f"S9-1: {asked} asked for, Calibri in the PDF"]))
         # Copies that differ name a font each; a case held out shows none.
@@ -660,6 +660,11 @@ class Control(unittest.TestCase):
         torn["copies_differ"] = {"a": torn.pop("measured"), "b": missing["measured"]}
         self.assertEqual(self.check(torn, self.row(held_out=True, measured="held out"))[0],
                          (1, ["S9-1: KaiTi asked for, SimSun in the PDF"]))
+
+    def test_the_cases_of_a_document_that_was_not_rendered_count_in_neither(self):
+        absent = self.row(font="KaiTi", group="optional15", copies=0)
+        del absent["measured"]
+        self.assertEqual(self.check(self.row(), absent), ((1, []), (1, [])))
 
     def test_a_font_goes_by_the_names_word_writes(self):
         for asked, found, same in (
@@ -1208,13 +1213,15 @@ class Markup(unittest.TestCase):
     def test_family_9(self):
         """Every case is asked for once, and its markup says what its parameters say; a page of
         Georgia is as full as the known height of its lines lets it be, with a line of room."""
-        fonts = ("SimHei", "FangSong", "KaiTi", "Microsoft YaHei", "SimSun")
+        fonts = {"SimHei": "optional", "FangSong": "optional", "KaiTi": "optional",
+                 "Microsoft YaHei": "lines", "SimSun": "lines"}
         han = "永国东高"
         self.assertEqual(len(han.encode("gb2312")), 8)  # characters every Chinese font has
-        expected = {("lines15", font, size, sample) for font in fonts for sample in ("Hxgp", han)
+        expected = {(f"{group}15", font, size, sample) for font, group in fonts.items()
+                    for sample in ("Hxgp", han)
                     for size in (8, 9, 10, 10.5, 11, 12, 14, 18, 24, 36)}
-        expected |= {(f"lines{mode}", font, size, han) for mode in (12, 14) for font in fonts
-                     for size in (11, 12)}
+        expected |= {(f"{group}{mode}", font, size, han) for mode in (12, 14)
+                     for font, group in fonts.items() for size in (11, 12)}
         expected |= {("pages", "Georgia", size, 1)
                      for size in (8, 9, 10, 10.5, 11, 12, 14, 16, 18, 20, 24, 28, 36)}
         expected |= {("pages", "Georgia", size, 2) for size in (10, 11, 12)}
@@ -1257,6 +1264,23 @@ class Markup(unittest.TestCase):
         self.assertEqual((sorted(asked, key=str), len(expected)), (sorted(expected, key=str), 136))
         self.assertEqual([len(texts[n]) for n in (1, 2)], [1, 1])
         self.assertNotEqual(texts[1], texts[2])
+
+    def test_family_9_keeps_the_fonts_of_the_optional_feature_in_documents_of_their_own(self):
+        """A machine without SimHei, FangSong and KaiTi can render every other document."""
+        optional, kinds = {"SimHei", "FangSong", "KaiTi"}, collections.Counter()
+        for name, _, items, options in sweep.documents(9, run.family(9).groups()):
+            package = zipfile.ZipFile(io.BytesIO(
+                sweep.rules.package(sweep.document(name, "test", items, options))))
+            named = {font for part in package.namelist() if part.endswith(".xml")
+                     for e in ET.fromstring(package.read(part)).iter()
+                     for font in (*(e.get(W + slot) for slot in ("ascii", "hAnsi", "eastAsia", "cs")
+                                    if e.tag == f"{W}rFonts"),
+                                  e.get(f"{W}name") if e.tag == f"{W}font" else None)
+                     if font in {*optional, "Microsoft YaHei", "SimSun", "Georgia"}}
+            self.assertTrue(named)
+            self.assertIn(named & optional, (set(), named), name)
+            kinds[bool(named & optional)] += 1
+        self.assertEqual(set(kinds), {True, False})
 
 
 class Measuring(unittest.TestCase):

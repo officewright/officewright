@@ -3,12 +3,15 @@ FangSong, KaiTi and Microsoft YaHei, and the height of Georgia's lines over whol
 
 Windows 10 and 11 always have Microsoft YaHei and SimSun; the other three come with an optional
 feature, the Chinese (Simplified) Supplemental Fonts. Without it Word takes another font for them,
-which shows in the font's name in the PDF, so check compares that name with the one asked for.
+which shows in the font's name in the PDF, so check compares that name with the one asked for. The
+cases of those three stand in groups, and so in documents, of their own (optional15, optional14 and
+optional12): a machine without the feature renders the rest, and the cases of the documents it
+leaves out have no copy in the table.
 
-Group lines15 asks every font of FONTS at the sizes of family 2's group named, twelve lines a
+Group lines15 asks the fonts of FONTS at the sizes of family 2's group named, twelve lines a
 case, once with family 2's sample and once with Han characters; lines14 and lines12 ask the Han
-sample again in those modes. Group pages has a page of one size of Georgia per case, filled with
-paragraphs of one line.
+sample again in those modes. The optional groups ask the same of OPTIONAL. Group pages has a page
+of one size of Georgia per case, filled with paragraphs of one line.
 
 SimSun is the control: its cases with family 2's sample are family 2's own, so they must give its
 lines again (check). Each family draws its held-out cases for itself, so some of them are held
@@ -29,7 +32,8 @@ NUMBER = 9
 TITLE = ("the height of lines in SimHei, FangSong, KaiTi and Microsoft YaHei, and of whole pages "
          "in Georgia")
 CONTROL = "SimSun"
-FONTS = ("SimHei", "FangSong", "KaiTi", "Microsoft YaHei", CONTROL)
+FONTS = ("Microsoft YaHei", CONTROL)
+OPTIONAL = ("SimHei", "FangSong", "KaiTi")
 SIZES = (8, 9, 10, 10.5, 11, 12, 14, 18, 24, 36)
 # Characters of GB 2312, which all five fonts have.
 HAN = "永国东高"
@@ -74,14 +78,17 @@ def page_case(size: float, text: int):
 
 
 def groups() -> list[Group]:
-    both = [line_case(font, size, sample)
-            for font in FONTS for sample in (family2.SAMPLE, HAN) for size in SIZES]
-    old = [line_case(font, size, HAN) for font in FONTS for size in (11, 12)]
+    def lines(name: str, fonts: tuple[str, ...]) -> list[Group]:
+        both = tuple(line_case(font, size, sample)
+                     for font in fonts for sample in (family2.SAMPLE, HAN) for size in SIZES)
+        old = tuple(line_case(font, size, HAN) for font in fonts for size in (11, 12))
+        return [Group(f"{name}15", both, {"mode": 15}), Group(f"{name}14", old, {"mode": 14}),
+                Group(f"{name}12", old, {"mode": 12})]
+
     pages = [page_case(size, 1) for size in PAGE_SIZES] + [page_case(n, 2) for n in (10, 11, 12)]
-    return [Group("lines15", tuple(both), {"mode": 15}),
-            Group("lines14", tuple(old), {"mode": 14}),
-            Group("lines12", tuple(old), {"mode": 12}),
-            Group("pages", tuple(pages), {"mode": 15, "last_section": LETTER})]
+    return [*lines("lines", FONTS),
+            Group("pages", tuple(pages), {"mode": 15, "last_section": LETTER}),
+            *lines("optional", OPTIONAL)]
 
 
 def measure(params: dict, pages: list[Page]) -> dict:
@@ -104,7 +111,8 @@ def is_font(asked: str, found: str) -> bool:
 
 def check(rows: dict, known: dict) -> list[tuple[str, int, list[str]]]:
     """Two checks of the cases shown, each as its name, how many cases it takes and what is wrong
-    with some of them: that Word had the font asked for, in every case whose copies name one, and
+    with some of them: that Word had the font asked for, in every case whose copies name one (none
+    does in the cases of a document that was not rendered, as those of OPTIONAL may be), and
     the control, that SimSun with family 2's sample stands on the lines that family 2's table
     (known) shows for it."""
     before = {row["params"]["size"]: row["measured"] for row in known.values()

@@ -800,6 +800,7 @@
     "tests/corpus/word-rules/E-paragraph-units-normal.docx": "opened",
     "tests/corpus/word-rules/E-paragraph-units-sizes.docx": "opened",
     "tests/corpus/word-rules/E-paragraph-units.docx": "opened",
+    "tests/corpus/word-rules/E-picture-crop-metafile.docx": "opened",
     "tests/corpus/word-rules/E-picture-turned-14.docx": "opened",
     "tests/corpus/word-rules/E-picture-turned-angles.docx": "opened",
     "tests/corpus/word-rules/E-picture-turned.docx": "opened",
@@ -1075,9 +1076,9 @@
     },
     "tests/corpus/business/form-ec-state-aid-notification-de.docx": {
       "line_agreement": 0.9919,
-      "page_break_agreement": 0.9474,
-      "ssim_mean": 0.9304,
-      "ssim_min": 0.6728,
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.9448,
+      "ssim_min": 0.8094,
       "text_score": 0.9912
     },
     "tests/corpus/business/form-ec-state-aid-notification-el.docx": {
@@ -1967,11 +1968,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-cut-lines-14.docx": {
-      "line_agreement": 0.8333,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9782,
-      "ssim_min": 0.9692,
-      "text_score": 0.8015
+      "ssim_mean": 0.9937,
+      "ssim_min": 0.9906,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-cut-lines.docx": {
       "line_agreement": 1.0,
@@ -2016,10 +2017,10 @@
     },
     "tests/corpus/word-rules/E-footnote-no-room-14.docx": {
       "line_agreement": 1.0,
-      "page_break_agreement": 0.7778,
-      "ssim_mean": 0.9946,
-      "ssim_min": 0.9816,
-      "text_score": 0.85
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.9983,
+      "ssim_min": 0.9958,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-no-room-after-note.docx": {
       "line_agreement": 1.0,
