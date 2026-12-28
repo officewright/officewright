@@ -1444,7 +1444,7 @@ pub fn paginate(
 ///   `max_pages` is an error only when its lines, counted paragraph by paragraph and for a
 ///   table as the most pieces it may be cut into, could not take that many;
 /// - every paragraph has a line, and every line is on exactly one page, in reading order,
-///   a table's lines being the pieces it is put on pages in;
+///   a table's lines being the pieces it is put on pages in, none for one that floats;
 /// - lines are inside the body of their page, but for a single line that nothing could
 ///   move further, at the top of its page or below its table's header rows repeated
 ///   there, and for the room multiple line spacing adds below the text of the last line
@@ -1529,7 +1529,11 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
             flow.len()
         ));
     }
-    if let Some(index) = laid.lines.iter().position(|&count| count == 0) {
+    let without = laid.lines.iter().zip(&flow);
+    if let Some(index) = without
+        .map(|(&count, flowed)| count == 0 && !flowed.floats)
+        .position(|empty| empty)
+    {
         return Err(format!("paragraph {index} has no line"));
     }
     let total: usize = laid.lines.iter().sum();
@@ -1599,9 +1603,9 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
             }
             let starts_section = fragment.lines.start == 0
                 && flowed.section > 0
-                && fragment
-                    .paragraph
-                    .checked_sub(1)
+                && (0..fragment.paragraph)
+                    .rev()
+                    .find(|&before| laid.lines.get(before).is_none_or(|&count| count > 0))
                     .and_then(|before| flow.get(before))
                     .is_none_or(|before| before.section != flowed.section);
             let continuous = sections

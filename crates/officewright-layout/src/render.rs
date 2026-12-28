@@ -2049,6 +2049,7 @@ mod tests {
             width: Pt(0.5),
             style,
             color: Color::BLACK,
+            of_text: false,
         }
     }
 
@@ -3603,6 +3604,7 @@ mod tests {
             width: Pt(0.5),
             style: LineStyle::Solid,
             color: Color::BLACK,
+            of_text: false,
         };
         let off = LineItem {
             from: Point {
@@ -3719,6 +3721,8 @@ mod tests {
             frame_items: 0,
             floats: Vec::new(),
             exclusions: Vec::new(),
+            tables: Vec::new(),
+            frame_tables: Vec::new(),
             items: vec![DisplayItem::Rect {
                 at: Point {
                     x: Pt(0.0),

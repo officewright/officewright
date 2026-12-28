@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 149] = [
+pub const MESSAGES: [(&str, Option<&str>); 152] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -126,6 +126,15 @@ pub const MESSAGES: [(&str, Option<&str>); 149] = [
         None,
     ),
     ("tables do not wrap around floating objects", None),
+    (
+        "the text of footnotes does not wrap around the floating objects",
+        None,
+    ),
+    (
+        "the continuation separator and notice of endnotes do not go around",
+        None,
+    ),
+    ("floating tables that may not overlap others", None),
     ("a line beside a floating object whose room changes", None),
     ("go around a floating object it positions from a line", None),
     ("a line does not go around a floating object it holds", None),
@@ -396,6 +405,21 @@ mod tests {
             (
                 "tables do not wrap around floating objects yet: a table that reaches one runs \
                  over or under it",
+                Class::NotRequired,
+            ),
+            (
+                "the text of footnotes does not wrap around the floating objects and tables of \
+                 the body yet: it runs over or under them",
+                Class::NotRequired,
+            ),
+            (
+                "the continuation separator and notice of endnotes do not go around floating \
+                 objects and tables yet: they run over or under them",
+                Class::NotRequired,
+            ),
+            (
+                "floating tables that may not overlap others are not moved apart yet \
+                 (w:tblOverlap): they run over each other where their places meet",
                 Class::NotRequired,
             ),
             (

@@ -165,7 +165,7 @@ impl<'d> NoteLayout<'d> {
                     .sum();
                 top + above
             }
-            Some((_, FramePart::Table(..), top)) => *top,
+            Some((_, FramePart::Table(..) | FramePart::Floating(..), top)) => *top,
             None => self.height,
         }
     }
@@ -274,7 +274,7 @@ impl<'d> NoteLayout<'d> {
             let first = if index == from.part { from.line } else { 0 };
             let last = index + 1 == count;
             match laid {
-                FramePart::Table(drawn, _) => {
+                FramePart::Table(drawn, _) | FramePart::Floating(drawn, _) => {
                     if top + drawn.height.0 - start > room + EPSILON {
                         return At {
                             part: index,
@@ -1495,7 +1495,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         };
         let mut parts: Vec<(Flowed<'d>, FramePart, f64)> = Vec::new();
         let mut height = 0.0;
-        for part in flowed {
+        for mut part in flowed {
+            // Word reads no position of a table in a note (MS-OI29500 §17.4.57(b)).
+            part.floats = false;
             if let Some((above, ..)) = parts.last() {
                 height += stack_space(self.document, Some(above), &part);
             }
@@ -1552,6 +1554,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             NotePosition::BeneathText => text_bottom(false).min(at_bottom),
             _ => at_bottom,
         };
+        let texts = notes.notes.iter().filter(|placed| !placed.is_empty());
+        let reach = texts.fold(None, |reach: Option<(NoteId, f64, f64)>, placed| {
+            let (from, to) = (top + placed.top, top + placed.bottom);
+            Some(match reach {
+                Some((note, above, below)) => (note, above.min(from), below.max(to)),
+                None => (placed.note, from, to),
+            })
+        });
+        if let Some((note, above, below)) = reach {
+            self.report_note_over_floats(page, note, (above, below));
+            self.report_over_frame_tables(page, (above, below));
+        }
         let setup = section.map_or_else(PageSetup::default, |section| *section.page());
         let page_box = page_box(&setup, page.number);
         let x = page.body.left;
@@ -1731,13 +1745,29 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         (at.y.0, page.height),
                     );
                 }
-                (FramePart::Table(drawn, _), _) => {
+                (FramePart::Table(drawn, _) | FramePart::Floating(drawn, _), _) => {
                     let mut table = drawn.items.clone();
                     tables::shift(&mut table, at.x.0, at.y.0);
                     items.extend(table);
                 }
                 (FramePart::Paragraph(..), Content::Table(..)) => {}
             }
+        }
+    }
+
+    /// Reports, once, that the footnotes of `page`, the first of them `note`, whose text goes
+    /// from `top` to `bottom`, run over a floating object or table of its body that text
+    /// wraps around.
+    fn report_note_over_floats(&mut self, page: &Page, note: NoteId, (top, bottom): (f64, f64)) {
+        let mut around = page.exclusions.iter();
+        if around.any(|exclusion| exclusion.meets(top, bottom)) {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &note_location(note),
+                "the text of footnotes does not wrap around the floating objects and tables of \
+                 the body yet: it runs over or under them"
+                    .to_owned(),
+            );
         }
     }
 
