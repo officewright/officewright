@@ -99,7 +99,7 @@ pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
     // Word fills a box from its left to its right and from its top to its bottom, as the
     // record gives them (its reference of E-barcode-pictures).
     let mut player = Player {
-        dc: Dc::new(limits, header.frame, 1.0, false),
+        dc: Dc::new(limits, header.frame, 1.0, false).with_shape(header.per_millimetre),
         objects: BTreeMap::new(),
         device: header.device,
         per_millimetre: header.per_millimetre,

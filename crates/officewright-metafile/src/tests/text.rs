@@ -106,15 +106,28 @@ fn a_font_is_as_high_as_its_em_or_its_line() {
     assert_eq!(at(0, 0), ["text \"Ab\" line 16 at 3,4 [5 6]"]);
 }
 
-#[test]
-fn the_page_stretches_a_font_and_its_distances_alike() {
-    let on = |viewport, escapement| {
-        draw(&all(&[
+/// The text "Ab" of a graphics mode at 3, 4, 10 units high and its characters 5 and 6 units
+/// wide, on a page of `viewport` for 100 units, on a device of 10 and `down` units a millimetre.
+fn on_page(mode: i32, viewport: [i32; 2], escapement: i32, down: i32) -> Vec<String> {
+    let mut file = emf(
+        (0, 0),
+        (100, 100),
+        &all(&[
+            &[(18, i32s(&[1]))],
             &page([100, 100], viewport),
             &plain(-10, 4, escapement),
-            &[text([3, 4], "Ab", &[5, 6])],
-        ]))
-    };
+            &[text_in(mode, [3, 4], "Ab", 0, &[5, 6])],
+        ]),
+    );
+    // The height of the device, 200 mm.
+    file[76..80].copy_from_slice(&(200 * down).to_le_bytes());
+    let picture = Metafile::from_bytes(&file, &Limits::default()).expect("a picture");
+    steps(&picture)
+}
+
+#[test]
+fn the_page_stretches_a_font_of_the_advanced_mode_with_its_distances() {
+    let on = |viewport, escapement| on_page(2, viewport, escapement, 10);
     assert_eq!(
         on([200, 300], 0),
         ["text \"Ab\" em 30 at 6,12 [10 12] average 8 stretch 0.667"]
@@ -134,13 +147,66 @@ fn the_page_stretches_a_font_and_its_distances_alike() {
         on([200, -300], 900),
         ["text \"Ab\" em 20 at 6,-12 [15 18] average 12 stretch 1.5 angle 90"]
     );
-    // A font without a height stays as high as it is.
+}
+
+#[test]
+fn the_page_leaves_the_letters_of_the_compatible_mode_their_shapes() {
+    let on = |viewport, escapement| on_page(1, viewport, escapement, 10);
+    // As high as the scale down the page makes them, however they are turned.
+    assert_eq!(
+        on([200, 300], 0),
+        ["text \"Ab\" em 30 at 6,12 [10 12] average 8"]
+    );
+    assert_eq!(
+        on([200, 300], 900),
+        ["text \"Ab\" em 30 at 6,12 [15 18] average 12 angle 90"]
+    );
+    assert_eq!(
+        on([200, -300], 0),
+        ["text \"Ab\" em 30 at 6,-12 [10 12] average 8"]
+    );
+    assert_eq!(
+        on([200, -300], 900),
+        ["text \"Ab\" em 30 at 6,-12 [15 18] average 12 angle 90"]
+    );
+}
+
+#[test]
+fn a_page_that_makes_up_for_the_shape_of_the_pixels_stretches_the_letters_too() {
+    let on = |viewport, down| on_page(1, viewport, 0, down);
+    let drawn = |stretch: &str| {
+        [format!(
+            "text \"Ab\" em 30 at 6,12 [10 12] average 8{stretch}"
+        )]
+    };
+    // As much as the page stretches the distances, and no more than the pixels are.
+    assert_eq!(on([200, 300], 15), drawn(" stretch 0.667"));
+    assert_eq!(on([200, 300], 20), drawn(" stretch 0.667"));
+    assert_eq!(on([200, 300], 12), drawn(" stretch 0.833"));
+    // Not for pixels of the other shape, nor where the page leaves them as they are.
+    assert_eq!(on([200, 300], 5), drawn(""));
+    let even = ["text \"Ab\" em 30 at 9,12 [15 18] average 12"];
+    assert_eq!(on([300, 300], 15), even);
+    assert_eq!(on([300, 300], 5), even);
+    // Pixels lower than wide.
+    let wide = |stretch: &str| {
+        [format!(
+            "text \"Ab\" em 20 at 9,8 [15 18] average 12{stretch}"
+        )]
+    };
+    assert_eq!(on([300, 200], 5), wide(" stretch 1.5"));
+    assert_eq!(on([300, 200], 8), wide(" stretch 1.25"));
+    assert_eq!(on([300, 200], 15), wide(""));
+}
+
+#[test]
+fn a_font_without_a_height_stays_as_high_as_it_is() {
     let left = draw(&all(&[
         &page([100, 100], [200, 300]),
         &plain(0, 0, 0),
         &[text([0, 0], "A", &[])],
     ]));
-    assert_eq!(left, ["text \"A\" line 16 at 0,0 stretch 0.667"]);
+    assert_eq!(left, ["text \"A\" line 16 at 0,0"]);
 }
 
 #[test]
@@ -166,8 +232,12 @@ fn the_world_turns_texts_of_the_advanced_mode_alone() {
         on(2, quarter),
         drawn("text \"Ab\" em 10 at 46,3 [5 6] angle -90")
     );
-    // The other mode takes the place and the scale, but not the turn.
-    assert_eq!(on(1, larger), on(2, larger));
+    // The other mode takes the place and the scale, but not the turn, and the letters keep
+    // their shapes.
+    assert_eq!(on(1, larger), drawn("text \"Ab\" em 30 at 6,12 [10 12]"));
+    // Nothing of one without a width.
+    let flat = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    assert_eq!(on(1, flat).0, [""; 0]);
     assert_eq!(on(1, quarter), drawn("text \"Ab\" em 10 at 46,3 [5 6]"));
     // A text in a mirror is not drawn, nor one of no height.
     let named = (Vec::new(), vec!["some text".to_owned()]);
@@ -259,8 +329,8 @@ fn texts_at_the_current_position_move_it() {
     assert_eq!(
         draw(&all(&[&page, &plain(-10, 0, 900), &start, &two])),
         [
-            "text \"Ab\" em 20 at 100,-180 [15 18] stretch 1.5 angle 90",
-            "text \"C\" em 20 at 100,-213 [12] stretch 1.5 angle 90"
+            "text \"Ab\" em 30 at 100,-180 [15 18] angle 90",
+            "text \"C\" em 30 at 100,-213 [12] angle 90"
         ]
     );
 }
