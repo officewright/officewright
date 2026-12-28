@@ -9015,18 +9015,6 @@ class BatchFourteenParagraphs(BatchFourteen):
         self.assertEqual(found, [(-240, "auto"), (-480, "auto"), (-480, "exact"),
                                  (-480, "atLeast")])
 
-    def test_outline_level_cases_have_the_levels_their_labels_name(self):
-        name = "E-value-outline-level"
-        found = []
-        for n, p in enumerate(self.case_paragraphs(name), 1):
-            value = int(self.val(p, f"{W}pPr/{W}outlineLvl"))
-            self.assertEqual(self.texts(p), f"Case {n:02d}: w:outlineLvl {value}")
-            self.assertEqual(len(p.find(f"{W}pPr")), 1)
-            found.append(value)
-        self.assertEqual(found, [0, -3, -2, 25, 9])
-        outside = [v for v in found if not 0 <= v <= 9]
-        self.assertEqual(outside, [-3, -2, 25], self.docs[name].purpose)
-
     def test_negative_hanging_cases_have_the_indents_their_labels_name(self):
         name = "E-value-hanging-negative"
         expected = {"left 72 pt, w:hanging -18 pt": {"left": "1440", "hanging": "-360"},
@@ -9408,79 +9396,7 @@ class BatchFourteenStyles(BatchFourteen):
         self.assertIn('w:type "unknown"', self.texts(cases[0]))
 
 
-class BatchFourteenSectionsAndWhitespace(BatchFourteen):
-    def test_sectpr_in_cell_has_the_page_sizes_its_labels_name(self):
-        name = "E-sectpr-in-cell"
-        body = self.body(name)
-        (table,) = body.iter(f"{W}tbl")
-        (inner,) = table.iter(f"{W}sectPr")
-        size = inner.find(f"{W}pgSz")
-        width, height = int(size.get(f"{W}w")) / 20, int(size.get(f"{W}h")) / 20
-        self.assertEqual((width, height), (792, 612), "Letter in landscape")
-        first_cell = table.find(f"{W}tr/{W}tc/{W}p")
-        self.assertIs(first_cell.find(f"{W}pPr/{W}sectPr"), inner)
-        self.assertIn("792 x 612 pt", self.texts(first_cell))
-        last = body.find(f"{W}sectPr").find(f"{W}pgSz")
-        self.assertEqual((int(last.get(f"{W}w")), int(last.get(f"{W}h"))), (11906, 16838))
-        self.assertEqual(len(list(body.iter(f"{W}sectPr"))), 2, "no other section break")
-        self.assertIn("(792 x 612 pt); the last section is A4 portrait",
-                      self.texts(body.find(f"{W}p")))
-
-    def positions(self, name):
-        """Per case: its label, and (relativeFrom, kind, text) across and down."""
-        found = []
-        for p in self.body(name).findall(f"{W}p"):
-            anchor = p.find(f".//{WP}anchor")
-            if anchor is None:
-                continue
-            self.assertEqual(int(anchor.find(f"{WP}extent").get("cx")) / 12700, 72)
-            self.assertEqual(int(anchor.find(f"{WP}extent").get("cy")) / 12700, 72)
-            places = []
-            for axis in ("positionH", "positionV"):
-                position = anchor.find(f"{WP}{axis}")
-                (child,) = position
-                places.append((position.get("relativeFrom"), child.tag.replace(WP, ""),
-                               child.text))
-            found.append((self.texts(p), p, places))
-        return found
-
-    def test_pos_offset_cases_have_the_whitespace_their_labels_name(self):
-        name = "E-whitespace-pos-offset"
-        cases = self.positions(name)
-        self.assertEqual(len(cases), 2)
-        for n, (label, p, places) in enumerate(cases, 1):
-            self.assertTrue(label.startswith(f"Case {n:02d}: "), label)
-            self.assertEqual(p.find(f"{W}pPr/{W}pageBreakBefore") is not None, n == 2)
-            values = []
-            for relative, kind, value in places:
-                self.assertEqual((relative, kind), ("page", "posOffset"))
-                if n == 1:
-                    self.assertEqual(value[0], "\n", "a line feed before the number")
-                    self.assertTrue(value[1:].isdigit())
-                else:
-                    self.assertTrue(value.isdigit())
-                values.append(int(value) / 12700)
-            self.assertEqual(values, [144, 216])
-        self.assertIn("144 pt from the page's left edge and 216 pt from its top", cases[0][0])
-
-    def test_align_cases_have_the_whitespace_their_labels_name(self):
-        name = "E-whitespace-align"
-        cases = self.positions(name)
-        expected = [
-            [("margin", "align", "\ncenter\n"), ("page", "posOffset", str(216 * 12700))],
-            [("page", "posOffset", str(144 * 12700)), ("margin", "align", "\nbottom\n")],
-            [("margin", "align", "center"), ("margin", "align", "bottom")],
-        ]
-        self.assertEqual([places for _, _, places in cases], expected)
-        for n, (label, p, _) in enumerate(cases, 1):
-            self.assertTrue(label.startswith(f"Case {n:02d}: "), label)
-            self.assertEqual(p.find(f"{W}pPr/{W}pageBreakBefore") is not None, n > 1)
-        self.assertIn("a line feed before and after center", cases[0][0])
-        self.assertIn("216 pt from the page's top", cases[0][0])
-        self.assertIn("a line feed before and after bottom", cases[1][0])
-        self.assertIn("144 pt from the page's left edge", cases[1][0])
-        self.assertIn("no whitespace in wp:align", cases[2][0])
-
+class BatchFourteenWhitespace(BatchFourteen):
     def test_compat_values_have_a_space_around_them(self):
         name = "E-whitespace-compat"
         values = self.compat_values(name)
@@ -9680,6 +9596,9 @@ class BatchFourteenIsolation(BatchFourteen):
         return found
 
     def test_markup_word_may_refuse_stays_in_its_own_document(self):
+        # Word does not open a document with a section break in a table cell (#33), with
+        # outline levels of -3, -2 and 25 (#41) or with line feeds around the text of
+        # wp:posOffset or wp:align (#243), so no document has any of these.
         expected = {
             "E-color-hash": {"hash colour"},
             "E-value-theme-tint-short": {"short tint"},
@@ -9687,15 +9606,11 @@ class BatchFourteenIsolation(BatchFourteen):
             "E-value-hanging-negative": {"negative hanging"},
             "E-value-spacing-minus-one": {"negative spacing"},
             "E-value-line-negative": {"negative line"},
-            "E-value-outline-level": {"outline level"},
             "E-value-ilvl-high": {"high level"},
             "E-list-long-template": {"long template"},
             "E-list-long-template-600": {"long template"},
             "E-list-template-controls": {"template control"},
-            "E-whitespace-pos-offset": {"whitespace posOffset"},
-            "E-whitespace-align": {"whitespace align"},
             "E-whitespace-compat": {"whitespace compatSetting"},
-            "E-sectpr-in-cell": {"section in a cell"},
             "E-style-id-missing": {"style without id"},
             "E-style-id-repeated": {"repeated style id"},
             "E-style-type-unknown": {"unknown style type"},
