@@ -101,13 +101,15 @@ pub(crate) struct Around<'a> {
     pub(crate) estimate: f64,
 }
 
-/// What a line laid out before was fitted in, which gives it the same text again.
+/// A line as laid out before, which stays as it is (`Around::kept`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Kept {
     /// The room above it (`Line::above`).
     pub(crate) above: Pt,
     /// The parts of the column it had (`Line::parts`).
     pub(crate) rooms: Vec<(Pt, Pt)>,
+    /// The objects it met past its end (`Line::objects`).
+    pub(crate) objects: Vec<(Pt, Pt)>,
     /// The width of the column it was laid out for (`Line::column`).
     pub(crate) column: Pt,
 }

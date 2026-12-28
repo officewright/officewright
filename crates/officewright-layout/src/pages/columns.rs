@@ -23,10 +23,11 @@ use crate::display::{DisplayItem, LineItem, LineStyle, PageBox, Point};
 use crate::error::Result;
 use crate::ir::{CompatFlag, Document, MAX_COLUMNS, Paragraph, Section, WORD_MAX_LENGTH};
 use crate::itemize::FieldValues;
+use crate::lines::Line;
 use crate::lists::Label;
 use crate::paragraph::{self, ParagraphLayout};
 use crate::report::{Location, ReportKind, Step};
-use crate::wrap::{Around, Exclusion, Kept};
+use crate::wrap::{Around, Exclusion};
 
 /// How often the text of the body may be laid out again in all, besides
 /// [`MAX_COLUMN_LAID`], where paragraphs go on to columns of another width: a paragraph is
@@ -154,7 +155,7 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
         }
         self.column_budget -= cost;
         let around = Around {
-            kept: kept_lines(layout, first),
+            kept: layout.lines.iter().take(first).map(Line::kept).collect(),
             exclusions: &[],
             origin: (body.left.0, self.cursor),
             estimate: layout.lines.get(first).map_or(0.0, |line| line.height.0),
@@ -307,19 +308,4 @@ pub(crate) fn narrowest_column(section: &Section) -> Pt {
 /// Whether `exclusion` reaches between `left` and `right` across the page.
 pub(super) fn reaches_into(exclusion: &Exclusion, (left, right): (f64, f64)) -> bool {
     exclusion.right > left + EPSILON && exclusion.left < right - EPSILON
-}
-
-/// The lines of `layout` before line `first`, as they are kept when those after are laid
-/// out again.
-pub(super) fn kept_lines(layout: &ParagraphLayout, first: usize) -> Vec<Kept> {
-    layout
-        .lines
-        .iter()
-        .take(first)
-        .map(|line| Kept {
-            above: line.above,
-            rooms: line.rooms(),
-            column: line.column,
-        })
-        .collect()
 }

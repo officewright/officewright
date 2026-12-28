@@ -76,7 +76,8 @@ use officewright_core::Pt;
 use super::columns::{MAX_COLUMN_LAID, NOTE_LAID_SHARE};
 use super::{
     Area, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, last_page_field,
-    layout_cost, page_box, report_list_formats, space_laid_above, stack_space, trailing_space,
+    layout_cost, page_box, report_glyphs_past_edge, report_list_formats, space_laid_above,
+    stack_space, trailing_space,
 };
 use crate::display::{DisplayItem, Float, PageBox, Painting, Point};
 use crate::error::Result;
@@ -1656,9 +1657,27 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         bar_reach: (0.0, 0.0),
                     };
                     let lines = first..last;
-                    painting.paint_shading(lines.clone(), at, (None, None), items);
-                    painting.paint_with_space_before(lines, at, space, items);
+                    let above = index
+                        .checked_sub(1)
+                        .filter(|_| first == 0 && index > from.part)
+                        .and_then(|at| note.parts.get(at))
+                        .and_then(|(above, laid_above, above_top)| {
+                            let gap = part_top - above_top - laid_above.height();
+                            Some((above.paragraph()?.props(), gap))
+                        });
+                    let gap = painting.paint_shading(lines.clone(), at, (None, None), above, items);
+                    if let Some(gap) = gap {
+                        gap.lay(items);
+                    }
+                    painting.paint_with_space_before(lines.clone(), at, space, items);
                     floats.extend(painting.floats);
+                    let drawn = layout.lines.get(lines).unwrap_or(&[]);
+                    report_glyphs_past_edge(
+                        self.fonts,
+                        &part.location,
+                        drawn,
+                        (at.y.0, page.height),
+                    );
                 }
                 (FramePart::Table(drawn, _), _) => {
                     let mut table = drawn.items.clone();
