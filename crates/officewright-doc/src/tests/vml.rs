@@ -70,6 +70,26 @@ fn vml_drawings(document: &Document) -> Vec<VmlDrawing<'_>> {
 }
 
 #[test]
+fn reads_a_vml_crop_that_cuts_nothing_off_as_none() {
+    let crop = |data: &str| {
+        let picture = vml_picture("rIdPng", "width:144pt;height:72pt", "", data, "");
+        let document = with_images(&format!("<w:p>{picture}</w:p>"));
+        vml_drawings(&document)[0].picture().unwrap().crop()
+    };
+    for nothing in [
+        "",
+        r#"cropleft="0""#,
+        r#"cropleft="0f" croptop="0" cropright="0f" cropbottom="0""#,
+    ] {
+        assert_eq!(crop(nothing), None, "{nothing}");
+    }
+    for side in ["cropleft", "croptop", "cropright", "cropbottom"] {
+        let one = format!(r#"{side}="1f""#);
+        assert!(crop(&one).is_some(), "{one}");
+    }
+}
+
+#[test]
 fn reads_vml_pictures_in_the_line_and_floating() {
     let body = format!(
         "<w:p>{}{}{}</w:p>",

@@ -34,6 +34,9 @@ use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS, MAX_PAGE_OUTLINE_POINTS};
 mod columns;
 #[cfg(test)]
 mod columns_tests;
+mod endnotes;
+#[cfg(test)]
+mod endnotes_tests;
 mod footnotes;
 #[cfg(test)]
 mod wrap_tests;
@@ -42,6 +45,7 @@ mod wrap_tests;
 pub(crate) use columns::narrowest_column;
 use columns::{COLUMN_LAID_SHARE, MAX_COLUMN_LAID, NOTE_LAID_SHARE, reaches_into, separators};
 pub(crate) use columns::{column_body, laid_columns};
+use endnotes::{Endnote, Endnotes};
 use footnotes::{AreaNotes, NoteLayouts, Specials, Waiting};
 
 /// Lengths closer than this are equal, so that lines that reach the bottom of the body
@@ -84,6 +88,12 @@ pub(crate) struct Page {
     pub(crate) blank: bool,
     /// Whether a column break ended one of its columns.
     pub(crate) column_broken: bool,
+    /// The top of its footer, or of a floating object of the footer that starts higher and
+    /// ends below the body; the bottom edge of the page where it has no footer.
+    pub(crate) footer_top: Pt,
+    /// The room that the continuation separator of endnotes takes at the top of its body, if
+    /// it is there.
+    pub(crate) under_separator: Option<Pt>,
 }
 
 /// The area of a page the body text flows in, in points from the page's top left
@@ -160,6 +170,8 @@ pub(crate) struct Flowed<'a> {
     pub(crate) section: usize,
     pub(crate) content: Content<'a>,
     pub(crate) location: Location,
+    /// What of the endnotes it is, none for the body's text.
+    pub(crate) endnote: Option<Endnote>,
 }
 
 impl<'a> Flowed<'a> {
@@ -170,15 +182,29 @@ impl<'a> Flowed<'a> {
             Content::Table(..) => None,
         }
     }
+
+    /// Whether it is kept with what follows it: where its paragraph asks for it, and the
+    /// separator of endnotes with their first lines (a hypothesis, see `endnotes`).
+    fn keeps_next(&self) -> bool {
+        self.endnote == Some(Endnote::Separator)
+            || self
+                .paragraph()
+                .is_some_and(|paragraph| paragraph.props().keep_next())
+    }
 }
 
 /// The paragraphs and tables of the body of every section of `document`, in reading
-/// order.
-pub(crate) fn flow<'a>(document: &'a Document, fonts: &mut Fonts<'_>) -> Result<Vec<Flowed<'a>>> {
+/// order, and the endnotes after those of their section or of the document; and what the
+/// separators of endnotes took of [`footnotes::MAX_SEPARATORS`].
+pub(crate) fn flow<'a>(
+    document: &'a Document,
+    fonts: &mut Fonts<'_>,
+) -> Result<(Vec<Flowed<'a>>, usize)> {
     let mut out = Vec::new();
     let mut location = Location::default();
     // The lists of the body count on from section to section.
     let mut counters = Counters::default();
+    let mut endnotes = Endnotes::default();
     location.push(Step::Field("sections"));
     for (index, section) in document.sections().iter().enumerate() {
         location.push(Step::Index(index));
@@ -193,9 +219,12 @@ pub(crate) fn flow<'a>(document: &'a Document, fonts: &mut Fonts<'_>) -> Result<
         walk.blocks(section.blocks())?;
         location.pop();
         location.pop();
+        endnotes.end_section(document, index, &mut out, fonts)?;
     }
+    let last = document.sections().len().saturating_sub(1);
+    endnotes.put(document, last, &mut out, fonts)?;
     report_list_formats(&counters, fonts);
-    Ok(out)
+    Ok((out, endnotes.spent))
 }
 
 /// A walk over the blocks of a section for [`flow`].
@@ -264,6 +293,7 @@ impl<'a> Walk<'a, '_> {
                 section: self.section,
                 content,
                 location: self.location.clone(),
+                endnote: None,
             });
             self.location.pop();
         }
@@ -478,7 +508,7 @@ fn paginate_wrapping<S: PageSink>(
     ),
     mut sink: impl FnMut() -> S,
 ) -> Result<Laid<S>> {
-    let flow = flow(document, fonts)?;
+    let (flow, spent) = flow(document, fonts)?;
     let mut notes = Arc::new(NoteNumbers::new(document));
     // `NUMPAGES` and `SECTIONPAGES` depend on the layout they are part of: each pass lays
     // out with the counts the one before found, until they agree.
@@ -554,11 +584,13 @@ fn paginate_wrapping<S: PageSink>(
             frame_laid_budget: max_frame_laid,
             totals: totals.clone(),
             notes: Arc::clone(&notes),
+            endnote: None,
+            notice: None,
             frames: HashMap::new(),
             footnotes: Vec::new(),
             placed: HashSet::new(),
             note_layouts: HashMap::new(),
-            specials: Specials::new(document),
+            specials: Specials::new(document, spent),
             pending: Vec::new(),
             noted: Vec::new(),
         };
@@ -597,8 +629,8 @@ fn paginate_wrapping<S: PageSink>(
                 pager.fonts.report_once(
                     ReportKind::FeatureUnsupported,
                     &Location::default(),
-                    "notes that start their numbers again on each page but that no page lays \
-                     out are numbered through their section"
+                    "notes that start their numbers again on each page are numbered through \
+                     their section where they are endnotes or no page lays them out"
                         .to_owned(),
                 );
             }
@@ -1176,6 +1208,13 @@ struct Pager<'d, 'f, 'b, S> {
     totals: Totals,
     /// The numbers of the notes, which the references show.
     notes: Arc<NoteNumbers>,
+    /// What of the endnotes the paragraph or table of the flow being placed is, which shows
+    /// the number of its note and may go on to the next page under their continuation
+    /// separator.
+    endnote: Option<Endnote>,
+    /// The room kept at the bottom of the current page for the continuation notice of its
+    /// endnotes, with where in the flow those notes start.
+    notice: Option<(usize, f64)>,
     /// The last layout of each header and footer, by section, side and kind: kept while
     /// its `PAGE` fields show the same, and for its paragraphs without fields after.
     frames: HashMap<FrameKey, Rc<Frame<'d>>>,
@@ -1235,6 +1274,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // as in Word 2013 and later, which keeps the paragraph mark on the page of the break.
         let mut pending_break: Option<Break> = None;
         while let Some(flowed) = flow.get(index) {
+            self.endnote = flowed.endnote;
             // From the last column of a section, a column break makes a new page: of the
             // section that starts after it, if one does.
             if pending_break == Some(Break::Area) && self.in_last_column() {
@@ -1394,7 +1434,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // here later, unless it starts at the top of a page, from where a chain does not
             // move: its first page stays until then.
             let page_field = has_page_field(paragraph);
-            let starts_chain = props.keep_next() && !checkpoint.at_top;
+            let starts_chain = flowed.keeps_next() && !checkpoint.at_top;
             if page_field || starts_chain {
                 self.keep_from = self.keep_from.min(checkpoint.pages.saturating_sub(1));
             }
@@ -1556,7 +1596,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             }
             chain = match chain {
-                _ if !props.keep_next() => None,
+                _ if !flowed.keeps_next() => None,
                 // Its last lines, kept with the next paragraph, start a page after the
                 // break inside it: the chain starts there, at the top of a page, and
                 // moving it would only take the lines before the break along.
@@ -1663,6 +1703,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             pending_break = ends_with_break;
             index += 1;
         }
+        self.endnote = None;
         // Sections after the last paragraph, with none of their own.
         if pending_break == Some(Break::Area) && self.in_last_column() {
             pending_break = Some(Break::Page);
@@ -1798,7 +1839,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// area. Returns the paragraph's last area.
     fn move_kept_lines(
         &mut self,
-        flow: &[Flowed<'_>],
+        flow: &[Flowed<'d>],
         kept: KeptLines,
         (layout, laid_for): (&mut ParagraphLayout, u32),
     ) -> Result<Place> {
@@ -1823,7 +1864,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// which the next paragraph starts on a new page or in the next area.
     fn place(
         &mut self,
-        flow: &[Flowed<'_>],
+        flow: &[Flowed<'d>],
         index: usize,
         (layout, laid_for): (&mut ParagraphLayout, u32),
         keeps_space: bool,
@@ -1837,6 +1878,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         else {
             return Ok((self.here(), None));
         };
+        self.endnote = flowed.endnote;
         let props = paragraph.props();
         let keep_lines = props.keep_lines();
         let widow_control = props.widow_control();
@@ -1901,6 +1943,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             } else if keeps_space && index == 0 {
                 paragraph::first_space_before(self.document, props).0
+            } else if let Some(space) = self.space_under_continuation(flowed) {
+                space
             } else if keeps_space {
                 let above = index.checked_sub(1).and_then(|i| flow.get(i));
                 let above = above.and_then(Flowed::paragraph).map(Paragraph::props);
@@ -1912,6 +1956,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             if layout.lines.len() <= first {
                 return Ok((first_place.unwrap_or(here), None));
             }
+            self.keep_notice_room(flow, index, Some((&layout.lines, first)), gap)?;
             // On an empty page, the space above never pushes the first line off the body:
             // it shrinks to the room the line leaves. Ours, not Word's.
             let bottom = self.text_bottom()?;
@@ -1957,7 +2002,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // before, which may take more room than the page gives them laid out again: where
             // those laid out again for it hold an object left out so, the rounds start over
             // with no object left out, once.
-            let mut guess = beyond(layout, first, top, self.body()?.bottom.0);
+            let mut guess = beyond(layout, first, top, self.body_bottom()?);
             let mut limit = guess;
             // The item from which the objects are left out because going around them would
             // take the page's first line past its bottom edge, if any.
@@ -2229,6 +2274,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // the page, up to a page or column break, and the first that cannot, which a gap or
         // a room from where it was laid out before may keep off the page only until it is
         // laid out again for it. The lines after it are measured where they go.
+        let bottom = self.bottom_of(page);
         let mut y = top;
         let mut stale = false;
         let mut meets = false;
@@ -2236,7 +2282,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             count_walked();
             stale |= line.above.0 != 0.0 || !line.parts.is_empty() || !line.objects.is_empty();
             let line_top = y + line.above.0;
-            if line_top >= body.bottom.0 - EPSILON && y > top {
+            if line_top >= bottom - EPSILON && y > top {
                 break;
             }
             meets |= exclusions
@@ -2643,6 +2689,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 paragraph::space_after(self.document, above.props()).0
             });
             let top = self.cursor + gap;
+            if pieces == 0 {
+                self.keep_notice_room(flow, index, None, gap)?;
+            }
             let room = self.text_bottom()? - top;
             let block = if pieces == 0 && header > 0 && !empty {
                 Some(self.lay_out_header(&prepared, &mut repeats, flowed.section))
@@ -2905,8 +2954,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         if header == 0 || band < header || repeats.cut {
             return Ok(false);
         }
-        let body = self.body()?;
-        let room = body.bottom.0 - body.top.0 + EPSILON;
+        // From the top of the body, or from under the separator of endnotes going on.
+        let room = self.body_bottom()? - self.cursor + EPSILON;
         let section = self.pages.last().map_or(0, |page| page.section);
         if repeats.laid.is_none() {
             self.lay_out_header(prepared, repeats, section);
@@ -3056,6 +3105,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .map_or_else(PageSetup::default, |section| *section.page())
     }
 
+    /// Adds a page of section `section`, and moves the cursor to the top of its body: under
+    /// the continuation separator of the endnotes that go on to it, whose notice comes under
+    /// those that stay.
+    fn new_page(&mut self, section: usize) -> Result<()> {
+        if !self.endnotes_go_on() {
+            return self.add_page(section, false);
+        }
+        self.put_continuation_notice(section)?;
+        self.add_page(section, false)?;
+        self.put_continuation_separator(section)
+    }
+
     /// Reports, once, the margins of page `number` of section `section` with `setup` that
     /// the layout does not lay out: every page takes the left and right margins of an odd
     /// page, with the gutter on its left (#376). So mirrored margins are reported on an
@@ -3090,11 +3151,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
     }
 
-    /// Adds a page of section `section`, and moves the cursor to the top of its body.
-    fn new_page(&mut self, section: usize) -> Result<()> {
-        self.add_page(section, false)
-    }
-
     /// Adds a page of section `section`, `blank` or with the header and
     /// footer it has, and moves the cursor to the top of its body: below the header and
     /// above the footer where they reach past the margins, unless a margin is negative,
@@ -3112,6 +3168,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut body = body(setup);
         let mut items = Vec::new();
         let mut floats = Vec::new();
+        let mut below = setup.size().height().0;
         if !blank {
             self.report_margins(section, setup, number);
         }
@@ -3142,6 +3199,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             };
             let values = FieldValues {
                 page: number,
+                note: None,
                 ..self.field_values(section)
             };
             let margins = setup.margins();
@@ -3210,6 +3268,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 (page, header_cut),
             );
             let footer_top = footer_bottom - footer_cut.map_or(footer.height, |cut| cut.bottom);
+            let of_header = floats.len();
             self.paint_frame(
                 &footer,
                 Point {
@@ -3219,6 +3278,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 (&mut items, &mut floats),
                 (page, footer_cut),
             );
+            if !footer.parts.is_empty() {
+                below = floats
+                    .iter()
+                    .skip(of_header)
+                    .filter(|float| float.bottom > body.bottom)
+                    .fold(below.min(footer_top), |below, float| below.min(float.top.0));
+            }
         }
         // The header's and footer's floating objects are stacked at once with them: nothing
         // adds to their layer.
@@ -3249,6 +3315,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             exclusions: Vec::new(),
             blank,
             column_broken: false,
+            footer_top: Pt(below),
+            under_separator: None,
         });
         self.footnotes.push(vec![AreaNotes::default()]);
         if !blank {
@@ -3258,6 +3326,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         self.next_number = self.next_number.saturating_add(1);
         self.cursor = body.top.0;
         self.above = None;
+        self.notice = None;
         self.release()
     }
 
@@ -3349,7 +3418,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         Ok(())
     }
 
-    /// The values of the fields of section `section` on the current page.
+    /// The values of the fields of section `section` on the current page, for what of the
+    /// flow is laid out.
     fn field_values(&self, section: usize) -> FieldValues {
         let format = self
             .document
@@ -3366,7 +3436,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             pages: self.totals.pages,
             section_pages: self.totals.section(section),
             notes: Arc::clone(&self.notes),
-            note: None,
+            note: self.endnote.and_then(Endnote::note),
+            of_endnotes: false,
         }
     }
 
@@ -3995,6 +4066,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         self.reset_continued_footnotes();
         self.cursor = checkpoint.cursor;
         self.above = checkpoint.above;
+        self.notice = None;
         self.frame_budget = checkpoint.frame_budget;
         self.frame_laid_budget = checkpoint.frame_laid_budget;
         self.next_number = checkpoint.next_number;
@@ -6350,16 +6422,15 @@ mod tests {
     fn what_the_pdf_leaves_out_is_reported() {
         use crate::ir::{
             AnchoredObject, DocumentSettings, HorizontalAnchor, Hyphenation, ImageData,
-            ImageFormat, Note, NoteKind, ObjectContent, Picture, Size, VerticalAnchor,
+            ImageFormat, ObjectContent, Picture, Size, VerticalAnchor,
         };
 
         // Issue #303: each feature left out has its entry, once, however often it occurs,
         // at the first place it occurs.
         let floating = "floating pictures are not drawn yet";
-        let notes = "endnotes are not laid out yet";
         let right_to_left = "right-to-left text is laid out from left to right";
         let hyphenation = "automatic hyphenation is not done";
-        let all = [floating, notes, right_to_left, hyphenation];
+        let all = [floating, right_to_left, hyphenation];
         let at = |report: &LayoutReport, what: &str| {
             entries_at(report, ReportKind::FeatureUnsupported, what)
         };
@@ -6377,7 +6448,6 @@ mod tests {
                 .with_rtl(true),
         );
         let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
-        let note = document.add_note(Note::new(NoteKind::Endnote, []));
         let anchored = || {
             Inline::anchored(AnchoredObject::new(
                 ObjectContent::Picture(Picture::new(image)),
@@ -6391,15 +6461,10 @@ mod tests {
         let long = "A ".repeat(60);
         document.add_section(Section::new(setup()).with_blocks(vec![
             paragraph(vec![Inline::text(&long, style)]),
-            paragraph(vec![
-                anchored(),
-                Inline::text("A", style),
-                Inline::note_reference(note, false, style),
-            ]),
+            paragraph(vec![anchored(), Inline::text("A", style)]),
             paragraph(vec![
                 anchored(),
                 Inline::text("\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}", style),
-                Inline::note_reference(note, false, style),
             ]),
             paragraph(vec![Inline::text("Latin", rtl)]),
         ]));
@@ -6408,7 +6473,6 @@ mod tests {
         // Floating pictures are drawn: no entry says they are not.
         assert_eq!(at(&report, floating), [""; 0], "{:?}", messages(&report));
         for (what, place) in [
-            (notes, "sections[0].blocks[1]"),
             (right_to_left, "sections[0].blocks[2]"),
             (hyphenation, "sections[0].blocks[0]"),
         ] {
@@ -6931,11 +6995,12 @@ mod tests {
         };
         let (number, text) = (baseline("1").expect("1"), baseline("A").expect("A"));
         assert!(number < text, "{number} {text}");
-        // The endnote's text is still left out, and that is reported.
+        // Nothing of the notes is left out.
         assert!(
-            messages(&report)
+            !report
+                .entries()
                 .iter()
-                .any(|m| m == "endnotes are not laid out yet: their texts are left out"),
+                .any(|entry| entry.kind() == ReportKind::FeatureUnsupported),
             "{report:?}"
         );
     }
@@ -17358,14 +17423,14 @@ mod tests {
     }
 
     #[test]
-    fn footnotes_in_nested_tables_and_endnotes_are_reported_as_left_out() {
+    fn footnotes_in_nested_tables_are_reported_as_left_out() {
         use crate::ir::{Note, NoteKind, NotePosition};
         const TABLES: &str = "footnotes referenced in tables nested in table cells are not laid \
                               out yet: their texts are left out";
-        const ENDNOTES: &str = "endnotes are not laid out yet: their texts are left out";
         // A footnote referenced in the body, in a table's cell, there in the stored result of
         // a field the layout does not compute (which it lays out) or of one it computes
-        // (which it does not), an endnote, and a footnote in a nested table's cell.
+        // (which it does not), and a footnote and an endnote in a nested table's cell: only
+        // the footnote is left out.
         let reported = |place: usize| {
             let document = with_notes(
                 setup(),
@@ -17391,6 +17456,8 @@ mod tests {
                             )],
                         )
                     };
+                    let nested =
+                        |note| cell(cell(referencing(style, (0, 0), &[note], spacing(0.0, 0.0))));
                     match place {
                         0 => vec![referencing(style, (0, 0), &[footnote], spacing(0.0, 0.0))],
                         1 => vec![cell(referencing(
@@ -17401,28 +17468,20 @@ mod tests {
                         ))],
                         2 => vec![cell(in_result(crate::ir::FieldKind::Other("QUOTE".into())))],
                         3 => vec![cell(in_result(crate::ir::FieldKind::Page))],
-                        5 => vec![cell(cell(referencing(
-                            style,
-                            (0, 0),
-                            &[footnote],
-                            spacing(0.0, 0.0),
-                        )))],
-                        _ => vec![referencing(style, (0, 0), &[endnote], spacing(0.0, 0.0))],
+                        4 => vec![nested(footnote)],
+                        _ => vec![nested(endnote)],
                     }
                 },
             );
             let (laid, report) = laid(&document, 10);
             laid.expect("pages");
             let messages = messages(&report);
-            [TABLES, ENDNOTES].map(|m| messages.iter().any(|r| r == m))
+            messages.iter().any(|r| r == TABLES)
         };
-        assert_eq!(reported(0), [false, false]);
-        assert_eq!(reported(1), [false, false]);
-        assert_eq!(reported(2), [false, false]);
-        assert_eq!(reported(3), [false, false]);
-        assert_eq!(reported(4), [false, true]);
-        // In a table nested in a cell.
-        assert_eq!(reported(5), [true, false]);
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(reported),
+            [false, false, false, false, true, false]
+        );
     }
 
     /// A table of fixed layout, without borders, of one row whose cells hold `cells`.
@@ -19049,8 +19108,9 @@ mod tests {
     #[test]
     fn notes_numbered_again_on_each_page_that_no_page_lays_out_are_reported() {
         use crate::ir::{Note, NoteKind};
-        const NUMBERED: &str = "notes that start their numbers again on each page but that no \
-                                page lays out are numbered through their section";
+        const NUMBERED: &str = "notes that start their numbers again on each page are numbered \
+                                through their section where they are endnotes or no page lays \
+                                them out";
         // A footnote of a table nested in a table cell, which no page lays out yet, beside
         // one of the body (review of #603): the nested table's keeps its number through
         // the section, and that is reported.
@@ -19072,8 +19132,8 @@ mod tests {
         });
         let (_, reported) = noted_pages(&document);
         assert!(reported.iter().any(|m| m == NUMBERED), "{reported:?}");
-        // An endnote of a section that numbers its endnotes again on each page: the
-        // pages place footnotes only, so it is numbered through the section.
+        // An endnote of a section that numbers its endnotes again on each page is
+        // numbered through the section.
         let document = numbered_on_each_page(true, |document, style, _| {
             let note = document.add_note(Note::new(NoteKind::Endnote, []));
             vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
@@ -19421,24 +19481,42 @@ mod tests {
     }
 
     #[test]
-    fn an_endnote_s_text_is_not_placed_with_its_reference() {
+    fn an_endnote_goes_under_the_text_and_not_among_its_page_s_footnotes() {
         use crate::ir::{Note, NoteKind, NotePosition};
+        // A line referencing an endnote and a footnote, then another: the footnote goes to
+        // the bottom of the page, and the endnote, without a separator here, under the text.
         let document = with_notes(
             setup(),
             NotePosition::PageBottom,
             Inline::separator,
-            |document, style, _| {
-                let note = document.add_note(Note::new(
+            |document, style, mark| {
+                let end = document.add_note(Note::new(
                     NoteKind::Endnote,
                     [holding(style, vec![Inline::text("E", style)])],
                 ));
-                vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+                let foot = footnote(document, (style, mark), 1, spacing(0.0, 0.0));
+                vec![
+                    referencing(style, (0, 1), &[end, foot], spacing(0.0, 0.0)),
+                    lines(style, 1, spacing(0.0, 0.0)),
+                ]
             },
         );
-        let (laid, _) = laid(&document, 10);
-        let (separators, texts) = separators_and_texts(&laid.expect("pages").pages[0]);
-        assert_eq!(separators, [0.0; 0]);
-        assert_eq!(texts, [("Ai".to_owned(), 36.0)]);
+        let (pages, _) = noted_pages(&document);
+        assert_eq!(
+            pages,
+            [(
+                vec![153.75],
+                vec![
+                    at("Ai", 36.0),
+                    at("1", 36.0),
+                    at("A", 56.0),
+                    at("A", 76.0),
+                    at("E", 96.0),
+                    at("1", raised(176.0)),
+                    at("N", 176.0)
+                ]
+            )]
+        );
     }
 
     #[test]

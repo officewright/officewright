@@ -77,10 +77,10 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ),
     ("vertical alignment", &["whatever its vertical alignment"]),
     // Text wrapping the layout does not lay out: around the floating objects of headers,
-    // footers, notes, table cells and text boxes, tight or through without a wrapping
-    // polygon the layout goes around (`OUTLINE_POINTS`), and around a floating object the
-    // translation leaves out. An entry may say instead that the object is not drawn at
-    // all.
+    // footers, footnotes, the continuation separator and notice of endnotes, table cells and
+    // text boxes, tight or through without a wrapping polygon the layout goes around
+    // (`OUTLINE_POINTS`), and around a floating object the translation leaves out. An entry
+    // may say instead that the object is not drawn at all.
     (
         "text wrapping",
         &[
@@ -164,10 +164,14 @@ const MAIN: [&str; 4] = [
     "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
 ];
 
+/// The content type of the endnotes part.
+const ENDNOTES: &str =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml";
+
 /// The content types of the notes parts.
 const NOTES: [&str; 2] = [
     "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml",
+    ENDNOTES,
 ];
 
 /// The content type of a part, without parameters.
@@ -823,6 +827,8 @@ enum Open {
     Columns,
     /// A section's page borders.
     PageBorders,
+    /// The continuation separator or continuation notice of endnotes.
+    Continuation,
     /// Anything else.
     Other,
 }
@@ -1044,11 +1050,15 @@ fn start(
         .any(|element| matches!(element, Open::Object { .. }));
     let in_text_box = open.iter().any(|element| matches!(element, Open::TextBox));
     // The layout lays out text wrapped square or top and bottom around the floating
-    // objects of the body (the main part, the only one read with its sections), but not
-    // around those of table cells and text boxes.
-    let wrap_laid_out = sections.is_some()
+    // objects of the body (the main part, the only one read with its sections) and of
+    // endnotes, which it lays out as text of the body with their separator, but not around
+    // those of table cells and text boxes, nor of the continuation separator and notice of
+    // endnotes, which it places on their own.
+    let wrap_laid_out = (sections.is_some() || content_type(part) == Some(ENDNOTES))
         && !in_text_box
-        && !open.iter().any(|element| matches!(element, Open::Cell));
+        && !open
+            .iter()
+            .any(|element| matches!(element, Open::Cell | Open::Continuation));
     if names.is_w(&name) {
         let parent_section = matches!(open.last(), Some(Open::Section { .. }));
         if let Some(sections) = sections.as_deref_mut() {
@@ -1255,6 +1265,14 @@ fn start(
                 found.insert("text box content");
             }
             "tc" => return Step::Open(Open::Cell),
+            "endnote" => {
+                if matches!(
+                    w_value(tag, names, "type"),
+                    Some("continuationSeparator" | "continuationNotice")
+                ) {
+                    return Step::Open(Open::Continuation);
+                }
+            }
             _ => {}
         }
     } else if in_any(&name, &names.a) {
@@ -2095,6 +2113,61 @@ pub(crate) mod tests {
         }
         let all: BTreeSet<&str> = KINDS.iter().map(|(name, _)| *name).collect();
         assert_eq!(seen, all, "every kind has a case");
+    }
+
+    /// The layout lays endnotes and their separator out as text of the body, which goes
+    /// around their floating objects, but not around those of footnotes, nor of the
+    /// continuation separator and notice of endnotes.
+    #[test]
+    fn text_wraps_around_the_objects_of_endnotes_as_around_the_body_s() {
+        let main = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let typed = |notes: &str, attributes: &str, content: &str| {
+            let types = format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="{main}.document.main+xml"/><Override PartName="/word/notes.xml" ContentType="{main}.{notes}+xml"/></Types>"#
+            );
+            let rels = format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/officeDocument" Target="word/document.xml"/></Relationships>"#
+            );
+            let body = format!("<w:document {NAMESPACES}><w:body><w:p/></w:body></w:document>");
+            let note = notes.trim_end_matches('s');
+            let part = format!(
+                r#"<w:{notes} {NAMESPACES}><w:{note} {attributes} w:id="1">{content}</w:{note}></w:{notes}>"#
+            );
+            scan_bytes(zip(&[
+                ("[Content_Types].xml", types.as_bytes()),
+                ("_rels/.rels", rels.as_bytes()),
+                ("word/document.xml", body.as_bytes()),
+                ("word/notes.xml", part.as_bytes()),
+            ]))
+            .unwrap()
+            .kinds
+        };
+        let kinds = |notes: &str, content: &str| typed(notes, "", content);
+        let vml = pict(r#"<v:rect><v:textbox/><w10:wrap type="square"/></v:rect>"#);
+        for content in [anchored("<wp:wrapSquare/>"), vml] {
+            assert_eq!(kinds("endnotes", &content), Vec::<String>::new());
+            assert_eq!(kinds("footnotes", &content), ["text wrapping"]);
+            let cell = format!("<w:tbl><w:tr><w:tc>{content}</w:tc></w:tr></w:tbl>");
+            assert_eq!(kinds("endnotes", &cell), ["text wrapping"]);
+            for (kind, found) in [
+                ("normal", false),
+                ("separator", false),
+                ("continuationSeparator", true),
+                ("continuationNotice", true),
+            ] {
+                let attributes = format!(r#"w:type="{kind}""#);
+                assert_eq!(
+                    typed("endnotes", &attributes, &content).contains(&"text wrapping".to_owned()),
+                    found,
+                    "{kind}"
+                );
+            }
+        }
+        assert_eq!(
+            kinds("endnotes", &anchored("<wp:wrapTight/>")),
+            ["text wrapping"]
+        );
     }
 
     /// What the layout lays out, or leaves out as Word does, is no such content.
@@ -3022,7 +3095,7 @@ pub(crate) mod tests {
             ),
             (
                 "rotated text box",
-                "cropped, turned or mirrored pictures are drawn whole and upright",
+                "turned or mirrored pictures are drawn upright and not mirrored",
             ),
             (
                 "picture format",

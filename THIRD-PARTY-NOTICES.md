@@ -187,6 +187,29 @@ are modified versions of Noto Sans, described in its section.
   Word's rendering of Calibri. Its bold, italic and bold italic styles are there for the
   documents of the corpus that use them, as for Liberation.
 
+### Gelasio
+
+- Files:
+  `tests/fonts/gelasio/Gelasio-Regular.ttf`
+  (SHA-256 `48c797fbe0e07c48a18cb962e7bdfa23f19618327dddf54093265328dc9eb39d`),
+  `tests/fonts/gelasio/Gelasio-Bold.ttf`
+  (SHA-256 `e0ef3addf1acf35f5c6aef2be00d0a2c01363bf70a5950e16650976051a0c462`),
+  `tests/fonts/gelasio/Gelasio-Italic.ttf`
+  (SHA-256 `1d8bda4ff258bb8251eae4f7d7500c8d97d084136192bb264bc2305168765d1b`),
+  `tests/fonts/gelasio/Gelasio-BoldItalic.ttf`
+  (SHA-256 `aa87e21b46aef3dcb50a68dc6e1946f0c0a9819d067e4be6a98a6daa8f5b3c16`) and
+  `tests/fonts/gelasio/OFL.txt`
+  (SHA-256 `b393cb01867c919b44381512120dc3e4c954c7b47e2035c405f3a324799a4d29`), the files
+  `fonts/ttf/Gelasio-Regular.ttf`, `Gelasio-Bold.ttf`, `Gelasio-Italic.ttf`,
+  `Gelasio-BoldItalic.ttf` and `OFL.txt` of <https://github.com/SorkinType/Gelasio> at
+  commit `7ab20e7e5c42791e603b9ee3201a0b49849cfdb2` (Gelasio 1.008).
+- License: SIL Open Font License 1.1. Copyright 2022 The Gelasio Project Authors, without
+  a Reserved Font Name.
+- Why: the advance widths of Georgia; `metric_compatible.rs` measures it against Word's
+  rendering of Georgia, whose line height the library gives it. Its bold, italic and bold
+  italic styles are there for the documents of the corpus that use them, as for
+  Liberation.
+
 ### Noto Sans
 
 - Files: `tests/fonts/noto/NotoSans-Regular.otf`

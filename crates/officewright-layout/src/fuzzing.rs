@@ -473,6 +473,7 @@ pub fn check_paragraph(
                 && before.synthetic_bold == run.synthetic_bold
                 && before.synthetic_italic == run.synthetic_italic
                 && before.typographic_ascent == run.typographic_ascent
+                && before.line_height == run.line_height
                 && before.script == run.script
                 && before.language == run.language;
             if cut {
@@ -1466,9 +1467,9 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
     let mut fonts = Fonts::new(book);
     let mut shaper = Shaper::new();
     let sections = document.sections();
+    let (flow, _) = crate::pages::flow(document, &mut fonts).map_err(|err| err.to_string())?;
     let counts = crate::pages::laid_columns(document);
     let columned = |index: usize| Some((sections.get(index)?, *counts.get(index)?));
-    let flow = crate::pages::flow(document, &mut fonts).map_err(|err| err.to_string())?;
     let setup_of = |section: usize| sections.get(section).map(|section| *section.page());
     let bound = |lines: usize| lines + 2 * sections.len() + 1;
     let laid = match crate::pages::paginate(document, &mut fonts, &mut shaper, max_pages) {

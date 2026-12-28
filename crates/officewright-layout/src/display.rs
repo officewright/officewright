@@ -352,11 +352,13 @@ pub(crate) struct PageBox {
 }
 
 /// A floating object drawn on a page: in front of the text or behind it, its place in the
-/// stack of floating objects, and what it draws.
+/// stack of floating objects, the top and bottom of its frame, and what it draws.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Float {
     pub(crate) behind: bool,
     pub(crate) z_order: u32,
+    pub(crate) top: Pt,
+    pub(crate) bottom: Pt,
     pub(crate) items: Vec<DisplayItem>,
 }
 
@@ -1802,6 +1804,8 @@ impl Painting<'_, '_, '_> {
         self.floats.push(Float {
             behind: object.behind_text(),
             z_order: object.z_order(),
+            top: at.y,
+            bottom: Pt(at.y.0 + object.size().height().0),
             items,
         });
     }
@@ -2528,8 +2532,8 @@ mod tests {
     use crate::report::LayoutReport;
     use crate::shape::Shaper;
     use crate::testing::{
-        book, minimal, patched, renamed, with_damaged_glyph, with_hyphen, with_middle_dot,
-        with_period,
+        book, minimal, patched, renamed, with_damaged_glyph, with_family, with_hyphen,
+        with_middle_dot, with_period,
     };
 
     #[test]
@@ -2887,6 +2891,8 @@ mod tests {
         let float = |behind, z_order, x| Float {
             behind,
             z_order,
+            top: Pt(0.0),
+            bottom: Pt(1.0),
             items: vec![rect(x)],
         };
         let floats = vec![
@@ -3633,6 +3639,28 @@ mod tests {
             let (at, _, height, _) = boxes[0];
             assert!((at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
             assert!((height.0 - exact).abs() < 1e-9, "{boxes:?}");
+        }
+    }
+
+    #[test]
+    fn a_highlight_in_a_stand_in_is_as_high_as_the_lines_of_the_font_it_stands_in_for() {
+        // Text and a tab at 10 pt in the font that stands in for Georgia, whose lines Word
+        // sets 1.1361 em apart: both boxes are 11.361 pt high, not the 11.5 of the face.
+        let serif = with_family(minimal(), "Liberation Serif");
+        let (items, _) = painted_with(vec![serif], &[RunStyle::default()], |_, document| {
+            let georgia = RunStyle::default()
+                .with_fonts(RunFonts::new("Georgia"))
+                .with_size(Pt(10.0))
+                .with_highlight(Some(Color::rgb(255, 255, 0)));
+            let id = document.add_run_style(georgia);
+            let inlines = vec![Inline::text("A", id), Inline::tab(id)];
+            (ParagraphProps::default(), inlines)
+        });
+        let boxes = rects(&items);
+        assert_eq!(boxes.len(), 2, "{items:?}");
+        for (at, _, height, _) in &boxes {
+            assert!((at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
+            assert!((height.0 - 11.361).abs() < 1e-9, "{boxes:?}");
         }
     }
 
