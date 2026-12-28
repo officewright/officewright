@@ -217,10 +217,11 @@ pub(super) mod tests {
     #[test]
     fn reads_an_image_once_and_cuts_each_part_of_it_once() {
         let [id, _] = ids();
-        // A part of 18 by 10 pixels reads 210 bytes and compresses 190, one of 10 by 10 reads
-        // as many and compresses 110: room for both and twenty times their compressed bytes.
+        // A part of 18 by 10 pixels reads 210 bytes, undoes the filters of 57 and compresses
+        // 190; one of 10 by 10 reads as many, undoes those of 129 and compresses 110: room for
+        // both and 25 times their compressed bytes.
         let mut images = Images {
-            allowance: pdf::ImageAllowance::default().with_cutting(1900),
+            allowance: pdf::ImageAllowance::default().with_cutting(2400),
             ..Images::default()
         };
         let read = Cell::new(0);

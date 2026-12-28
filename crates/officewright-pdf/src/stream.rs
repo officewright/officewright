@@ -66,21 +66,75 @@ fn object(filter: &str, entries: &str, data: &[u8]) -> Vec<u8> {
     object
 }
 
-/// The zlib stream of `data`, compressed at `level`; `None`, as soon as that shows, if it
-/// takes more than `room` bytes.
-fn zlib(data: &[u8], level: u8, room: usize) -> Option<Vec<u8>> {
-    // A window of 15 bits asks for the zlib header; 0 is the default strategy.
-    let flags = create_comp_flags_from_zip_params(level.into(), 15, 0);
-    let mut stream = Vec::new();
-    let mut compressor = CompressorOxide::new(flags);
-    let (status, _) = compress_to_output(&mut compressor, data, TDEFLFlush::Finish, |part| {
-        let fits = part.len() <= room.saturating_sub(stream.len());
-        if fits {
-            stream.extend_from_slice(part);
+/// A zlib stream that is compressed as its data comes, in the room it is given.
+pub(crate) struct Zlib {
+    compressor: CompressorOxide,
+    /// Data that is not compressed yet: the compressor gets it in pieces of [`Self::PIECE`]
+    /// bytes, since each call takes time of its own.
+    waiting: Vec<u8>,
+    stream: Vec<u8>,
+    /// The bytes of the data so far.
+    length: usize,
+    room: usize,
+}
+
+impl Zlib {
+    const PIECE: usize = 1 << 16;
+
+    /// A stream compressed at `level`, of at most `room` bytes.
+    pub(crate) fn new(level: u8, room: usize) -> Self {
+        // A window of 15 bits asks for the zlib header; 0 is the default strategy.
+        let flags = create_comp_flags_from_zip_params(level.into(), 15, 0);
+        Self {
+            compressor: CompressorOxide::new(flags),
+            waiting: Vec::new(),
+            stream: Vec::new(),
+            length: 0,
+            room,
         }
-        fits
-    });
-    (status == TDEFLStatus::Done).then_some(stream)
+    }
+
+    /// Adds `data`; `None`, as soon as that shows, if the stream takes more than its room.
+    pub(crate) fn write(&mut self, data: &[u8]) -> Option<()> {
+        self.length = self.length.checked_add(data.len())?;
+        self.waiting.extend_from_slice(data);
+        if self.waiting.len() < Self::PIECE {
+            return Some(());
+        }
+        (self.compress(TDEFLFlush::None) == TDEFLStatus::Okay).then_some(())
+    }
+
+    /// The data, compressed, whether or not that makes it shorter; `None` if it takes more
+    /// than the stream's room.
+    pub(crate) fn finish(mut self) -> Option<Kept> {
+        if self.compress(TDEFLFlush::Finish) != TDEFLStatus::Done {
+            return None;
+        }
+        self.stream.shrink_to_fit();
+        Some(Kept {
+            data: self.stream,
+            decompressed: Some(self.length),
+        })
+    }
+
+    /// Compresses the data that waits.
+    fn compress(&mut self, flush: TDEFLFlush) -> TDEFLStatus {
+        let (stream, room) = (&mut self.stream, self.room);
+        let (status, _) = compress_to_output(&mut self.compressor, &self.waiting, flush, |part| {
+            let fits = part.len() <= room.saturating_sub(stream.len());
+            if fits {
+                // A long stream grows by an eighth, since twice its bytes may be more than
+                // there is memory for.
+                if stream.capacity() - stream.len() < part.len() {
+                    stream.reserve_exact(part.len().max(stream.len() / 8));
+                }
+                stream.extend_from_slice(part);
+            }
+            fits
+        });
+        self.waiting.clear();
+        status
+    }
 }
 
 /// The data of a stream object, kept until the document is written: as it is, or compressed
@@ -98,17 +152,6 @@ impl Kept {
             data,
             decompressed: None,
         }
-    }
-
-    /// `data` compressed at `level`, whether or not that makes it shorter; `None`, as soon as
-    /// that shows, if it takes more than `room` bytes.
-    pub(crate) fn compressed(data: &[u8], level: u8, room: usize) -> Option<Self> {
-        let mut stream = zlib(data, level, room)?;
-        stream.shrink_to_fit();
-        Some(Self {
-            data: stream,
-            decompressed: Some(data.len()),
-        })
     }
 
     /// The bytes of the data, decompressed.
@@ -157,6 +200,17 @@ mod tests {
     use miniz_oxide::inflate::decompress_to_vec_zlib;
 
     use super::*;
+
+    /// `data` compressed in one piece.
+    fn compressed(data: &[u8], level: u8, room: usize) -> Option<Kept> {
+        let mut out = Zlib::new(level, room);
+        out.write(data)?;
+        out.finish()
+    }
+
+    fn zlib(data: &[u8], level: u8, room: usize) -> Option<Vec<u8>> {
+        compressed(data, level, room).map(Kept::into_kept)
+    }
 
     /// The dictionary and the data of a stream object.
     fn split(object: &[u8]) -> (String, &[u8]) {
@@ -207,7 +261,7 @@ mod tests {
                 assert_eq!(zlib(&data, level, usize::MAX), Some(stream.clone()));
                 assert_eq!(zlib(&data, level, stream.len() - 1), None);
                 // Kept, it takes the room of the stream, not that of the buffer it grew in.
-                let kept = Kept::compressed(&data, level, usize::MAX).unwrap();
+                let kept = compressed(&data, level, usize::MAX).unwrap();
                 assert!(kept.room() < stream.len() + 64, "{} bytes", kept.room());
             }
         }
@@ -217,7 +271,7 @@ mod tests {
     fn data_kept_compressed_is_written_as_the_document_asks() {
         // Data that gets shorter, and data that gets longer.
         for data in [vec![7; 5000], vec![1, 2, 3]] {
-            let kept = Kept::compressed(&data, 2, usize::MAX).unwrap();
+            let kept = compressed(&data, 2, usize::MAX).unwrap();
             assert_eq!(kept.len(), data.len());
             assert_eq!(kept.start(2).as_deref(), Some(&data[..2]));
             assert!(kept.start(data.len() + 1).is_none());
@@ -239,7 +293,40 @@ mod tests {
                 stream_object(" /Length1 7", &data, Compression::None)
             );
         }
-        assert!(Kept::compressed(&[7; 5000], 2, 3).is_none());
+        assert!(compressed(&[7; 5000], 2, 3).is_none());
+    }
+
+    #[test]
+    fn compresses_data_that_comes_in_pieces() {
+        let mut state = 1_u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as u8
+        };
+        let data: Vec<u8> = (0..500_000).map(|_| noise()).collect();
+        for piece in [1, 1000, Zlib::PIECE, 3 * Zlib::PIECE + 1] {
+            let write = |room: usize| {
+                let mut out = Zlib::new(2, room);
+                let mut pieces = data.chunks(piece);
+                let fits = pieces.all(|piece| out.write(piece).is_some());
+                // No more waits than one piece, or what came at once.
+                assert!(out.waiting.capacity() <= 2 * Zlib::PIECE.max(piece));
+                (fits, out.finish(), pieces.len())
+            };
+            let (fits, kept, _) = write(usize::MAX);
+            let kept = kept.unwrap();
+            assert!(fits, "{piece}");
+            assert_eq!(kept.len(), data.len());
+            let stream = kept.into_kept();
+            assert_eq!(decompress_to_vec_zlib(&stream).unwrap(), data);
+            // Too little room shows long before the end.
+            let (fits, kept, left) = write(100_000);
+            assert!(!fits && kept.is_none(), "{piece}");
+            assert!(left * piece > 200_000 || piece > 100_000, "{piece}: {left}");
+            // The room of the stream is enough, and a byte less is not.
+            assert!(write(stream.len()).1.is_some(), "{piece}");
+            assert!(write(stream.len() - 1).1.is_none(), "{piece}");
+        }
     }
 
     #[test]

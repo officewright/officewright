@@ -12,7 +12,7 @@ use std::{fmt, fs};
 use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_zlib_with_limit};
 
 use crate::document::number;
-use crate::stream::{Kept, stream_object};
+use crate::stream::{Kept, Zlib, stream_object};
 use crate::{Compression, Error, Result};
 
 /// The most bytes of pixel data a PNG may have once decompressed, and once decoded: 256
@@ -269,16 +269,18 @@ pub struct ImageAllowance {
 
 impl ImageAllowance {
     /// The work of cutting parts that is allowed unless [`with_cutting`](Self::with_cutting)
-    /// says otherwise, in bytes read or compressed: about five seconds, and 200 MiB of parts.
-    /// The 120 screenshots of 2560 by 1440 pixels a long manual crops take 3.5 GB of it, and a
-    /// photo of 12 million pixels as a PNG file 0.3 GB.
-    const CUTTING: u64 = 1 << 32;
+    /// says otherwise, as [`cost`](PixelRows::cost) and [`WRITTEN`](Self::WRITTEN) count it:
+    /// 200 MiB of parts, and four seconds on a desktop computer of 2024 for most images, eleven
+    /// for those that take the longest to compress. 120 screenshots of 2560 by 1440 pixels and
+    /// 0.7 MB each, cropped by a tenth, take less.
+    const CUTTING: u64 = 5 << 30;
 
     /// How many bytes read take as long as writing a byte of the compressed part.
-    const WRITTEN: u64 = 20;
+    const WRITTEN: u64 = 25;
 
     /// Allows `work` for cutting parts out of the images: the bytes of pixels that are
-    /// decompressed and compressed for them, and twenty for each byte of a compressed part.
+    /// decompressed for them, those whose PNG filter is undone and those compressed, and 25 for
+    /// each byte of a compressed part.
     #[must_use]
     pub fn with_cutting(mut self, work: u64) -> Self {
         self.cutting = work;
@@ -296,17 +298,17 @@ impl ImageAllowance {
         check_set: bool,
         start: impl FnOnce(usize) -> Option<Cow<'a, [u8]>>,
     ) -> std::result::Result<(Kept, bool), Uncut> {
-        let (read, cut) = rows.cost(part).ok_or(Uncut::Outside)?;
+        let (read, work) = rows.cost(part).ok_or(Uncut::Outside)?;
         self.cutting = self
             .cutting
-            .checked_sub(u64::try_from(read.saturating_add(cut)).unwrap_or(u64::MAX))
+            .checked_sub(u64::try_from(work).unwrap_or(u64::MAX))
             .ok_or(Uncut::Allowance)?;
         let data = start(read).ok_or(Uncut::Outside)?;
-        let (cut, all_set) = rows.cut(&data, part, check_set).ok_or(Uncut::Outside)?;
-        // Compressing takes room of its own, so what is read is given back first.
-        drop(data);
         let room = usize::try_from(self.cutting / Self::WRITTEN).unwrap_or(usize::MAX);
-        let Some(kept) = Kept::compressed(&cut, CUT_LEVEL, room) else {
+        let mut out = Zlib::new(CUT_LEVEL, room);
+        let all_set = rows.cut(&data, part, check_set, &mut out);
+        let (Some(all_set), Some(kept)) = (all_set, out.finish()) else {
+            // The part takes all the room that was left.
             self.cutting = 0;
             return Err(Uncut::Allowance);
         };
@@ -378,21 +380,42 @@ impl PixelRows {
         Some(self.bits(pixels)?.div_ceil(8) + usize::from(self.filtered))
     }
 
-    /// The bytes of the rows down to the end of `part`, and those of the part's own.
-    fn cost(self, part: Part) -> Option<(usize, usize)> {
-        let rows = usize::try_from(part.y.checked_add(part.height)?).ok()?;
-        let own = usize::try_from(part.height).ok()?;
-        Some((
-            self.row(self.width)?.checked_mul(rows)?,
-            self.row(part.width)?.checked_mul(own)?,
-        ))
+    /// Whether the rows of a part below its first are taken from the file as they are, all but
+    /// the first pixel. A filter works with the pixels to the left, above and above to the
+    /// left, so only that pixel, which has no other to the left of it, is filtered otherwise
+    /// than in the file: the pixels to the right of it need not be unfiltered. Pixels of less
+    /// than a byte share theirs with others.
+    fn as_they_are(self) -> bool {
+        self.filtered && self.bits_per_pixel % 8 == 0
     }
 
-    /// The rows of `part` of the image whose rows start with `rows`, and whether every bit of
-    /// its pixels is set, if `check_set` asks for that. A filtered row keeps the type of its
-    /// filter, which the file's encoder chose for what the row shows. `None` if `rows` are not
-    /// those of such an image, which reading the file has checked.
-    fn cut(self, rows: &[u8], part: Part, check_set: bool) -> Option<(Vec<u8>, bool)> {
+    /// The bytes of the rows down to the end of `part`, and the work of cutting it out of
+    /// them: the bytes that are read, those whose filter is undone and those compressed.
+    fn cost(self, part: Part) -> Option<(usize, usize)> {
+        let [y, own] = [part.y, part.height].map(usize::try_from);
+        let (y, own) = (y.ok()?, own.ok()?);
+        let row = self.row(self.width)?;
+        let read = row.checked_mul(y.checked_add(own)?)?;
+        let unfiltered = if self.as_they_are() {
+            let to_first_pixel = self.row(part.x.checked_add(1)?)?;
+            (row.checked_mul(y + 1)?).checked_add(to_first_pixel.checked_mul(own - 1)?)?
+        } else if self.filtered {
+            read
+        } else {
+            0
+        };
+        let work = read
+            .checked_add(self.row(part.width)?.checked_mul(own)?)?
+            .checked_add(unfiltered)?;
+        Some((read, work))
+    }
+
+    /// Writes the rows of `part` of the image whose rows start with `rows` to `out`, and says
+    /// whether every bit of the part's pixels is set, if `check_set` asks for that. A filtered
+    /// row keeps the type of its filter, which the file's encoder chose for what the row shows.
+    /// `None` once `out` is full, and if `rows` are not those of such an image, which reading
+    /// the file has checked.
+    fn cut(self, rows: &[u8], part: Part, check_set: bool, out: &mut Zlib) -> Option<bool> {
         let length = self.bits(self.width)?.div_ceil(8);
         let cut_length = self.bits(part.width)?.div_ceil(8);
         let bytes_per_pixel = self.bits_per_pixel.div_ceil(8);
@@ -401,17 +424,18 @@ impl PixelRows {
         let (from, shift) = (from / 8, from % 8);
         // The bits of the last byte past the part, which would show the pixels beside it.
         let past = 8 * cut_length - self.bits(part.width)?;
-        let (mut row, mut previous) = (vec![0; length], vec![0; length]);
-        let (mut cut, mut above) = (vec![0; cut_length], vec![0; cut_length]);
-        let mut part_rows = Vec::with_capacity(self.cost(part)?.1);
+        // A byte of 0 follows the image's rows, and a pixel of 0 is before those of the part.
+        let (mut row, mut previous) = (vec![0; length + 1], vec![0; length + 1]);
+        let (mut cut, mut above) = (
+            vec![0; bytes_per_pixel + cut_length],
+            vec![0; bytes_per_pixel + cut_length],
+        );
+        let mut part_row = Vec::with_capacity(1 + cut_length);
         let mut all_set = check_set;
-        // A filter works with the pixels to the left, above and above to the left, so below the
-        // part's first row only its first pixel, which has no other to the left of it, is
-        // filtered otherwise than in the file: the pixels to the right of that need not be
-        // unfiltered there. Pixels of less than a byte share theirs with others.
-        let as_they_are = self.filtered && !check_set && self.bits_per_pixel % 8 == 0;
+        let as_they_are = self.as_they_are() && !check_set;
         let first_pixel = from..from + bytes_per_pixel;
         for (y, bytes) in rows.chunks_exact(self.row(self.width)?).enumerate() {
+            part_row.clear();
             if as_they_are && y > first {
                 let (&filter, bytes) = bytes.split_first()?;
                 let row = row.get_mut(..first_pixel.end)?;
@@ -419,50 +443,59 @@ impl PixelRows {
                 unfilter(filter, row, &previous, bytes_per_pixel);
                 let pixel = row.get(first_pixel.clone())?;
                 let above = previous.get(first_pixel.clone())?;
-                part_rows.push(filter);
-                part_rows.extend(pixel.iter().enumerate().map(|(i, byte)| {
-                    byte.wrapping_sub(prediction(filter, pixel, above, i, bytes_per_pixel))
+                part_row.push(filter);
+                part_row.extend(pixel.iter().zip(above).map(|(byte, &up)| {
+                    byte.wrapping_sub(match filter {
+                        2 | 4 => up,
+                        3 => up / 2,
+                        _ => 0,
+                    })
                 }));
-                part_rows.extend_from_slice(bytes.get(first_pixel.end..from + cut_length)?);
+                part_row.extend_from_slice(bytes.get(first_pixel.end..from + cut_length)?);
+                out.write(&part_row)?;
                 previous.get_mut(..first_pixel.end)?.copy_from_slice(row);
                 continue;
             }
             let filter = if self.filtered {
                 let (&filter, bytes) = bytes.split_first()?;
+                let row = row.get_mut(..length)?;
                 row.copy_from_slice(bytes);
-                unfilter(filter, &mut row, &previous, bytes_per_pixel);
+                unfilter(filter, row, &previous, bytes_per_pixel);
                 Some(filter)
             } else {
-                row.copy_from_slice(bytes);
+                row.get_mut(..length)?.copy_from_slice(bytes);
                 None
             };
             if y >= first {
-                for (i, byte) in cut.iter_mut().enumerate() {
-                    let two = u16::from_be_bytes([
-                        row.get(from + i).copied().unwrap_or(0),
-                        row.get(from + i + 1).copied().unwrap_or(0),
-                    ]);
-                    *byte = ((two << shift) >> 8) as u8;
+                let pixels = cut.get_mut(bytes_per_pixel..)?;
+                let bytes = row.get(from..from + cut_length)?;
+                if shift == 0 {
+                    pixels.copy_from_slice(bytes);
+                } else {
+                    let next = row.get(from + 1..=from + cut_length)?;
+                    for (byte, (&one, &next)) in pixels.iter_mut().zip(bytes.iter().zip(next)) {
+                        *byte = one << shift | next >> (8 - shift);
+                    }
                 }
-                if let Some((last, others)) = cut.split_last_mut() {
+                if let Some((last, others)) = pixels.split_last_mut() {
                     *last = *last >> past << past;
                     all_set = all_set
                         && *last == 0xFF >> past << past
                         && others.iter().all(|&b| b == 0xFF);
                 }
-                part_rows.extend(filter);
                 match filter {
-                    Some(filter) => part_rows.extend((0..cut_length).map(|i| {
-                        let byte = cut.get(i).copied().unwrap_or(0);
-                        byte.wrapping_sub(prediction(filter, &cut, &above, i, bytes_per_pixel))
-                    })),
-                    None => part_rows.extend_from_slice(&cut),
+                    Some(filter) => {
+                        part_row.push(filter);
+                        filter_row(filter, &cut, &above, bytes_per_pixel, &mut part_row)?;
+                        out.write(&part_row)?;
+                    }
+                    None => out.write(pixels)?,
                 }
                 std::mem::swap(&mut above, &mut cut);
             }
             std::mem::swap(&mut previous, &mut row);
         }
-        Some((part_rows, all_set))
+        Some(all_set)
     }
 }
 
@@ -1866,54 +1899,111 @@ fn decode(
     (samples, has_alpha.then_some(alpha))
 }
 
-/// Undoes a row's filter (PNG specification, 7.3 and 9), given the row above it.
+/// Undoes a row's filter (PNG specification, 7.3 and 9), given the row above it. A row is whole
+/// pixels, or bytes of pixels of less than a byte.
 fn unfilter(filter: u8, row: &mut [u8], previous: &[u8], bytes_per_pixel: usize) {
-    for i in 0..row.len() {
-        let prediction = prediction(filter, row, previous, i, bytes_per_pixel);
-        if let Some(byte) = row.get_mut(i) {
-            *byte = byte.wrapping_add(prediction);
-        }
+    // A PNG pixel takes one of these numbers of bytes: each has loops of its own.
+    match bytes_per_pixel {
+        1 => unfilter_pixels::<1>(filter, row, previous),
+        2 => unfilter_pixels::<2>(filter, row, previous),
+        3 => unfilter_pixels::<3>(filter, row, previous),
+        4 => unfilter_pixels::<4>(filter, row, previous),
+        6 => unfilter_pixels::<6>(filter, row, previous),
+        _ => unfilter_pixels::<8>(filter, row, previous),
     }
 }
 
-/// What the filter type `filter` predicts for byte `i` of a row from the unfiltered bytes
-/// before it and those of the row above it (PNG specification, 9.2).
-fn prediction(filter: u8, row: &[u8], previous: &[u8], i: usize, bytes_per_pixel: usize) -> u8 {
-    let left = i
-        .checked_sub(bytes_per_pixel)
-        .and_then(|j| row.get(j))
-        .copied()
-        .unwrap_or(0);
-    let up = previous.get(i).copied().unwrap_or(0);
-    let up_left = i
-        .checked_sub(bytes_per_pixel)
-        .and_then(|j| previous.get(j))
-        .copied()
-        .unwrap_or(0);
+/// [`unfilter`] for pixels of `N` bytes.
+fn unfilter_pixels<const N: usize>(filter: u8, row: &mut [u8], previous: &[u8]) {
+    let (mut left, mut up_left) = ([0; N], [0; N]);
+    let pixels = row.chunks_exact_mut(N).zip(previous.chunks_exact(N));
     match filter {
-        1 => left,
-        2 => up,
-        3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
-        4 => paeth(left, up, up_left),
-        _ => 0,
+        1 => {
+            for (pixel, _) in pixels {
+                for (byte, left) in pixel.iter_mut().zip(&mut left) {
+                    *left = byte.wrapping_add(*left);
+                    *byte = *left;
+                }
+            }
+        }
+        2 => {
+            for (byte, &up) in row.iter_mut().zip(previous) {
+                *byte = byte.wrapping_add(up);
+            }
+        }
+        3 => {
+            for (pixel, up) in pixels {
+                for ((byte, left), &up) in pixel.iter_mut().zip(&mut left).zip(up) {
+                    *left = byte.wrapping_add(average(*left, up));
+                    *byte = *left;
+                }
+            }
+        }
+        4 => {
+            for (pixel, up) in pixels {
+                let before = left.iter_mut().zip(&mut up_left);
+                for ((byte, (left, up_left)), &up) in pixel.iter_mut().zip(before).zip(up) {
+                    *left = byte.wrapping_add(paeth(*left, up, *up_left));
+                    *byte = *left;
+                    *up_left = up;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
-/// The Paeth predictor (PNG specification, 9.4).
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let p = i16::from(a) + i16::from(b) - i16::from(c);
-    let (pa, pb, pc) = (
-        (p - i16::from(a)).abs(),
-        (p - i16::from(b)).abs(),
-        (p - i16::from(c)).abs(),
-    );
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
+/// Adds the filtered bytes of a row to `out`, given the row above it; a pixel of 0 stands
+/// before the pixels of each. `None` if they are of different lengths.
+fn filter_row(
+    filter: u8,
+    row: &[u8],
+    above: &[u8],
+    bytes_per_pixel: usize,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    let (bytes, up) = (row.get(bytes_per_pixel..)?, above.get(bytes_per_pixel..)?);
+    let (left, up_left) = (row.get(..bytes.len())?, above.get(..bytes.len())?);
+    let beside = bytes.iter().zip(left);
+    match filter {
+        1 => out.extend(beside.map(|(byte, &left)| byte.wrapping_sub(left))),
+        2 => out.extend(
+            bytes
+                .iter()
+                .zip(up)
+                .map(|(byte, &up)| byte.wrapping_sub(up)),
+        ),
+        3 => out.extend(
+            beside
+                .zip(up)
+                .map(|((byte, &left), &up)| byte.wrapping_sub(average(left, up))),
+        ),
+        4 => {
+            out.extend(beside.zip(up.iter().zip(up_left)).map(
+                |((byte, &left), (&up, &up_left))| byte.wrapping_sub(paeth(left, up, up_left)),
+            ))
+        }
+        _ => out.extend_from_slice(bytes),
     }
+    Some(())
+}
+
+/// What the filter type 3 predicts (PNG specification, 9.2).
+fn average(left: u8, up: u8) -> u8 {
+    ((u16::from(left) + u16::from(up)) / 2) as u8
+}
+
+/// The Paeth predictor (PNG specification, 9.4) of the bytes to the left, above and above to
+/// the left. It gives what the distances of the specification do: the larger of `a` and `b` if
+/// `c` is so low that `a + b - c` is nearest to that, the smaller if it is so high, else `c`.
+/// Without a branch, since on the rows of a photo no branch here can be foreseen.
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (low, high) = (a.min(b), a.max(b));
+    let turn = 3 * i16::from(c) - i16::from(a) - i16::from(b);
+    // All bits, or none.
+    let mask = |all: bool| u8::from(all).wrapping_neg();
+    let (is_high, is_low) = (mask(turn <= i16::from(low)), mask(i16::from(high) <= turn));
+    (high & is_high) | (!is_high & ((low & is_low) | (c & !is_low)))
 }
 
 /// The colour, as up to three 8-bit samples, and the alpha of pixel `i` of an unfiltered
@@ -2572,7 +2662,8 @@ pub(crate) mod tests {
             // The rows down to the end of the part, as they are read.
             let set = |part, check| {
                 let (read, _) = of.cost(part).unwrap();
-                of.cut(&rows[..read], part, check).unwrap().1
+                let mut out = Zlib::new(CUT_LEVEL, usize::MAX);
+                of.cut(&rows[..read], part, check, &mut out).unwrap()
             };
             assert!(set(part(0, 0, 3, 4), true), "{filtered}");
             assert!(set(part(0, 0, 4, 2), true), "{filtered}");
@@ -2585,8 +2676,8 @@ pub(crate) mod tests {
     #[test]
     fn cuts_parts_only_within_the_allowance() {
         // Half of 100 rows of 100 bytes and that of their filter type: the first 50 rows, or
-        // all, are read, and 50 rows compressed.
-        let read = |rows: u64| rows * 101 + 50 * 101;
+        // all, are read, and 50 rows compressed. The filters are undone of the rows down to
+        // the part's first, and below of the first pixel.
         let [top, bottom] = [[0, 0, 100, 50], [0, 50, 100, 50]];
         for (color_type, interlaced) in [(0, false), (0, true)] {
             let png = Png {
@@ -2595,11 +2686,14 @@ pub(crate) mod tests {
                 ..Png::new(100, 100, color_type, 8)
             };
             let image = Image::from_bytes(png.encode()).unwrap();
-            // Decoded, a row has no filter.
-            let filters = |rows| if interlaced { rows + 50 } else { 0 };
-            for (part, rows) in [(top, 50), (bottom, 100)] {
+            for (part, rows, whole) in [(top, 50, 1), (bottom, 100, 51)] {
                 let [x, y, w, h] = part;
-                let work = read(rows) - filters(rows);
+                let work = if interlaced {
+                    // Decoded, a row has no filter.
+                    rows * 100 + 50 * 100
+                } else {
+                    rows * 101 + 50 * 101 + whole * 101 + 49 * 2
+                };
                 let mut allowance = ImageAllowance::default().with_cutting(work);
                 assert_eq!(
                     image.part(x, y, w, h, &mut allowance),
@@ -2608,7 +2702,7 @@ pub(crate) mod tests {
                 let mut allowance = ImageAllowance::default().with_cutting(u64::MAX);
                 assert!(image.part(x, y, w, h, &mut allowance).is_ok());
                 let written = u64::MAX - allowance.cutting - work;
-                assert!(written > 0 && written % 20 == 0, "{written}");
+                assert!(written > 0 && written % 25 == 0, "{written}");
                 // Just enough, and one byte of the compressed part too few.
                 let mut allowance = ImageAllowance::default().with_cutting(work + written);
                 assert!(image.part(x, y, w, h, &mut allowance).is_ok());
@@ -2634,6 +2728,21 @@ pub(crate) mod tests {
             Err(Uncut::Allowance)
         );
         assert!(image.part(0, 0, 100, 2, &mut allowance).is_ok());
+        // Pixels of less than a byte: the filters of all the rows read are undone.
+        let image = Image::from_bytes(Png::new(100, 100, 0, 1).encode()).unwrap();
+        let work = 100 * 14 + 50 * 11 + 100 * 14;
+        let mut allowance = ImageAllowance::default().with_cutting(work - 1);
+        assert_eq!(
+            image.part(20, 50, 80, 50, &mut allowance),
+            Err(Uncut::Allowance)
+        );
+        assert_eq!(allowance.cutting, work - 1);
+        let mut allowance = ImageAllowance::default().with_cutting(work);
+        assert_eq!(
+            image.part(20, 50, 80, 50, &mut allowance),
+            Err(Uncut::Allowance)
+        );
+        assert_eq!(allowance.cutting, 0);
     }
 
     #[test]
@@ -2687,6 +2796,75 @@ pub(crate) mod tests {
                         assert_eq!(alpha, transparent.then_some(&expected_alpha[..]), "{case}");
                         assert!(!image.needs_pdf_15());
                     }
+                }
+            }
+        }
+    }
+
+    /// The Paeth predictor as the PNG specification writes it (9.4).
+    fn specified_paeth(a: u8, b: u8, c: u8) -> u8 {
+        let p = i32::from(a) + i32::from(b) - i32::from(c);
+        let [pa, pb, pc] = [a, b, c].map(|x| (p - i32::from(x)).abs());
+        if pa <= pb && pa <= pc {
+            a
+        } else if pb <= pc {
+            b
+        } else {
+            c
+        }
+    }
+
+    #[test]
+    fn predicts_as_paeth_for_all_bytes() {
+        for a in 0..=255 {
+            for b in 0..=255 {
+                // For one row of the table in one step, since a debug build is slow.
+                let ours: [u8; 256] = std::array::from_fn(|c| paeth(a, b, c as u8));
+                let specified = std::array::from_fn(|c| specified_paeth(a, b, c as u8));
+                assert_eq!(ours, specified, "{a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn filters_rows_as_the_specification_says_for_every_size_of_pixel() {
+        let mut state = 7_u32;
+        let mut noise = |length: usize| -> Vec<u8> {
+            let next = |_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (state >> 16) as u8
+            };
+            (0..length).map(next).collect()
+        };
+        for bytes_per_pixel in [1, 2, 3, 4, 6, 8] {
+            for pixels in [1, 2, 41] {
+                let length = bytes_per_pixel * pixels;
+                let (row, above) = (noise(length), noise(length));
+                for filter in 0..=4 {
+                    let filtered: Vec<u8> = (0..length)
+                        .map(|i| {
+                            let before =
+                                |row: &[u8]| i.checked_sub(bytes_per_pixel).map_or(0, |i| row[i]);
+                            let (a, b, c) = (before(&row), above[i], before(&above));
+                            row[i].wrapping_sub(match filter {
+                                0 => 0,
+                                1 => a,
+                                2 => b,
+                                3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                                _ => specified_paeth(a, b, c),
+                            })
+                        })
+                        .collect();
+                    let case = (bytes_per_pixel, pixels, filter);
+                    let mut back = filtered.clone();
+                    unfilter(filter, &mut back, &above, bytes_per_pixel);
+                    assert_eq!(back, row, "{case:?}");
+                    // With a pixel of 0 before each row.
+                    let padded = |row: &[u8]| [&vec![0; bytes_per_pixel][..], row].concat();
+                    let mut out = vec![filter];
+                    let (row, above) = (padded(&row), padded(&above));
+                    filter_row(filter, &row, &above, bytes_per_pixel, &mut out).unwrap();
+                    assert_eq!(out[1..], filtered, "{case:?}");
                 }
             }
         }
