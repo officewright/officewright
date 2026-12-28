@@ -12,9 +12,9 @@ use std::ops::Range;
 
 use crate::display::{DisplayItem, GlyphItem, LeaderItem, Point, rise_at};
 use crate::fonts::Fonts;
-use crate::ir::{AnchoredObject, Document, ObjectContent};
+use crate::ir::{AnchoredObject, Document, Inline, ObjectContent, Paragraph, ShapeGeometry};
 use crate::itemize::Item;
-use crate::lines::PieceKind;
+use crate::lines::{Piece, PieceKind, inline_at};
 use crate::metrics::{TypoRule, line_metrics};
 use crate::paragraph::ParagraphLayout;
 use crate::report::{Location, ReportKind};
@@ -74,18 +74,20 @@ impl PastEdges {
     }
 }
 
-/// The edges of a page of size `page` that the text and inline objects of `lines` of the
-/// paragraph laid out as `layout`, the first with its top left corner at `origin`, are drawn
-/// past.
+/// The edges of a page of size `page` that the text and inline objects of `lines` of
+/// `paragraph`, laid out as `layout`, the first with its top left corner at `origin`, are
+/// drawn past.
 ///
-/// From its baseline a line reaches up as far as its letters ([`LETTERS`]) and its inline
-/// objects, and down as far as the depth of its glyphs (`Line::glyph_descent`), so it counts
-/// even where its box ends within the body, as one of exact spacing whose text is lowered does
-/// (#677). Across it reaches from its first piece to its last. What draws nothing is not
+/// From its baseline the text of a line reaches up as far as its letters ([`LETTERS`]), and
+/// down as far as the depth of its glyphs (`Line::glyph_descent`), so it counts even where its
+/// box ends within the body, as one of exact spacing whose text is lowered does (#677). Across
+/// it reaches from its first piece to its last. An inline object is measured by itself, where
+/// it is drawn ([`object_bounds`]). What draws nothing is not
 /// measured: the line of an empty paragraph, whose depth is its mark's, one that only anchors
 /// a floating object, which has a place of its own, and the spaces that hang at a line's end.
 pub(crate) fn past_lines(
-    (document, layout, lines): (&Document, &ParagraphLayout, Range<usize>),
+    (document, paragraph): (&Document, &Paragraph),
+    (layout, lines): (&ParagraphLayout, Range<usize>),
     origin: Point,
     page: (f64, f64),
     fonts: &mut Fonts<'_>,
@@ -95,20 +97,30 @@ pub(crate) fn past_lines(
     for line in layout.lines.get(lines).unwrap_or(&[]) {
         let baseline = top + line.above.0 + line.baseline.0;
         top += line.advance();
-        // How far left, up from the baseline and right what the line draws reaches.
+        // How far left, up from the baseline and right the text of the line reaches.
         let mut reach: Option<(f64, f64, f64)> = None;
         // The line's ascent keeps it on the page as a rule, and the fonts need not be asked.
         let below_edge = baseline - line.ascent.0 >= 0.0;
-        for piece in line.pieces.iter().filter(|piece| !piece.hanging) {
+        // An object that its effects' room leaves no width hangs at the end of its line, and is
+        // drawn all the same.
+        let shown =
+            |piece: &&Piece| !piece.hanging || matches!(piece.kind, PieceKind::Object { .. });
+        for piece in line.pieces.iter().filter(shown) {
             let up = match piece.kind {
                 PieceKind::Text { .. } | PieceKind::Hyphen { .. } if below_edge => line.ascent.0,
                 PieceKind::Text { item, .. } | PieceKind::Hyphen { item, .. } => {
                     letters_top(document, layout, item, fonts).unwrap_or(line.ascent.0)
                 }
                 PieceKind::Object {
+                    item,
                     height: Some(height),
-                    ..
-                } => height.0,
+                } => {
+                    let at = (origin.x.0 + piece.x.0, baseline - height.0);
+                    if let Some(bounds) = object_bounds(paragraph, layout, item, at) {
+                        past.add(bounds, page);
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             let (start, end) = (piece.x.0, piece.x.0 + piece.width.0);
@@ -127,6 +139,64 @@ pub(crate) fn past_lines(
         }
     }
     past
+}
+
+/// Where the inline object of item `item` of `paragraph`, laid out as `layout`, is drawn, the
+/// top left corner of its place in the line at `at`: its frame, inside the room its effects
+/// take, a turned picture as it is turned, with what the line along it draws outside it.
+fn object_bounds(
+    paragraph: &Paragraph,
+    layout: &ParagraphLayout,
+    item: usize,
+    at: (f64, f64),
+) -> Option<Bounds> {
+    let Some(Item::Object(path)) = layout.itemized.items.get(item) else {
+        return None;
+    };
+    let Some(Inline::Object(object)) = inline_at(paragraph.inlines(), path) else {
+        return None;
+    };
+    let extent = object.effect_extent();
+    let size = (object.size().width().0, object.size().height().0);
+    let at = (at.0 + extent.left().0, at.1 + extent.top().0);
+    let [left, top, right, bottom] = turned(at, size, rotation(object.content()));
+    let (across, down) = line_reach(object.content(), size);
+    Some([left - across, top - down, right + across, bottom + down])
+}
+
+/// How far across and down the page the line that `content` draws along its frame of size
+/// `size`, or from corner to corner of it, reaches past that frame: the line is centred
+/// there, half of its width at each side (`display`).
+fn line_reach(content: &ObjectContent, (width, height): (f64, f64)) -> (f64, f64) {
+    let (half, slanted) = match content {
+        ObjectContent::Picture(_) => return (0.0, 0.0),
+        ObjectContent::TextBox(text_box) => {
+            let outline = text_box.outline();
+            (outline.map_or(0.0, |it| it.width().0 / 2.0), false)
+        }
+        ObjectContent::Shape(shape) => (
+            shape.line().map_or(0.0, |it| it.width().0 / 2.0),
+            shape.geometry() != ShapeGeometry::Rectangle,
+        ),
+    };
+    if !slanted {
+        return (half, half);
+    }
+    // Its ends are square to its own direction. One without a length draws nothing.
+    let length = width.hypot(height);
+    if length > 0.0 {
+        (half * height / length, half * width / length)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// How many degrees what `content` shows is turned.
+fn rotation(content: &ObjectContent) -> f64 {
+    match content {
+        ObjectContent::Picture(picture) => picture.rotation(),
+        _ => 0.0,
+    }
 }
 
 /// How far above the line's baseline the letters of text item `item` of `layout` reach:
@@ -214,11 +284,7 @@ fn turned(at: (f64, f64), (width, height): (f64, f64), rotation: f64) -> Bounds 
 /// `page`, a turned picture as it is turned.
 pub(crate) fn off_page(object: &AnchoredObject, at: (f64, f64), page: (f64, f64)) -> bool {
     let size = (object.size().width().0, object.size().height().0);
-    let rotation = match object.content() {
-        ObjectContent::Picture(picture) => picture.rotation(),
-        _ => 0.0,
-    };
-    let [left, top, right, bottom] = turned(at, size, rotation);
+    let [left, top, right, bottom] = turned(at, size, rotation(object.content()));
     right <= EPSILON || bottom <= EPSILON || left >= page.0 - EPSILON || top >= page.1 - EPSILON
 }
 

@@ -590,7 +590,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// `page`, by `at` onto it, and reports what of them is past the page's edges, once for
     /// each edge.
     ///
-    /// A table that `floats`, or holds one that does, wherever it is laid out, and one in one
+    /// A table that `floats`, or holds one that does, in the text or beside it, and one in one
     /// of several columns have one entry of their own for any edge, their borders and shading
     /// past the top or the bottom included: the first as [`display::table_position`] keeps
     /// one that fits its page on it, the second as one that keeps its widths may be wider

@@ -2071,8 +2071,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     }
                     painting.paint_with_space_before(lines.clone(), at, space, items);
                     floats.extend(painting.floats);
-                    let drawn = (self.document, &**layout, lines);
-                    past_lines(drawn, at, (page.width, page.height), self.fonts)
+                    let (of, drawn) = ((self.document, *paragraph), (&**layout, lines));
+                    past_lines(of, drawn, at, (page.width, page.height), self.fonts)
                         .report(self.fonts, &part.location);
                 }
                 (FramePart::Table(drawn, _) | FramePart::Floating(drawn, _), _) => {
