@@ -39,7 +39,7 @@ pdf = ["dep:officewright-metafile", "dep:officewright-pdf"]
 # Pinned exactly: HarfRust is 0.x, and the layout follows its API behind one private
 # module. `tracing` calls the layout before each lookup, which bounds the work a font can
 # make HarfRust do (#405); it adds no dependency.
-harfrust = { version = "=0.16.0", default-features = false, features = [
+harfrust = { version = "=0.16.2", default-features = false, features = [
   "std",
   "tracing",
 ] }
