@@ -26,6 +26,7 @@ import hashlib
 import importlib
 import json
 import sys
+from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -33,6 +34,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sweep  # noqa: E402
 
 FAMILIES = (1, 2, 3, 4, 5, 6, 7, 8, 9)
+# How many lines a check prints of what it found wrong.
+FINDINGS = 20
 
 
 def family(number: int):
@@ -194,6 +197,23 @@ def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int],
     return 1 if failed else 0
 
 
+def findings(wrong: list[str]) -> list[str]:
+    """The lines to print of what a check found wrong, each a case's label and its fault: one line
+    for all the cases with the same fault, under the label of the first, so that in a check of
+    fonts one that many cases miss does not crowd out the others. Past FINDINGS lines, the last
+    says how many cases the others would hold."""
+    faults: dict[str, list[str]] = defaultdict(list)
+    for finding in wrong:
+        label, _, fault = finding.partition(": ")
+        faults[fault].append(label)
+    lines = []
+    for fault, labels in list(faults.items())[:FINDINGS]:
+        more = f" and {len(labels) - 1} more" if len(labels) > 1 else ""
+        lines.append(f"{labels[0]}{more}: {fault}")
+    left = sum(len(labels) for labels in list(faults.values())[FINDINGS:])
+    return lines + ([f"cases not listed: {left}"] if left else [])
+
+
 def check(tables: Path) -> int:
     known = json.loads((tables / "S2.json").read_text("utf-8"))["cases"]
     checks = [("the known height of a line", *family(2).check(known))]
@@ -201,8 +221,8 @@ def check(tables: Path) -> int:
         rows = json.loads((tables / "S9.json").read_text("utf-8"))["cases"]
         checks += family(9).check(rows, known)
     for what, count, wrong in checks:
-        print("\n".join(wrong[:20]))
-        print(f"{what}: {count - len(wrong)} of {count} cases shown agree")
+        print("\n".join([*findings(wrong),
+                         f"{what}: {count - len(wrong)} of {count} cases shown agree"]))
     return 1 if any(wrong or not count for _, count, wrong in checks) else 0
 
 

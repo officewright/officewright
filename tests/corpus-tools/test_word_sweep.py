@@ -273,8 +273,9 @@ class Reader(unittest.TestCase):
         measured = {"held": True, "words": 3, "x": [72.0, 140.9, 172.5], "after": "",
                     "end": 175.1, "last": "i", "second": ["and", 72.0]}
         self.assert_agree(run.family(1), measured, {"x": [72.0, 141.4, 173.2], "end": 175.9}, (
-            {"x": [72.0, 140.9, 173.6]}, {"end": 176.2}, {"x": [72.0, 140.9]},
-            {"x": [72.1, 140.9, 172.5]}, {"x": []}, {"held": False}, {"words": 4}, {"second": ["and", 72.1]}))
+            {"x": [72.0, 140.9, 173.6]}, {"x": [72.0, 142.0, 172.5]}, {"end": 176.2},
+            {"x": [72.0, 140.9]}, {"x": [72.1, 140.9, 172.5]}, {"x": []}, {"held": False},
+            {"words": 4}, {"second": ["and", 72.1]}))
 
     def test_right_ends_of_lines_beside_an_object_may_drift(self):
         measured = {"pages": 1, "objects": [{"black": [76.3, 126.0, 276.9, 186.6]}],
@@ -429,7 +430,9 @@ class Reading(unittest.TestCase):
             self.record(name, json.dumps({"sha256": entry["sha256"], "word_build": build}))
         _, table = self.read()
         self.assertEqual(table["word_builds"], ["16.0.17928", "16.0.17932"])
-        lines = (self.tables / "S9.json").read_text("utf-8").splitlines()
+        text = (self.tables / "S9.json").read_text("utf-8")
+        self.assertEqual(text.count('"S9-0001":'), 1)
+        lines = text.splitlines()
         rows = [json.loads("{" + line.rstrip(",") + "}") for line in lines[1:-1]]
         self.assertEqual([list(row) for row in rows], [["S9-0001"], ["S9-0002"], ["S9-0003"]])
         self.assertEqual({k: v for row in rows for k, v in row.items()}, table["cases"])
@@ -688,6 +691,55 @@ class Control(unittest.TestCase):
                     if cases is not None:
                         Path(folder, f"{name}.json").write_text(json.dumps({"cases": cases}))
                 self.assertEqual(run.check(Path(folder)), code, rows)
+
+    def printed(self, *rows: dict) -> list[str]:
+        """What the command prints of the check of the fonts, its count with it."""
+        with tempfile.TemporaryDirectory() as folder, mock.patch("builtins.print") as said:
+            for name, cases in (("S2", self.known()),
+                                ("S9", {f"S9-{n}": row for n, row in enumerate(rows, 1)})):
+                Path(folder, f"{name}.json").write_text(json.dumps({"cases": cases}))
+            run.check(Path(folder))
+        lines = "\n".join(call.args[0] for call in said.call_args_list).splitlines()
+        first = lines.index("the known height of a line: 1 of 1 cases shown agree") + 1
+        last = next(n for n, line in enumerate(lines) if line.startswith("the fonts of family 9"))
+        return lines[first:last + 1]
+
+    def test_the_command_names_every_font_that_is_missing(self):
+        fonts = ("SimHei", "FangSong", "KaiTi")
+        rows = [self.row(font=font, found="SimSun") for font in fonts for _ in range(30)]
+        rows += [self.row(font="Georgia", found="Calibri"), self.row()]
+        self.assertEqual(self.printed(*rows), [
+            "S9-1 and 29 more: SimHei asked for, SimSun in the PDF",
+            "S9-31 and 29 more: FangSong asked for, SimSun in the PDF",
+            "S9-61 and 29 more: KaiTi asked for, SimSun in the PDF",
+            "S9-91: Georgia asked for, Calibri in the PDF",
+            "the fonts of family 9: 1 of 92 cases shown agree"])
+
+    def test_the_command_prints_what_each_check_found(self):
+        """Family 2's height and the control print their findings above their counts too."""
+        with tempfile.TemporaryDirectory() as folder, mock.patch("builtins.print") as said:
+            for name, cases in (("S2", {**self.known(), "S2-1": KnownHeight.row(14)}),
+                                ("S9", {"S9-1": self.row(off=1)})):
+                Path(folder, f"{name}.json").write_text(json.dumps({"cases": cases}))
+            self.assertEqual(run.check(Path(folder)), 1)
+        lines = "\n".join(call.args[0] for call in said.call_args_list).splitlines()
+        self.assertEqual(lines, [
+            "S2-1: a pitch of 14.000 pt, 13.432 by the formula",
+            "the known height of a line: 0 of 1 cases shown agree",
+            "the fonts of family 9: 1 of 1 cases shown agree",
+            "S9-1: SimSun at 12 pt has other lines than in family 2",
+            "the control of family 9: 0 of 1 cases shown agree"])
+
+    def test_the_command_says_how_many_cases_it_leaves_out(self):
+        """Twenty lines of findings are printed; the cases of the others are counted."""
+        twice = [self.row(found=f"Font{n}") for n in range(1, 23) for _ in range(2)]
+        for rows, left in ((twice[:40], []), (twice[:41], ["cases not listed: 1"]),
+                           (twice, ["cases not listed: 4"])):
+            lines = self.printed(*rows)
+            self.assertEqual(lines[19], "S9-39 and 1 more: SimSun asked for, Font20 in the PDF")
+            self.assertEqual(lines[20:-1], left)
+            self.assertEqual(lines[-1],
+                             f"the fonts of family 9: 0 of {len(rows)} cases shown agree")
 
 
 WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
