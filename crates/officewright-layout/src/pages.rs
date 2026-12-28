@@ -560,8 +560,9 @@ impl Totals {
     /// numbers its pages from 0 (MS-OI29500 2.1.489 a). A section counts the page it starts
     /// on when it is continuous, as the section before does (Word's render of
     /// `E-section-continuous-title.docx`; that a section whose first text goes on to the
-    /// next page starts there is a hypothesis, see `add_page`), and the blank page of its
-    /// odd or even start, a hypothesis until Word shows it (#298).
+    /// next page starts there is a hypothesis, see `add_page`). The blank page of an odd or
+    /// even start counts in the pages of the document but in no section's (Word's render
+    /// of `E-section-restart-parity.docx`).
     fn of(pages: usize, by_section: &[u32], document: &Document) -> Self {
         let count = |section: usize| by_section.get(section).copied().unwrap_or(0);
         let all = u32::try_from(pages).unwrap_or(u32::MAX);
@@ -1627,22 +1628,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // An odd or even start whose first page would have a number of the wrong parity
         // raises the number by one. The skipped number becomes a blank page only when the
         // section continues the numbering of the one before; the first section, and one
-        // that starts its numbering again, start on the next page, numbered one more
-        // (Word's renders of `E-section-odd.docx` and `E-section-odd-first.docx`, #301).
-        // Numbering that starts again at 0 is laid out as before those renders until Word
-        // shows it (#298): its number is not raised, and after the first section the
-        // skipped number is a blank page.
-        let raises = section
-            .page_numbering()
-            .start()
-            .is_some_and(|start| start > 0);
+        // that starts its numbering again, at 0 too, start on the next page, numbered one
+        // more (Word's renders of `E-section-odd.docx`, `E-section-odd-first.docx` and
+        // `E-section-restart-parity.docx`; that a first section numbered from 0 does so is
+        // a hypothesis).
+        let restarts = section.page_numbering().start().is_some();
         let wrong_parity = match section.start() {
             SectionStart::OddPage => self.next_number % 2 == 0,
             SectionStart::EvenPage => self.next_number % 2 == 1,
             _ => false,
         };
         let Some(current) = self.pages.last() else {
-            if wrong_parity && (raises || section.page_numbering().start().is_none()) {
+            if wrong_parity {
                 self.next_number = self.next_number.saturating_add(1);
             }
             self.new_page(index, section.page())?;
@@ -1669,7 +1666,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             }
             SectionStart::EvenPage | SectionStart::OddPage => {
                 if wrong_parity {
-                    if raises {
+                    if restarts {
                         self.next_number = self.next_number.saturating_add(1);
                     } else {
                         self.add_page(index, section.page(), true)?;
@@ -3052,14 +3049,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         for mut page in pages {
             // A page counts for its own section, and for every continuous one that starts
             // on it: Word's render of `E-section-continuous-title.docx` counts the page a
-            // continuous section starts on in that section's SECTIONPAGES as well.
+            // continuous section starts on in that section's SECTIONPAGES as well. A blank
+            // page before an odd or even start counts for none
+            // (`E-section-restart-parity.docx`).
             let last = self.last_section(&page);
-            for taken in self
-                .taken_by_section
-                .get_mut(page.section..=last)
-                .unwrap_or_default()
-            {
-                *taken = taken.saturating_add(1);
+            if !page.blank {
+                for taken in self
+                    .taken_by_section
+                    .get_mut(page.section..=last)
+                    .unwrap_or_default()
+                {
+                    *taken = taken.saturating_add(1);
+                }
             }
             self.taken += 1;
             // Its footnotes, now that nothing can add to them; their layouts are not needed
@@ -9701,15 +9702,55 @@ mod tests {
             let odd = document(|style| vec![section(style, SectionStart::OddPage, restart)]);
             assert_eq!(summary(&odd), [(0, number, false)], "{restart:?}");
         }
-        // Numbering that starts again at 0 is laid out as before #301 until Word shows it
-        // (#298): not raised in the first section, a blank page in a later one.
+        // Numbering that starts again at 0 is raised like any other, with no blank page
+        // (E-section-restart-parity).
         let zero = document(|style| {
             vec![
                 section(style, SectionStart::OddPage, Some(0)),
                 section(style, SectionStart::OddPage, Some(0)),
             ]
         });
-        assert_eq!(summary(&zero), [(0, 0, false), (1, 0, true), (1, 1, false)]);
+        assert_eq!(summary(&zero), [(0, 1, false), (1, 1, false)]);
+    }
+
+    #[test]
+    fn a_blank_page_counts_in_the_document_s_pages_and_in_no_section_s() {
+        use crate::ir::FieldKind;
+        // E-section-restart-parity: "page PAGE of NUMPAGES, SECTIONPAGES in this section"
+        // after a section restarted at 5 on an even page, then one that continues the
+        // numbering on an even page, behind a blank page.
+        let document = document(|style| {
+            let section = |start, restart, pages: usize| {
+                let footer = vec![fields(
+                    style,
+                    vec![
+                        FieldKind::Page,
+                        FieldKind::NumPages,
+                        FieldKind::SectionPages,
+                    ],
+                )];
+                let blocks = (0..pages)
+                    .map(|_| lines(style, 1, spacing(0.0, 0.0).with_page_break_before(true)));
+                Section::new(close_frames())
+                    .with_start(start)
+                    .with_page_numbering(crate::ir::PageNumbering::default().with_start(restart))
+                    .with_footers(HeaderFooterSet::default().with_primary(footer))
+                    .with_blocks(blocks.collect::<Vec<_>>())
+            };
+            vec![
+                section(SectionStart::NextPage, None, 1),
+                section(SectionStart::EvenPage, Some(5), 1),
+                section(SectionStart::EvenPage, None, 2),
+            ]
+        });
+        let (laid, _) = laid(&document, 100);
+        let footers: Vec<String> = laid
+            .expect("pages")
+            .pages
+            .iter()
+            .map(|page| texts(page).first().cloned().unwrap_or_default())
+            .collect();
+        assert_eq!(footers, ["151", "651", "", "852", "952"]);
     }
 
     #[test]
