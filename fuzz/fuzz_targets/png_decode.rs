@@ -2,7 +2,8 @@
 //! chunk reader, the decompression and its size checks, unfiltering, Adam7 interlacing
 //! and the split into colour and alpha; and cuts two parts out of them, which the last bytes of
 //! the input choose. A document that cuts the same parts as it is written, row by row or in
-//! several readings where few bytes of them are held at a time, must hold the same.
+//! several readings where few bytes of them are held at a time, must hold the same. Where the
+//! rows of the file go into the PDF as they are, bytes after their stream stay out of it.
 //!
 //! Each chunk's CRC is written anew before reading, so that a mutation of a chunk reaches
 //! the code behind the CRC check; the unit tests check the CRC check itself.
@@ -135,6 +136,53 @@ fn without_numbers(pdf: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// The PNG file `file` with `data` in the place of its image data, in two chunks.
+fn with_data(file: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = SIGNATURE.to_vec();
+    let mut data = Some(data);
+    let mut at = SIGNATURE.len();
+    while let Some(length) = file.get(at..at + 4) {
+        let length = u32::from_be_bytes(length.try_into().expect("four bytes"));
+        let end = at + 12 + usize::try_from(length).expect("a length");
+        if &file[at + 4..at + 8] != b"IDAT" {
+            out.extend(&file[at..end]);
+        } else if let Some(data) = data.take() {
+            for data in [&data[..data.len() / 2], &data[data.len() / 2..]] {
+                out.extend(u32::try_from(data.len()).expect("a length").to_be_bytes());
+                out.extend(b"IDAT");
+                out.extend(data);
+                out.extend([0; 4]);
+            }
+        }
+        if &file[at + 4..at + 8] == b"IEND" {
+            break;
+        }
+        at = end;
+    }
+    with_crcs(&out)
+}
+
+/// Checks that the image data in `pdf`, which draws the image of the PNG file `file` with the rows
+/// it has, is all that it needs: with other bytes after it, it gives the same PDF.
+fn check_data(file: &[u8], pdf: &[u8]) {
+    let objects = objects(pdf);
+    let image = objects.iter().find(|object| {
+        let entry = b"/Subtype /Image ";
+        object.windows(entry.len()).any(|bytes| bytes == entry)
+    });
+    let image = image.expect("an image object");
+    let start = image.windows(8).position(|bytes| bytes == b"\nstream\n");
+    let data = &image[start.expect("a stream") + 8..];
+    let data = data
+        .strip_suffix(b"\nendstream\nendobj\n")
+        .expect("its end");
+    let more = with_data(file, &[data, b"not of the image"].concat());
+    // The data may be shorter than that of the file, and give less room for an alpha.
+    if let Ok(image) = Image::from_bytes(more) {
+        assert!(drawn(&[image], usize::MAX) == pdf, "another image");
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     if !data.starts_with(SIGNATURE) {
         return;
@@ -177,6 +225,11 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(size, (chosen.width(), chosen.height()));
         cut.push(part);
     }
+    let pdf = drawn(&[image], usize::MAX);
+    // Neither an alpha channel nor interlacing (PNG specification, 11.2.2).
+    if matches!(file[25], 0 | 2 | 3) && file[28] == 0 {
+        check_data(&file, &pdf);
+    }
     let file = ImageFile::from_bytes(file).expect("the file reads again");
     let to_cut: Vec<Image> = chosen
         .iter()
@@ -185,5 +238,4 @@ fuzz_target!(|data: &[u8]| {
     let at_once = without_numbers(&drawn(&cut, usize::MAX));
     let as_written = without_numbers(&drawn(&to_cut, 1 << number(5, 20)));
     assert!(at_once == as_written, "{chosen:?}");
-    drawn(&[image], usize::MAX);
 });
