@@ -816,26 +816,26 @@ mod tests {
     /// would come out so, both are recorded as measured, whichever of the two moved.
     #[test]
     fn an_update_keeps_the_mean_ssim_at_or_above_the_lowest_page() {
-        let pages = |path: &str, mean: f64, lowest: f64| {
-            let mut result = scored(path, 0.99, mean);
+        let pages = |path: &str, text: f64, mean: f64, lowest: f64| {
+            let mut result = scored(path, text, mean);
             if let Some(scores) = &mut result.scores {
                 scores.ssim_min = lowest;
             }
             result
         };
         let baseline = Baseline::of(&Report::new(vec![
-            pages("the lowest page rises", 0.9925, 0.981),
-            pages("the mean falls", 0.95, 0.945),
-            pages("the lowest page rises to the mean", 0.95, 0.93),
-            pages("the lowest page rises, but not as far", 0.95, 0.9),
-            pages("the mean falls, but not as far", 0.95, 0.9),
+            pages("the lowest page rises", 0.99, 0.9925, 0.981),
+            pages("the mean falls", 0.99, 0.95, 0.945),
+            pages("the lowest page rises to the mean", 0.99, 0.95, 0.93),
+            pages("the lowest page rises, but not as far", 0.99, 0.95, 0.9),
+            pages("the mean falls, but not as far", 0.99, 0.95, 0.9),
         ]));
         let updated = baseline.updated(&Report::new(vec![
-            pages("the lowest page rises", 0.9981, 0.9945),
-            pages("the mean falls", 0.939, 0.938),
-            pages("the lowest page rises to the mean", 0.955, 0.95),
-            pages("the lowest page rises, but not as far", 0.955, 0.94),
-            pages("the mean falls, but not as far", 0.93, 0.895),
+            pages("the lowest page rises", 0.985, 0.9981, 0.9945),
+            pages("the mean falls", 0.985, 0.939, 0.938),
+            pages("the lowest page rises to the mean", 0.985, 0.955, 0.95),
+            pages("the lowest page rises, but not as far", 0.985, 0.955, 0.94),
+            pages("the mean falls, but not as far", 0.985, 0.93, 0.895),
         ]));
         let recorded = |path: &str| {
             let scores = &updated.scores[path];
@@ -850,6 +850,7 @@ mod tests {
             (0.95, 0.94)
         );
         assert_eq!(recorded("the mean falls, but not as far"), (0.93, 0.9));
+        // The other scores stay each for itself.
         for scores in updated.scores.values() {
             assert_eq!(scores["text_score"], 0.99);
         }
