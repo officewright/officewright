@@ -19,22 +19,6 @@ pub enum GenericFamily {
     Monospace,
 }
 
-impl GenericFamily {
-    /// The generic family of a common font, by its name alone, installed or not: of the
-    /// fonts of Windows and Office, of their free substitutes and of the fonts a request
-    /// [falls back](FontBook::resolve) to. `None` for a font this crate does not know.
-    ///
-    /// ```
-    /// use officewright_font::GenericFamily;
-    ///
-    /// assert_eq!(GenericFamily::of_family("Georgia"), Some(GenericFamily::Serif));
-    /// assert_eq!(GenericFamily::of_family("Company Sans"), None);
-    /// ```
-    pub fn of_family(family: &str) -> Option<Self> {
-        Known::of(&name_key(family), false).generic
-    }
-}
-
 /// The font a document asks for: a family name as the document stores it, and the
 /// style of the text.
 ///
@@ -2055,27 +2039,6 @@ mod tests {
             }
         }
         assert!(STYLE_WORDS.is_sorted(), "{STYLE_WORDS:?}");
-    }
-
-    #[test]
-    fn the_generic_family_of_a_common_font_is_known_by_its_name() {
-        for (family, generic) in [
-            ("Verdana", Some(GenericFamily::SansSerif)),
-            (" georgia ", Some(GenericFamily::Serif)),
-            ("Consolas", Some(GenericFamily::Monospace)),
-            // Of a pair of fonts with one design, either.
-            ("Calibri", Some(GenericFamily::SansSerif)),
-            ("Carlito", Some(GenericFamily::SansSerif)),
-            ("Cambria", Some(GenericFamily::Serif)),
-            ("Caladea", Some(GenericFamily::Serif)),
-            // A font a request falls back to, and a name Windows takes for another's.
-            ("DejaVu Sans Mono", Some(GenericFamily::Monospace)),
-            ("Times New Roman CYR", Some(GenericFamily::Serif)),
-            ("Company Sans", None),
-            ("", None),
-        ] {
-            assert_eq!(GenericFamily::of_family(family), generic, "{family}");
-        }
     }
 
     #[test]

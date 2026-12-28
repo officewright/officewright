@@ -221,14 +221,18 @@ const WINGDINGS: [(u8, char); 10] = [
     (0xFC, '\u{2713}'), // check mark
 ];
 
-/// Other symbol fonts that come with Windows and Office, in lower case: their characters
-/// are codes of pictures, which no table here gives Unicode characters.
-const OTHERS: [&str; 5] = [
+/// Other symbol fonts, in lower case: those that come with Windows and Office, and Zapf
+/// Dingbats, one of the standard fonts of PDF, by the names documents have for it. Their
+/// characters are codes of pictures, which no table here gives Unicode characters.
+const OTHERS: [&str; 8] = [
+    "itc zapf dingbats",
     "marlett",
     "mt extra",
     "webdings",
     "wingdings 2",
     "wingdings 3",
+    "zapf dingbats",
+    "zapfdingbats",
 ];
 
 /// Whether `family` is known by its name to be a symbol font.

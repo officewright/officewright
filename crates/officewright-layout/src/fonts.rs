@@ -173,25 +173,15 @@ impl<'a> Fonts<'a> {
         Choice { symbol, ..choice }
     }
 
-    /// Whether a family that is not installed is known to be a symbol font: by its name, or
-    /// else by the other name the document's font table gives it, or, where neither is a
-    /// common font's, by the character set the table gives ([`FontDesign::Symbol`]), as it
-    /// does for Wingdings 2 in `letter-dol-cobra-election-notice`. Some tables give that
-    /// character set for a common text font too, such as Times New Roman. Word has those
-    /// fonts, and goes by the font: the copies it saved again have the character set of
-    /// Symbol and Wingdings where the documents gave another.
+    /// Whether a family that is not installed is known to be a symbol font, by its name or by
+    /// the other name the document's font table gives it. The character set the table gives
+    /// ([`FontDesign::Symbol`]) does not tell: tables give the one of symbols to common text
+    /// fonts too, as LibreOffice does for a font whose first text is a `w:sym`, and what Word
+    /// does with a font it does not know waits for the reference of `E-missing-fonts`, case 62.
     fn is_symbol(&self, family: &str) -> bool {
         let described = self.described.get(&family.trim().to_lowercase());
         let other_name = described.and_then(FontDescription::alternative_name);
-        for name in [Some(family), other_name].into_iter().flatten() {
-            if is_symbol_family(name) {
-                return true;
-            }
-            if GenericFamily::of_family(name).is_some() {
-                return false;
-            }
-        }
-        described.is_some_and(|font| font.design() == FontDesign::Symbol)
+        is_symbol_family(family) || other_name.is_some_and(is_symbol_family)
     }
 
     /// A loaded face, ready to shape with.

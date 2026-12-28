@@ -2703,12 +2703,11 @@ mod tests {
         // Text in capitals in a symbol font Word has and the book does not is not
         // capitalized, and reads as its codes: Word's PDF reads symbol 00A3 of Wingdings 2
         // as U+F0A3 (`letter-dol-cobra-election-notice`), and "abc" in capitals in a symbol
-        // font as U+F061 to U+F063 (`E-symbol-font`, case 13). So is text in a font the
-        // document's font table calls a symbol font (`w:charset` 02); but not in a common text
-        // font, whatever the table says, with its free substitute installed (Times New Roman)
-        // or not (Arial, Cambria) or without one (Verdana), nor in a font nothing is known
-        // of. The other name the table gives (`w:altName`) counts where the font's own is not
-        // known: that of a text font installed or not, of a symbol font installed or not.
+        // font as U+F061 to U+F063 (`E-symbol-font`, case 13). The font's own name tells, or
+        // the other name the document's font table gives it (`w:altName`), whose font may be
+        // installed or not. The character set the table gives (`w:charset` 02) does not: it
+        // is there for text fonts too, with their free substitute installed (Times New
+        // Roman) or not (Arial), or without one (Verdana, SimSun, MS Gothic).
         let serif = crate::testing::with_family(minimal(), "Liberation Serif");
         let sans = crate::testing::with_family(minimal(), "DejaVu Sans");
         let codes = crate::testing::with_family(
@@ -2721,7 +2720,10 @@ mod tests {
             ("Arial", None, FontDesign::Symbol),
             ("Times New Roman", None, FontDesign::Symbol),
             ("Verdana", None, FontDesign::Symbol),
-            ("Cambria", None, FontDesign::Symbol),
+            ("SimSun", None, FontDesign::Symbol),
+            // The table LibreOffice writes has two entries for such a font.
+            ("MS Gothic", None, FontDesign::Symbol),
+            ("MS Gothic", None, FontDesign::Unknown),
             ("Company Text", None, FontDesign::Serif),
             ("Company Sans", Some("Arial"), FontDesign::Symbol),
             ("Company Verdana", Some("Verdana"), FontDesign::Symbol),
@@ -2733,7 +2735,6 @@ mod tests {
                 FontDesign::Unknown,
             ),
             ("Wingdings 3", Some("Times New Roman"), FontDesign::Unknown),
-            ("Tahoma", Some("Wingdings 2"), FontDesign::Symbol),
         ] {
             let font = FontDescription::new(name)
                 .with_alternative_name(other_name.map(Into::into))
@@ -2746,17 +2747,20 @@ mod tests {
             ("Webdings", true),
             ("MT Extra", true),
             ("Marlett", true),
-            ("company pictures", true),
+            ("ITC Zapf Dingbats", true),
+            ("ZapfDingbats", true),
+            ("Zapf Dingbats", true),
+            ("company pictures", false),
             ("Arial", false),
             ("Times New Roman", false),
             ("Verdana", false),
-            ("Cambria", false),
+            ("SimSun", false),
+            ("MS Gothic", false),
             ("Company Sans", false),
             ("Company Verdana", false),
             ("Company Test", false),
             ("Company Signs", true),
             ("Company Codes", true),
-            ("Tahoma", false),
             ("Company Text", false),
             ("Elsewhere", false),
         ] {
