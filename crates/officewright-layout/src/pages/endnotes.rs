@@ -55,8 +55,8 @@ use officewright_core::Pt;
 
 use super::footnotes::{At, MAX_SEPARATORS, NoteLayout, Special, report_separators_left_out};
 use super::{
-    EPSILON, Flowed, Page, PageSink, Pager, Walk, layout_cost, page_box, report_list_formats,
-    space_laid_above, stack_space, trailing_space,
+    Content, EPSILON, Flowed, LINE_KEPT, PARAGRAPH_KEPT, Page, PageSink, Pager, Walk, layout_cost,
+    page_box, report_list_formats, space_laid_above, stack_space, trailing_space,
 };
 use crate::display::Point;
 use crate::error::Result;
@@ -66,7 +66,8 @@ use crate::ir::{
 };
 use crate::itemize::{FieldValues, computed, hidden};
 use crate::lines::Line;
-use crate::lists::Counters;
+use crate::lists::{Counters, Label};
+use crate::paragraph;
 use crate::report::{Location, ReportKind, Step};
 
 /// What of the endnotes a paragraph or table of the flow is.
@@ -93,10 +94,62 @@ impl Endnote {
     }
 }
 
+/// About the most characters a page number below a million has in words, which each field that
+/// shows one counts in [`separator_cost`].
+const NUMBER: usize = 64;
+
+/// What the separator of endnotes `blocks`, which gave `flowed` of the flow, costs in a
+/// section, as [`MAX_SEPARATORS`] counts it: its content by [`layout_cost`]; what that leaves
+/// out, the characters of its list labels and of the page numbers its fields show, before
+/// they are laid out; and what each of its paragraphs keeps, an empty one too, as in the
+/// layouts of the other special notes.
+fn separator_cost(document: &Document, blocks: &[Block], flowed: &[Flowed<'_>]) -> usize {
+    let characters = |label: &Label| label.text.chars().count();
+    let labels = flowed.iter().map(|part| match &part.content {
+        Content::Paragraph(_, label) => label.as_ref().map_or(0, characters),
+        Content::Table(_, labels) => labels.iter().flatten().map(characters).sum(),
+    });
+    labels.fold(
+        layout_cost(document, blocks).saturating_add(unseen_cost(document, blocks, true)),
+        usize::saturating_add,
+    )
+}
+
+/// What the paragraphs of `blocks`, those of tables and, when `boxes` holds, of text boxes
+/// included, keep each, and their fields show ([`NUMBER`]).
+fn unseen_cost(document: &Document, blocks: &[Block], boxes: bool) -> usize {
+    let of_paragraph = |inlines: &[Inline]| {
+        inlines
+            .iter()
+            .map(|inline| match inline {
+                _ if hidden(document, inline) => 0,
+                Inline::Field(field) if computed(field.kind()) => NUMBER,
+                _ => paragraph::text_box(inline)
+                    .filter(|_| boxes)
+                    .map_or(0, |(text_box, _)| {
+                        unseen_cost(document, text_box.blocks(), false)
+                    }),
+            })
+            .fold(PARAGRAPH_KEPT + LINE_KEPT, usize::saturating_add)
+    };
+    blocks
+        .iter()
+        .map(|block| match block {
+            Block::Paragraph(paragraph) => of_paragraph(paragraph.inlines()),
+            Block::Table(table) => table
+                .rows()
+                .iter()
+                .flat_map(|row| row.cells())
+                .map(|cell| unseen_cost(document, cell.blocks(), boxes))
+                .fold(0, usize::saturating_add),
+        })
+        .fold(0, usize::saturating_add)
+}
+
 /// The endnotes of the sections walked so far: those seen, those that wait for the end of
-/// the document, what laying out their separator costs, once the first is, and what those
-/// after the first, which each section with notes at its end repeats, take of
-/// [`MAX_SEPARATORS`].
+/// the document, what their separator costs ([`separator_cost`]), once the first is in the
+/// flow, and what those after the first, which each section with notes at its end repeats,
+/// take of [`MAX_SEPARATORS`].
 #[derive(Default)]
 pub(super) struct Endnotes {
     seen: HashSet<NoteId>,
@@ -208,18 +261,12 @@ impl Endnotes {
             Ok(())
         };
         let separator = document.note_separators(NoteKind::Endnote).separator();
-        let cost = match self.separator {
-            None => {
-                self.separator = Some(layout_cost(document, separator));
-                0
-            }
-            Some(cost) => cost,
-        };
-        let spent = self.spent.saturating_add(cost);
+        let spent = self.spent.saturating_add(self.separator.unwrap_or(0));
         if spent > MAX_SEPARATORS {
             report_separators_left_out(fonts, NoteKind::Endnote);
         } else {
             self.spent = spent;
+            let start = out.len();
             story(
                 out,
                 fonts,
@@ -227,6 +274,10 @@ impl Endnotes {
                 &[Step::Field("endnote_separators"), Step::Field("separator")],
                 Endnote::Separator,
             )?;
+            if self.separator.is_none() {
+                let flowed = out.get(start..).unwrap_or_default();
+                self.separator = Some(separator_cost(document, separator, flowed));
+            }
         }
         let mut from = None;
         for note in self.waiting.drain(..) {
