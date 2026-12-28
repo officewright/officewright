@@ -308,7 +308,13 @@ mod tests {
             let write = |room: usize| {
                 let mut out = Zlib::new(2, room);
                 let mut pieces = data.chunks(piece);
-                let fits = pieces.all(|piece| out.write(piece).is_some());
+                let fits = pieces.all(|piece| {
+                    let fits = out.write(piece).is_some();
+                    // The stream grows by an eighth, or by what the compressor gives at once.
+                    let (long, room) = (out.stream.len(), out.stream.capacity());
+                    assert!(room <= long + (long / 8).max(1 << 17), "{room} for {long}");
+                    fits
+                });
                 // No more waits than one piece, or what came at once.
                 assert!(out.waiting.capacity() <= 2 * Zlib::PIECE.max(piece));
                 (fits, out.finish(), pieces.len())
