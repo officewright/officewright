@@ -17,7 +17,8 @@
 //! space before the separator is not counted.
 //!
 //! Which lines and notes a page takes follows from the Word sweep's family 5 (#727): 1027
-//! cases in modes 12, 14 and 15, all of which the layout puts on the pages Word does.
+//! cases in modes 12, 14 and 15, all of which the layout puts on the pages Word does, as it
+//! does the 378 held out to check the rule.
 //!
 //! - The lines of a paragraph go on the page in blocks that end where a page may end in the
 //!   paragraph: with widow control after its second line, its third and so on up to the last
@@ -33,7 +34,9 @@
 //!   between the lines of a paragraph where its widow control lets it, which leaves at least
 //!   two of its lines on each side (`E-footnote-no-room.docx` cases 01 and 03 cut, 02 does
 //!   not); the continuation notice goes under the part cut (`E-footnote-long-notice.docx`).
-//!   The notes the block references after the one cut go wholly on the next page.
+//!   The notes the block references after the one cut go wholly on the next page (page 14
+//!   of `business/form-ec-state-aid-notification-el`: a paragraph of three lines, note 18 of
+//!   its second line cut, note 19 of its third on page 15).
 //! - A block whose note cannot start on the page, where not even its first part fits, goes
 //!   to the next page with it (`E-footnote-no-room.docx` and `-14`, cases 02 and 04). Before
 //!   Word 2013 the first block of a paragraph stays all the same on a page that holds a note

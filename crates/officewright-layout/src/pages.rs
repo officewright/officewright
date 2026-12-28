@@ -16310,8 +16310,8 @@ mod tests {
         // line, then a paragraph of one line. Under the second line four lines of the note
         // fit; the third line goes to the next page with its note, in every mode. With widow
         // control the three lines are one block, whose notes go under the third: three lines
-        // of the first note fit there, and the second goes wholly to the next page (the Word
-        // sweep's family 5, #727).
+        // of the first note fit there, and the second goes wholly to the next page (page 14
+        // of `business/form-ec-state-aid-notification-el`; the Word sweep's family 5, #727).
         let lay = |mode: CompatMode, widow: bool| {
             let document = with_notes_in(
                 mode,
@@ -17474,11 +17474,12 @@ mod tests {
     #[test]
     fn before_word_2013_a_row_keeps_the_lines_that_fit_above_the_space_after_the_notes() {
         use crate::ir::NotePosition;
-        // A line referencing note A, with 15 pt after it, then a row of ten
-        // paragraphs of one line, whose first references B and third C. The separator, A, the space after it and B take
-        // the body's last 75 pt, from 105, the space after A no longer ending the notes:
-        // line 3 (80 to 100) fits above them, but C cannot start under it. Word 2007 keeps
-        // it, with lines 1 and 2, and sends C wholly to the next page, where the row goes on.
+        // A line referencing note A, with 15 pt after it, then a row of ten paragraphs of
+        // one line, whose first references B and third C. The separator, A, the space after
+        // it and B take the body's last 75 pt, from 105, the space after A no longer ending
+        // the notes: line 3 (80 to 100) fits above them, but C cannot start under it. Word
+        // 2007 keeps it, with lines 1 and 2, and sends C wholly to the next page, where the
+        // row goes on.
         // With 10 pt after B, which then ends the notes, from 95, line 3 goes on too.
         let lay = |after: f64| {
             let document = with_notes_in(
