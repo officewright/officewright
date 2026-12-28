@@ -1329,8 +1329,8 @@ fn down(x: f64, top: f64, count: usize) -> Vec<(f64, f64)> {
 }
 
 /// What the report says of a section in columns with footnotes.
-const NOTES_APART: &str = "the footnotes of a page in columns are not set in one block across its \
-                           foot: each stands in the column of its reference";
+const NOTES_APART: &str = "footnotes in columns stand in the column of their reference, where Word \
+                           sets those of a page in one block across its foot";
 
 #[test]
 fn each_section_in_columns_with_footnotes_is_reported() {

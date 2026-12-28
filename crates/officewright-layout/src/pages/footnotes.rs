@@ -1596,8 +1596,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             self.fonts.report_once_at(
                 ReportKind::FeatureUnsupported,
                 &location,
-                "the footnotes of a page in columns are not set in one block across its foot: \
-                 each stands in the column of its reference"
+                "footnotes in columns stand in the column of their reference, where Word sets \
+                 those of a page in one block across its foot"
                     .to_owned(),
             );
         }
