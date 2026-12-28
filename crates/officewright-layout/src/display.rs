@@ -603,10 +603,10 @@ impl Painting<'_, '_, '_> {
         let lines = self.layout.lines.get(lines).unwrap_or(&[]);
         self.bars(lines, origin, &mut front);
         let mut tables = SourceTables::default();
-        // An exact height of 0 or less is laid out as single lines.
+        // Also one of 0 or less, laid out as single lines, whose box is the whole line too.
         let exact = matches!(
             self.paragraph.props().spacing().line(),
-            LineSpacing::Exact(height) if height.0 > 0.0
+            LineSpacing::Exact(_)
         );
         // Word underlines the spaces at the end of a line only with this legacy option.
         let trailing = self
