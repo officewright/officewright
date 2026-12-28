@@ -77,14 +77,15 @@ use officewright_core::Pt;
 
 use super::columns::{MAX_COLUMN_LAID, NOTE_LAID_SHARE};
 use super::{
-    Area, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, last_page_field,
+    Area, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, drawn, last_page_field,
     layout_cost, page_box, report_glyphs_past_edge, report_list_formats, space_laid_above,
     stack_space, trailing_space,
 };
 use crate::display::{DisplayItem, Float, PageBox, Painting, Point};
 use crate::error::Result;
 use crate::ir::{
-    Block, CompatMode, Inline, NoteId, NoteKind, NotePosition, PageSetup, Paragraph, Table,
+    Block, CompatMode, Document, Inline, NoteId, NoteKind, NotePosition, PageSetup, Paragraph,
+    Table,
 };
 use crate::itemize::{FieldValues, Item};
 use crate::lines::{PieceKind, inline_at};
@@ -96,6 +97,13 @@ use crate::tables::{self, Prepared, TrialLine};
 /// The steps of the search for the room of a table's piece whose footnotes start on its
 /// page: each halves what is left of the room, to well under a point.
 const ROOM_STEPS: usize = 32;
+
+/// The most the separators and continuation notices of footnotes lay out, by [`layout_cost`],
+/// for each width of a page, and draw, by [`drawn`], or by [`layout_cost`] where that is
+/// more, on every page, all together: one that no longer fits is left out, which is
+/// reported. Every page with notes repeats them, so without it a long one would cost its
+/// length on each (#889).
+const MAX_SEPARATORS: usize = 1 << 20;
 
 /// How near the room its notes leave the search must land for the piece to take that room
 /// exactly: far more than the search's last step, far less than a line.
@@ -124,13 +132,15 @@ pub(super) struct At {
 /// `width`: its paragraphs and tables, each with its top from the top of the first, and the
 /// height from the top of the first to the bottom of the last. Of a footnote also what
 /// laying it out costs, by `layout_cost`, and where it has a `PAGE` field, the number of the
-/// page it was laid out for and the place of the last such field.
+/// page it was laid out for and the place of the last such field; of a special note, which
+/// it is.
 pub(super) struct NoteLayout<'d> {
     parts: Vec<(Flowed<'d>, FramePart, f64)>,
     height: f64,
     width: f64,
     cost: usize,
     number: Option<(u32, At)>,
+    special: Option<Special>,
 }
 
 impl<'d> NoteLayout<'d> {
@@ -529,12 +539,57 @@ pub(super) enum Special {
     ContinuationNotice,
 }
 
+impl Special {
+    /// Its paragraphs and tables in `document`, and the name of their field.
+    fn content(self, document: &Document) -> (&[Block], &'static str) {
+        let separators = document.note_separators(NoteKind::Footnote);
+        match self {
+            Self::Separator => (separators.separator(), "separator"),
+            Self::ContinuationSeparator => (
+                separators.continuation_separator(),
+                "continuation_separator",
+            ),
+            Self::ContinuationNotice => (separators.continuation_notice(), "continuation_notice"),
+        }
+    }
+}
+
 /// The footnotes laid out so far in a pass, by note, while their page may still change: for
 /// each width, and with a `PAGE` field for each page.
 pub(super) type NoteLayouts<'d> = HashMap<NoteId, Vec<Rc<NoteLayout<'d>>>>;
 
-/// The special notes laid out, by the bits of their width.
-pub(super) type Specials<'d> = HashMap<(u64, Special), Rc<NoteLayout<'d>>>;
+/// The special notes of footnotes: those laid out, by the bits of their width; what they may
+/// still lay out and draw, [`MAX_SEPARATORS`] at first; and what each costs, laid out at a
+/// width or drawn on a page: [`layout_cost`], or the most it has drawn where that is more.
+/// None of it is kept at checkpoints: going back does not undo what was laid out, and never
+/// reaches a page whose notes are drawn.
+pub(super) struct Specials<'d> {
+    laid: HashMap<(u64, Special), Rc<NoteLayout<'d>>>,
+    budget: usize,
+    costs: HashMap<Special, usize>,
+}
+
+impl<'d> Specials<'d> {
+    pub(super) fn new(document: &'d Document) -> Self {
+        let costs = [
+            Special::Separator,
+            Special::ContinuationSeparator,
+            Special::ContinuationNotice,
+        ]
+        .map(|special| (special, layout_cost(document, special.content(document).0)));
+        Self {
+            laid: HashMap::new(),
+            budget: MAX_SEPARATORS,
+            costs: HashMap::from(costs),
+        }
+    }
+
+    /// What `special` costs, unless that is more than is left.
+    fn affordable(&self, special: Special) -> Option<usize> {
+        let cost = self.costs.get(&special).copied().unwrap_or(0);
+        (cost <= self.budget).then_some(cost)
+    }
+}
 
 /// Whether `table` references a footnote in a cell, nested tables' included.
 pub(super) fn has_footnote(document: &crate::ir::Document, table: &Table, depth: usize) -> bool {
@@ -1431,28 +1486,35 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 
     /// Special note `special` of footnotes laid out at the width of the current page's
-    /// body, as the footnotes of section `section` show it.
+    /// body, as the footnotes of section `section` show it: nothing where it is left out for
+    /// what it costs.
     fn special_layout(&mut self, special: Special, section: usize) -> Result<Rc<NoteLayout<'d>>> {
-        let key = (self.body()?.width.0.to_bits(), special);
-        if let Some(laid) = self.specials.get(&key) {
+        let width = self.body()?.width.0;
+        let Some(cost) = self.specials.affordable(special) else {
+            self.report_separators_left_out();
+            return Ok(Rc::new(NoteLayout {
+                parts: Vec::new(),
+                height: 0.0,
+                width,
+                cost: 0,
+                number: None,
+                special: None,
+            }));
+        };
+        let key = (width.to_bits(), special);
+        if let Some(laid) = self.specials.laid.get(&key) {
             return Ok(Rc::clone(laid));
         }
-        let separators = self.document.note_separators(NoteKind::Footnote);
-        let (blocks, field) = match special {
-            Special::Separator => (separators.separator(), "separator"),
-            Special::ContinuationSeparator => (
-                separators.continuation_separator(),
-                "continuation_separator",
-            ),
-            Special::ContinuationNotice => {
-                (separators.continuation_notice(), "continuation_notice")
-            }
-        };
+        self.specials.budget -= cost;
+        let (blocks, field) = special.content(self.document);
         let mut location = Location::default();
         location.push(Step::Field("footnote_separators"));
         location.push(Step::Field(field));
-        let laid = Rc::new(self.lay_out_note(blocks, location, section, None)?);
-        self.specials.insert(key, Rc::clone(&laid));
+        let laid = Rc::new(NoteLayout {
+            special: Some(special),
+            ..self.lay_out_note(blocks, location, section, None)?
+        });
+        self.specials.laid.insert(key, Rc::clone(&laid));
         Ok(laid)
     }
 
@@ -1500,6 +1562,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             width: width.0,
             cost: 0,
             number: None,
+            special: None,
         })
     }
 
@@ -1586,9 +1649,41 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 None => 0.0,
             };
             let origin = Point { x, y: Pt(top + y) };
-            let span = ((from, to), space);
-            self.paint_note(layout, span, origin, page_box, (&mut items, &mut floats));
             above = (layout.ending(to), bottom);
+            // Drawing the pages before may have used up what this page's separator or notice
+            // was laid out for: it is left out, and its room stays.
+            let affordable = layout
+                .special
+                .map(|special| (special, self.specials.affordable(special)));
+            if let Some((_, None)) = affordable {
+                self.report_separators_left_out();
+                continue;
+            }
+            let (mut its_items, mut its_floats) = (Vec::new(), Vec::new());
+            let span = ((from, to), space);
+            self.paint_note(
+                layout,
+                span,
+                origin,
+                page_box,
+                (&mut its_items, &mut its_floats),
+            );
+            if let Some((special, Some(cost))) = affordable {
+                let cost = its_items
+                    .iter()
+                    .chain(its_floats.iter().flat_map(|float| &float.items))
+                    .map(drawn)
+                    .fold(0, usize::saturating_add)
+                    .max(cost);
+                self.specials.costs.insert(special, cost);
+                let Some(rest) = self.specials.budget.checked_sub(cost) else {
+                    self.report_separators_left_out();
+                    continue;
+                };
+                self.specials.budget = rest;
+            }
+            items.extend(its_items);
+            floats.extend(its_floats);
         }
         page.items.extend(items);
         page.floats.extend(floats);
@@ -1689,6 +1784,19 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 (FramePart::Paragraph(..), Content::Table(..)) => {}
             }
         }
+    }
+
+    /// Reports, once, that separators and continuation notices of footnotes are left out past
+    /// what they may lay out and draw.
+    fn report_separators_left_out(&mut self) {
+        self.fonts.report_once(
+            ReportKind::Overflow,
+            &Location::default(),
+            format!(
+                "separators and continuation notices of footnotes are left out past \
+                 {MAX_SEPARATORS} glyphs, characters, shapes and pieces on all pages together"
+            ),
+        );
     }
 
     /// Reports, once, that the continuation notice under a part of footnote `note` cut on a

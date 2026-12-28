@@ -36,6 +36,9 @@ const HORIZONTAL_SCALE: (f64, f64) = (0.01, 10.0);
 /// The largest skew, as a tangent: 45 degrees either way.
 const MAX_SKEW: f64 = 1.0;
 
+/// The largest rotation in degrees: a full turn either way.
+const MAX_ROTATION: f64 = 360.0;
+
 /// A glyph of a [`GlyphRun`] and where it is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlacedGlyph {
@@ -83,7 +86,8 @@ impl PlacedGlyph {
 /// The glyphs are drawn in their order, each at its own position: nothing is measured,
 /// kerned or shaped here. A run also has a font size, a colour, a horizontal scale that
 /// stretches or squeezes its glyphs (Word's character scale), a skew that slants them
-/// (synthetic italic), and a stroke around the outlines (synthetic bold).
+/// (synthetic italic), a stroke around the outlines (synthetic bold), and a rotation that
+/// turns it as a whole (the labels of a chart's upright axis).
 ///
 /// One of the drawing primitives the layout engine paints with: public, but exempt from
 /// semantic versioning until officewright 1.0 (feature `unstable-drawing`).
@@ -120,6 +124,8 @@ pub struct GlyphRun {
     color: Color,
     horizontal_scale: f64,
     skew: f64,
+    /// In degrees, counter-clockwise.
+    rotation: f64,
     stroke: Option<Pt>,
     glyphs: Vec<PlacedGlyph>,
     /// The text of each cluster and the end of its glyphs in `glyphs`; the cluster's
@@ -131,7 +137,7 @@ impl GlyphRun {
     /// An empty run in `font` at `size`, with its origin at (`x`, `y`) on the page: the
     /// point on the baseline that the positions of its glyphs are relative to. Coordinates
     /// are as for [`Page::add_text`](crate::Page::add_text). The run is black, unscaled,
-    /// upright and not stroked.
+    /// upright, not turned and not stroked.
     pub fn new(font: &Font, size: Pt, x: Pt, y: Pt) -> Self {
         Self {
             font: font.clone(),
@@ -141,6 +147,7 @@ impl GlyphRun {
             color: Color::BLACK,
             horizontal_scale: 1.0,
             skew: 0.0,
+            rotation: 0.0,
             stroke: None,
             glyphs: Vec::new(),
             clusters: Vec::new(),
@@ -167,6 +174,15 @@ impl GlyphRun {
     /// raised above the baseline, such as marks, move with the slant.
     pub fn with_skew(mut self, skew: f64) -> Self {
         self.skew = skew;
+        self
+    }
+
+    /// Turns the run about its origin by `degrees` counter-clockwise, from -360 to 360: at
+    /// 90 it reads from the bottom of the page to the top. The run is laid out as an
+    /// unturned one, its glyphs' positions along the baseline and above it, and its scale
+    /// and skew applied, and then turned as a whole.
+    pub fn with_rotation(mut self, degrees: f64) -> Self {
+        self.rotation = degrees;
         self
     }
 
@@ -221,6 +237,12 @@ impl GlyphRun {
         self.skew
     }
 
+    /// How far the run is turned about its origin, in degrees counter-clockwise; 0 for a
+    /// run along a horizontal baseline.
+    pub fn rotation(&self) -> f64 {
+        self.rotation
+    }
+
     /// The width of the stroke around the outlines, `None` if they are only filled.
     pub fn stroke(&self) -> Option<Pt> {
         self.stroke
@@ -254,6 +276,8 @@ impl GlyphRun {
         let (min, max) = HORIZONTAL_SCALE;
         check_range("horizontal scale", self.horizontal_scale, min, max)?;
         check_range("skew", self.skew, -MAX_SKEW, MAX_SKEW)?;
+        check_range("rotation", self.rotation, -MAX_ROTATION, MAX_ROTATION)?;
+        let turn = Turn::of(self);
         if let Some(width) = self.stroke {
             check_length("stroke width", width)?;
         }
@@ -277,9 +301,13 @@ impl GlyphRun {
                         font: embedded.name.clone(),
                     });
                 }
-                // The vertical offset is written as it is, as the text rise.
+                // The vertical offset is written as it is, as the text rise, and the text
+                // matrix has the point on the baseline that the glyph rises from.
                 check_position(placed.x, placed.y)?;
-                check_position(Pt(self.x.0 + placed.x.0), Pt(self.y.0 + placed.y.0))?;
+                for rise in [0.0, placed.y.0] {
+                    let (x, y) = turn.point(placed.x.0, rise);
+                    check_position(Pt(self.x.0 + x), Pt(self.y.0 + y))?;
+                }
             }
         }
         Ok(())
@@ -333,6 +361,7 @@ impl GlyphRun {
             run: self,
             font,
             codes,
+            turn: Turn::of(self),
             // One em of glyph space, 1000 units, is this wide on the page.
             em: size * scale,
             pen: None,
@@ -362,6 +391,35 @@ impl GlyphRun {
     }
 }
 
+/// The directions of a run turned by its rotation: the cosine and the sine of the angle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Turn {
+    cos: f64,
+    sin: f64,
+}
+
+impl Turn {
+    fn of(run: &GlyphRun) -> Self {
+        // Quarter turns are exact, so that they keep a glyph at the end of the range in it.
+        let (sin, cos) = match run.rotation.rem_euclid(MAX_ROTATION) {
+            90.0 => (1.0, 0.0),
+            180.0 => (0.0, -1.0),
+            270.0 => (-1.0, 0.0),
+            degrees => degrees.to_radians().sin_cos(),
+        };
+        Self { cos, sin }
+    }
+
+    /// Where the point `along` the baseline of an unturned run and `above` it comes to
+    /// lie, from the run's origin.
+    fn point(self, along: f64, above: f64) -> (f64, f64) {
+        (
+            along * self.cos - above * self.sin,
+            along * self.sin + above * self.cos,
+        )
+    }
+}
+
 /// The glyph whose ToUnicode entry can give a cluster's text: its only glyph, if the text
 /// is neither empty nor too long for an entry.
 fn mapped(text: &str, glyphs: &[PlacedGlyph]) -> Option<u16> {
@@ -385,11 +443,13 @@ struct Writer<'a, 'b> {
     run: &'b GlyphRun,
     font: &'b Embedded,
     codes: &'b Codes,
+    turn: Turn,
     /// The width on the page of 1000 units of glyph space: the font size times the
     /// horizontal scale, as written.
     em: f64,
-    /// The horizontal text position on the page, as the reader computes it; `None` until
-    /// the first glyph sets the text matrix.
+    /// The text position along the baseline, as the reader computes it: from the left edge
+    /// of the page, or from the run's origin where the run is turned. `None` until the
+    /// first glyph sets the text matrix.
     pen: Option<f64>,
     /// The text rise in effect.
     rise: f64,
@@ -412,7 +472,11 @@ impl Writer<'_, '_> {
         if self.array.len() + 2 > MAX_ARRAY_ELEMENTS {
             self.end_array();
         }
-        let x = self.run.x.0 + placed.x.0;
+        let x = if self.run.rotation == 0.0 {
+            self.run.x.0 + placed.x.0
+        } else {
+            placed.x.0
+        };
         let pen = match self.pen {
             Some(pen) => {
                 // An adjustment moves the next glyph left by its value in thousandths of
@@ -443,10 +507,26 @@ impl Writer<'_, '_> {
         self.pen = Some(pen + width(self.font, glyph) * self.em / 1000.0);
     }
 
-    /// Sets the text matrix so that the next glyph starts at `x` on the run's baseline,
-    /// and returns where that is as the reader computes it.
+    /// Sets the text matrix so that the next glyph starts at `x` on the run's baseline, a
+    /// position as `pen` gives it, and returns where that is as the reader computes it.
     fn place(&mut self, x: f64) -> f64 {
         self.end_array();
+        if self.run.rotation != 0.0 {
+            let turn = self.turn;
+            // The skew, then the turn about the origin (ISO 32000-1, 8.3.3).
+            let (up_x, up_y) = turn.point(self.run.skew, 1.0);
+            let (right, up) = turn.point(x, 0.0);
+            self.line(&format!(
+                "{} {} {} {} {} {} Tm",
+                number(turn.cos),
+                number(turn.sin),
+                number(up_x),
+                number(up_y),
+                number(self.run.x.0 + right),
+                number(self.run.y.0 + up)
+            ));
+            return x;
+        }
         self.line(&format!(
             "1 0 {} 1 {} {} Tm",
             number(self.run.skew),

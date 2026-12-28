@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use officewright_core::Pt;
-use officewright_font::FaceId;
+use officewright_font::{FaceId, FontFace, ScriptMetrics};
 use unicode_script::{Script, UnicodeScript};
 
 use crate::fonts::{Choice, Fonts};
@@ -34,7 +34,7 @@ use crate::symbol::SymbolFont;
 pub(crate) const SMALL_CAPS_SCALE: f64 = 0.8;
 
 /// The size of superscripts and subscripts, as a fraction of the run's size, before it is
-/// rounded to a half point ([`drawn_size`]).
+/// rounded to a half point ([`drawn_size`]), in a face that recommends none.
 pub(crate) const SUPERSCRIPT_SCALE: f64 = 0.65;
 
 /// The most bytes of text a run has: a longer one is cut where a cluster starts, after a
@@ -714,7 +714,7 @@ impl Builder<'_, '_, '_> {
                     // character before it, whatever the symbol's run style: no reference
                     // shows one of another size than the text before it.
                     if !self.attach(ch, &source) {
-                        let size = drawn_size(&style, style.size(), false);
+                        let size = self.size_in(choice, &style, style.size(), false);
                         let look = self.look(id, &style, choice, size, style.size(), Slot::Ascii);
                         self.push(ch, source, look);
                     }
@@ -739,7 +739,7 @@ impl Builder<'_, '_, '_> {
                 );
                 // No symbol stands for a character that attaches (the tables' tests).
                 let face = self.face_for(ch, choice, &style, bold, italic, font);
-                let size = drawn_size(&style, style.size(), false);
+                let size = self.size_in(face, &style, style.size(), false);
                 let look = self.look(id, &style, face, size, style.size(), Slot::Ascii);
                 self.push(ch, source, look);
             }
@@ -763,11 +763,29 @@ impl Builder<'_, '_, '_> {
                         format!("symbol {code:04X} of \"{font}\" cannot be drawn: {why}"),
                     );
                 }
-                let size = drawn_size(&style, style.size(), false);
+                let size = self.size_in(choice, &style, style.size(), false);
                 let look = self.look(id, &style, choice, size, style.size(), Slot::Ascii);
                 self.push(ch, source, look);
             }
         }
+    }
+
+    /// The size text of `style` is drawn at in the face of `choice` ([`drawn_size`]). That a
+    /// character another face draws, since the style's own lacks it, takes the size that face
+    /// recommends, so that one superscript can have two sizes, is a hypothesis: no reference of
+    /// Word shows one.
+    fn size_in(&mut self, choice: Choice, style: &RunStyle, formatted: Pt, small: bool) -> Pt {
+        // Only a superscript or a subscript takes its size from the face.
+        let face = choice
+            .face
+            .filter(|_| style.vertical() != VerticalPosition::Baseline)
+            .and_then(|face| self.fonts.face(face));
+        drawn_size(
+            style,
+            formatted,
+            small,
+            face.as_deref().map(ShapingFace::face),
+        )
     }
 
     /// The look of a character in `style`, in the face of `choice`.
@@ -840,7 +858,6 @@ impl Builder<'_, '_, '_> {
         } else {
             style.size()
         };
-        let size = drawn_size(style, formatted_size, small);
         let family = slot.family(style.fonts()).to_owned();
         let choice = self.fonts.choose(&family, bold, italic);
         // A symbol font that is not installed: its codes stand for Unicode characters,
@@ -882,6 +899,7 @@ impl Builder<'_, '_, '_> {
             _ => ch,
         };
         let face = self.face_for(ch, choice, style, bold, italic, &family);
+        let size = self.size_in(face, style, formatted_size, small);
         let look = self.look(id, style, face, size, formatted_size, slot);
         self.push(ch, source, look);
     }
@@ -1190,8 +1208,8 @@ impl Builder<'_, '_, '_> {
     }
 }
 
-/// The size text of `style` is drawn at, from the size its formatting gives: smaller
-/// for the lowercase letters of small capitals (`small`), and for superscripts and
+/// The size text of `style` is drawn at in `face`, from the size its formatting gives:
+/// smaller for the lowercase letters of small capitals (`small`), and for superscripts and
 /// subscripts.
 ///
 /// Word draws small capitals at [`SMALL_CAPS_SCALE`] of the size rounded to the nearest half
@@ -1203,25 +1221,34 @@ impl Builder<'_, '_, '_> {
 /// 04). For a size in half points, as Word's sizes are, 0.8 of it never lies half-way
 /// between two half points, so no tie needs a rule.
 ///
-/// Word draws superscripts and subscripts at [`SUPERSCRIPT_SCALE`] of the size rounded to
-/// the nearest half point: 5 pt at 8, 6 at 9, 6.5 at 10, 7 at 11, 8 at 12, 10.5 at 16, 13 at
-/// 20, 15.5 at 24, 23.5 at 36 and 31 at 48 (`E-superscript.docx` and
-/// `E-superscript-sizes.docx`; #309). Known misses: at the ties 25 and 35 pt (16.25 and
-/// 22.75) Word draws 16 and 22.5 pt where this gives 16.5 and 23, though at 45 pt (29.25)
-/// it draws 29.5 (`E-subscript-drop.docx`, cases 07, 17, 27, 38, 48 and 58); and fonts
-/// whose OS/2 script size is not 0.65, such as Noto Sans at 0.60, Word draws at their own
-/// size (#715, which waits for #722).
+/// Word draws superscripts and subscripts at the size the face recommends for them, the
+/// `OS/2` table's `ySuperscriptYSize` or `ySubscriptYSize` of the formatted size
+/// ([`script_size`]), rounded to the nearest half point (#309, #715): in Calibri and
+/// Liberation Sans, whose value is 1331 units of 2048, 5 pt at 8, 6 at 9, 6.5 at 10, 7 at
+/// 11, 8 at 12, 10.5 at 16, 13 at 20, 15.5 at 24, 16 at 25, 22.5 at 35 and 31 at 48
+/// (`E-superscript.docx`, `E-superscript-sizes.docx`, `E-subscript-drop.docx`); in Noto
+/// Sans and Libre Barcode 128, whose value is 600 units of 1000, 15 pt at 25 and 43 at 72
+/// (`E-subscript-drop.docx`). Known miss: at 45 pt in Calibri and Liberation Sans (29.246)
+/// Word draws 29.5 pt where this gives 29 (`E-subscript-drop.docx`).
 ///
 /// Small capitals in a superscript take the superscript's scale of their own rounded size,
 /// rounded again: a hypothesis until a Word render. A size that rounds to nothing keeps its
 /// fraction.
-pub(crate) fn drawn_size(style: &RunStyle, formatted: Pt, small: bool) -> Pt {
+pub(crate) fn drawn_size(
+    style: &RunStyle,
+    formatted: Pt,
+    small: bool,
+    face: Option<&FontFace>,
+) -> Pt {
     let mut size = formatted.0;
     if small {
         size = to_half_point(size * SMALL_CAPS_SCALE);
     }
     if style.vertical() != VerticalPosition::Baseline {
-        size = to_half_point(size * SUPERSCRIPT_SCALE);
+        let scaled = face
+            .and_then(|face| script_size(style.vertical(), face, size))
+            .unwrap_or(size * SUPERSCRIPT_SCALE);
+        size = to_half_point(scaled);
     }
     Pt(size)
 }
@@ -1230,6 +1257,35 @@ pub(crate) fn drawn_size(style: &RunStyle, formatted: Pt, small: bool) -> Pt {
 fn to_half_point(size: f64) -> f64 {
     let rounded = (size * 2.0).round() / 2.0;
     if rounded > 0.0 { rounded } else { size }
+}
+
+/// The size `face` recommends in its `OS/2` table for superscripts or subscripts, as
+/// `vertical` says, of text at `size`; `None` for text on the baseline, for a face without
+/// that table, and for a value of nothing or less or larger than the text itself, a
+/// hypothesis: no font of Word's references has such a value.
+fn script_size(vertical: VerticalPosition, face: &FontFace, size: f64) -> Option<f64> {
+    let units = f64::from(script_metrics(vertical, face)?.size());
+    let em = f64::from(face.units_per_em());
+    (units > 0.0 && units <= em).then_some(units * size / em)
+}
+
+/// How far `face` recommends in its `OS/2` table to move superscripts up or subscripts
+/// down, as `vertical` says, beside text at `size`; `None` for text on the baseline, for a
+/// face without that table, and for a value of nothing or less, which would leave a script
+/// on the baseline or move it the wrong way, a hypothesis: no font of Word's references
+/// has such a value.
+pub(crate) fn script_offset(vertical: VerticalPosition, face: &FontFace, size: f64) -> Option<f64> {
+    let units = f64::from(script_metrics(vertical, face)?.offset());
+    let em = f64::from(face.units_per_em());
+    (units > 0.0 && em > 0.0).then_some(units * size / em)
+}
+
+fn script_metrics(vertical: VerticalPosition, face: &FontFace) -> Option<ScriptMetrics> {
+    match vertical {
+        VerticalPosition::Superscript => face.superscript_metrics(),
+        VerticalPosition::Subscript => face.subscript_metrics(),
+        _ => None,
+    }
 }
 
 /// Whether the layout computes the value of a field of `kind` when it is given field
@@ -1884,7 +1940,7 @@ mod tests {
     }
 
     #[test]
-    fn superscripts_and_subscripts_are_drawn_at_65_percent_rounded_to_a_half_point() {
+    fn superscripts_and_subscripts_of_a_face_without_a_size_are_drawn_at_65_percent() {
         // Word's references of `E-superscript-sizes.docx` and `E-superscript.docx` draw them
         // at these sizes, written to its PDFs on its grid of 0.12 pt: 5.04, 6.0, 6.48, 6.96,
         // 8.04, 10.56, 12.96, 15.48, 23.52 and 30.96 (#309).
@@ -1905,18 +1961,65 @@ mod tests {
             let style = RunStyle::default().with_vertical(vertical);
             for (size, drawn) in cases {
                 assert_eq!(
-                    drawn_size(&style, Pt(size), false),
+                    drawn_size(&style, Pt(size), false, None),
                     Pt(drawn),
                     "{vertical:?} {size}"
                 );
             }
             // A size that rounds to nothing keeps its fraction.
             assert_eq!(
-                drawn_size(&style, Pt(0.2), false),
+                drawn_size(&style, Pt(0.2), false, None),
                 Pt(0.2 * SUPERSCRIPT_SCALE)
             );
         }
-        assert_eq!(drawn_size(&RunStyle::default(), Pt(11.0), false), Pt(11.0));
+        assert_eq!(
+            drawn_size(&RunStyle::default(), Pt(11.0), false, None),
+            Pt(11.0)
+        );
+    }
+
+    #[test]
+    fn superscripts_and_subscripts_take_size_and_offset_from_their_own_fields() {
+        use crate::ir::VerticalPosition::{Baseline, Subscript, Superscript};
+        use crate::testing::{face, patched};
+        // The test font's OS/2 table, 1000 units per em, with ySubscriptYSize,
+        // ySubscriptYOffset, ySuperscriptYSize and ySuperscriptYOffset as given.
+        let with = |values: [i16; 4]| {
+            let fields = [12, 16, 20, 24].into_iter().zip(values);
+            face(fields.fold(minimal(), |font, (offset, value)| {
+                patched(font, b"OS/2", offset, &value.to_be_bytes())
+            }))
+        };
+        let drawn = |face: &FontFace, vertical| {
+            let style = RunStyle::default().with_vertical(vertical);
+            drawn_size(&style, Pt(20.0), false, Some(face)).0
+        };
+        let own = with([500, 100, 700, 300]);
+        assert_eq!(
+            (drawn(&own, Subscript), drawn(&own, Superscript)),
+            (10.0, 14.0)
+        );
+        assert_eq!(drawn(&own, Baseline), 20.0);
+        assert_eq!(script_offset(Subscript, &own, 20.0), Some(2.0));
+        assert_eq!(script_offset(Superscript, &own, 20.0), Some(6.0));
+        assert_eq!(script_offset(Baseline, &own, 20.0), None);
+        // As large as the text is a size; nothing, less and more are none, and 65 % is
+        // taken. An offset of nothing or less is none.
+        let whole = with([1000, 1, 1000, 1]);
+        assert_eq!(
+            (drawn(&whole, Subscript), drawn(&whole, Superscript)),
+            (20.0, 20.0)
+        );
+        for size in [0, -600, 1001, i16::MIN, i16::MAX] {
+            let odd = with([size, 0, size, -350]);
+            assert_eq!(
+                (drawn(&odd, Subscript), drawn(&odd, Superscript)),
+                (13.0, 13.0),
+                "{size}"
+            );
+            assert_eq!(script_offset(Subscript, &odd, 20.0), None);
+            assert_eq!(script_offset(Superscript, &odd, 20.0), None);
+        }
     }
 
     #[test]
@@ -1935,20 +2038,33 @@ mod tests {
         ];
         let style = RunStyle::default().with_small_caps(true);
         for (size, drawn) in cases {
-            assert_eq!(drawn_size(&style, Pt(size), true), Pt(drawn), "{size}");
+            assert_eq!(
+                drawn_size(&style, Pt(size), true, None),
+                Pt(drawn),
+                "{size}"
+            );
             // The capitals typed keep the size.
-            assert_eq!(drawn_size(&style, Pt(size), false), Pt(size), "{size}");
+            assert_eq!(
+                drawn_size(&style, Pt(size), false, None),
+                Pt(size),
+                "{size}"
+            );
         }
         // A size that rounds to nothing keeps its fraction.
         assert_eq!(
-            drawn_size(&style, Pt(0.2), true),
+            drawn_size(&style, Pt(0.2), true, None),
             Pt(0.2 * SMALL_CAPS_SCALE)
         );
         // In a superscript, the size of small capitals, rounded, is scaled and rounded
         // again: at 11 pt, 9, then 5.85 rounded to 6, where 11 × 0.8 × 0.65 = 5.72 would
         // round to 5.5 (a hypothesis until a Word render).
         let superscript = style.with_vertical(crate::ir::VerticalPosition::Superscript);
-        assert_eq!(drawn_size(&superscript, Pt(11.0), true), Pt(6.0));
+        assert_eq!(drawn_size(&superscript, Pt(11.0), true, None), Pt(6.0));
+        // So it is with the size a face recommends, 0.6 in the test font: 9, then 5.4 rounded
+        // to 5.5, where 0.6 of the full size would round to 6.5.
+        let face = crate::testing::face(minimal());
+        let drawn = drawn_size(&superscript, Pt(11.0), true, Some(&face));
+        assert_eq!(drawn, Pt(5.5));
     }
 
     #[test]
@@ -2299,6 +2415,54 @@ mod tests {
                 "symbol F0B7 of \"Symbol\" cannot be drawn: the font has no such symbol"
             )]
         );
+    }
+
+    #[test]
+    fn a_superscript_symbol_is_drawn_at_the_size_of_the_font_that_draws_it() {
+        use crate::testing::{patched, with_family, with_period};
+        // The installed Symbol, which has A but not U+F0B7, recommends superscripts of half
+        // the text's size, the test font of 0.6 of it: a symbol the font has, one it lacks,
+        // and one of a font that is not installed, a period drawn from the test font.
+        let half = patched(minimal(), b"OS/2", 20, &500i16.to_be_bytes());
+        let size = |fonts: Vec<Vec<u8>>, code: u16| {
+            let mut setup = Setup::new(fonts);
+            let style = plain(TEST).with_size(Pt(20.0));
+            let style = setup.style(style.with_vertical(VerticalPosition::Superscript));
+            let (itemized, _, _) = setup.run(&[Inline::symbol("Symbol", code, style)]);
+            let runs = runs(&itemized);
+            runs.iter()
+                .map(|(text, _, size)| ((*text).to_owned(), *size))
+                .collect::<Vec<_>>()
+        };
+        let installed = || vec![minimal(), with_family(half.clone(), "Symbol")];
+        assert_eq!(size(installed(), 0x0041), [("A".to_owned(), 10.0)]);
+        assert_eq!(size(installed(), 0xF0B7), [("\u{F0B7}".to_owned(), 10.0)]);
+        // One of the families that stand in for a font that is not installed.
+        let missing = vec![with_family(with_period(minimal()), "Liberation Sans")];
+        assert_eq!(size(missing, 0xF02E), [(".".to_owned(), 12.0)]);
+        // That family lacks the period here, and a third font draws it, at its own size.
+        let elsewhere = vec![
+            with_family(minimal(), "Liberation Sans"),
+            with_family(with_period(half.clone()), "Officewright Zzzz"),
+        ];
+        assert_eq!(size(elsewhere, 0xF02E), [(".".to_owned(), 10.0)]);
+    }
+
+    #[test]
+    fn a_superscript_character_is_drawn_at_the_size_of_the_fallback_face_that_draws_it() {
+        use crate::testing::{patched, with_period};
+        // The test font recommends superscripts of 0.6 of the text's size and has no period;
+        // the font that has it recommends half.
+        let half = patched(minimal(), b"OS/2", 20, &500i16.to_be_bytes());
+        let mut setup = Setup::new(vec![
+            minimal(),
+            renamed(with_period(half), "Officewright Zzzz"),
+        ]);
+        let style = plain(TEST).with_size(Pt(20.0));
+        let style = setup.style(style.with_vertical(VerticalPosition::Superscript));
+        let (itemized, _, families) = setup.run(&[Inline::text("A.", style)]);
+        assert_eq!(families, [TEST, "Officewright Zzzz"]);
+        assert_eq!(runs(&itemized), [("A", "A", 12.0), (".", ".", 10.0)]);
     }
 
     #[test]

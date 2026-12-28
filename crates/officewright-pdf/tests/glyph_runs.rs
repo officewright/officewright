@@ -99,12 +99,11 @@ struct Drawn {
 }
 
 /// Runs the text operators of `content` as a reader does (ISO 32000-1, 9.4) and returns
-/// every glyph drawn. Only the operators this crate writes are understood, and text
-/// matrices only of the form `1 0 k 1 e f`.
+/// every glyph drawn. Only the operators this crate writes are understood.
 fn draw(content: &str, widths: &HashMap<u16, f64>) -> TestResult<Vec<Drawn>> {
     let mut drawn = Vec::new();
     let (mut size, mut scale, mut rise) = (0.0, 1.0, 0.0);
-    let (mut skew, mut x0, mut y0, mut tx) = (0.0, 0.0, 0.0, 0.0);
+    let (mut matrix, mut tx) = ([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0.0);
     let mut operands: Vec<String> = Vec::new();
     let tokens = content
         .replace('[', " [ ")
@@ -122,14 +121,9 @@ fn draw(content: &str, widths: &HashMap<u16, f64>) -> TestResult<Vec<Drawn>> {
                 "Tz" => scale = number(operands.get(n - 1))? / 100.0,
                 "Ts" => rise = number(operands.get(n - 1))?,
                 "Tm" => {
-                    assert_eq!(
-                        operands.get(n - 6..n - 4),
-                        Some(&["1".into(), "0".into()][..])
-                    );
-                    assert_eq!(operands.get(n - 3).map(String::as_str), Some("1"));
-                    skew = number(operands.get(n - 4))?;
-                    x0 = number(operands.get(n - 2))?;
-                    y0 = number(operands.get(n - 1))?;
+                    for (i, value) in matrix.iter_mut().enumerate() {
+                        *value = number(operands.get(n - 6 + i))?;
+                    }
                     tx = 0.0;
                 }
                 "Td" | "Tj" | "Tc" | "Tw" | "TL" | "T" | "'" => {
@@ -148,10 +142,11 @@ fn draw(content: &str, widths: &HashMap<u16, f64>) -> TestResult<Vec<Drawn>> {
                         let hex = hex.trim_start_matches('<').trim_end_matches('>');
                         for at in (0..hex.len()).step_by(4) {
                             let cid = u16::from_str_radix(hex.get(at..at + 4).ok_or("odd")?, 16)?;
+                            let [a, b, c, d, e, f] = matrix;
                             drawn.push(Drawn {
                                 cid,
-                                x: x0 + tx + skew * rise,
-                                y: y0 + rise,
+                                x: a * tx + c * rise + e,
+                                y: b * tx + d * rise + f,
                             });
                             let width = widths.get(&cid).ok_or("no width")?;
                             tx += width / 1000.0 * size * scale;
@@ -174,7 +169,7 @@ fn draw(content: &str, widths: &HashMap<u16, f64>) -> TestResult<Vec<Drawn>> {
 }
 
 /// Asserts that the glyphs of `runs`, drawn on one page, are the runs' glyphs and land
-/// where the runs put them, slant included, to within 0.001 pt.
+/// where the runs put them, slant and rotation included, to within 0.001 pt.
 fn assert_positions(runs: &[GlyphRun]) -> TestResult {
     assert_positions_within(runs, 1e-3)
 }
@@ -186,10 +181,12 @@ fn assert_positions_within(runs: &[GlyphRun], tolerance: f64) -> TestResult {
     let expected: Vec<(f64, f64)> = runs
         .iter()
         .flat_map(|run| {
-            run.glyphs().iter().map(|glyph| {
+            let (sin, cos) = run.rotation().to_radians().sin_cos();
+            run.glyphs().iter().map(move |glyph| {
+                let (along, above) = (glyph.x().0 + run.skew() * glyph.y().0, glyph.y().0);
                 (
-                    run.x().0 + glyph.x().0 + run.skew() * glyph.y().0,
-                    run.y().0 + glyph.y().0,
+                    run.x().0 + along * cos - above * sin,
+                    run.y().0 + along * sin + above * cos,
                 )
             })
         })
@@ -266,6 +263,56 @@ fn places_every_glyph_where_the_run_puts_it() -> TestResult {
         run.push_cluster("o", [glyph(o, 8.0, 0.0)]);
         run.push_cluster("T", [glyph(t, -20.0, 0.0)]);
         assert_positions(&[run])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_turned_run_is_laid_out_along_its_baseline_and_turned_about_its_origin() -> TestResult {
+    let font = Font::from_bytes(minimal()?, 0)?;
+    let run = |degrees: f64, skew: f64| {
+        let mut run = GlyphRun::new(&font, Pt(10.0), Pt(72.0), Pt(700.0))
+            .with_skew(skew)
+            .with_rotation(degrees);
+        run.push_cluster("A", [glyph(A, 0.0, 0.0)]);
+        // 1 pt after the end of the first, and raised.
+        run.push_cluster("A", [glyph(A, 7.0, 3.0)]);
+        // Back past the origin.
+        run.push_cluster("A", [glyph(A, -20.0, 0.0)]);
+        // Too far for an adjustment: 400 pt is 40 em. The next is 1 pt after its end.
+        run.push_cluster("A", [glyph(A, 400.0, 0.0)]);
+        run.push_cluster("A", [glyph(A, 407.0, 0.0)]);
+        run
+    };
+    // Upwards: right on the baseline is up on the page, and above it is to the left.
+    let pdf = pdf_of(&[run(90.0, 0.0)])?;
+    assert_eq!(
+        content(&pdf)?,
+        "q\n0 0 0 rg\nBT\n/F1 10 Tf\n0 1 -1 0 72 700 Tm\n[<0001>] TJ\n3 Ts\n\
+         [-100 <0001>] TJ\n0 Ts\n[3300 <0001>] TJ\n0 1 -1 0 72 1100 Tm\n\
+         [<0001> -100 <0001>] TJ\nET\nQ\n"
+    );
+    let drawn = draw(content(&pdf)?, &widths(&pdf)?)?;
+    let at: Vec<(f64, f64)> = drawn.iter().map(|glyph| (glyph.x, glyph.y)).collect();
+    let expected = [
+        (72.0, 700.0),
+        (69.0, 707.0),
+        (72.0, 680.0),
+        (72.0, 1100.0),
+        (72.0, 1107.0),
+    ];
+    assert_eq!(at.len(), expected.len());
+    for ((x, y), (to_x, to_y)) in at.iter().zip(expected) {
+        assert!((x - to_x).abs() < 1e-3 && (y - to_y).abs() < 1e-3, "{at:?}");
+    }
+    // The other quarter turns are as exact, slanted glyphs too.
+    for degrees in [-360.0, -90.0, 90.0, 180.0, 270.0, 360.0] {
+        assert_positions(&[run(degrees, 0.0), run(degrees, 0.25)])?;
+    }
+    // The sine and cosine of other angles are written with four decimals, which moves a
+    // glyph 40 em along the baseline by at most 0.03 pt.
+    for degrees in [-30.5, 0.1, 45.0, 123.0] {
+        assert_positions_within(&[run(degrees, 0.0), run(degrees, -0.3333)], 0.03)?;
     }
     Ok(())
 }
@@ -681,6 +728,14 @@ fn rejects_runs_that_cannot_be_drawn_and_leaves_the_page_unchanged() -> TestResu
             "skew inf is outside the -1 to 1 range",
         ),
         (
+            run(10.0, 0.0, 0.0).with_rotation(-360.5),
+            "rotation -360.5 is outside the -360 to 360 range",
+        ),
+        (
+            run(10.0, 0.0, 0.0).with_rotation(f64::NAN),
+            "rotation NaN is outside the -360 to 360 range",
+        ),
+        (
             run(10.0, 0.0, 0.0).with_stroke(Pt(-0.5)),
             "stroke width -0.5 is outside the 0 to 32767 range",
         ),
@@ -703,17 +758,35 @@ fn rejects_runs_that_cannot_be_drawn_and_leaves_the_page_unchanged() -> TestResu
             "position (0, 40000) pt is outside the -32767 to 32767 pt range",
         ),
     ];
-    // A glyph inside the range on its own but outside it from the origin.
+    // Glyphs inside the range on their own but outside it from the origin: to the right,
+    // and up where the run is turned upwards.
     let mut far = run(10.0, 32000.0, 0.0);
     far.push_cluster("x", [glyph(A, 1000.0, 0.0)]);
+    let mut high = run(10.0, 0.0, 32000.0);
+    high.push_cluster("x", [glyph(A, 1000.0, 0.0)]);
     let mut doc = Document::new();
     let page = doc.add_page(PageSize::A4)?;
     for (run, message) in cases {
         let err = page.draw_glyphs(&run).err().ok_or(message)?;
         assert_eq!(err.to_string(), message);
     }
-    let err = page.draw_glyphs(&far).err().ok_or("far")?;
-    assert!(matches!(err, Error::InvalidPosition { .. }), "{err:?}");
+    // The same where only the glyph's height takes it out of the range, and where the height
+    // brings it back from a point of the turned baseline that is outside: that point is
+    // what the text matrix has.
+    let raised = |x: f64, y: f64, glyph_at: (f64, f64)| {
+        let mut run = run(10.0, x, y).with_rotation(45.0);
+        run.push_cluster("x", [glyph(A, glyph_at.0, glyph_at.1)]);
+        run
+    };
+    for run in [
+        far,
+        high.clone().with_rotation(90.0),
+        raised(0.0, 32000.0, (0.0, 2000.0)),
+        raised(32000.0, 0.0, (2000.0, 2000.0)),
+    ] {
+        let err = page.draw_glyphs(&run).err().ok_or("far")?;
+        assert!(matches!(err, Error::InvalidPosition { .. }), "{err:?}");
+    }
     // Nothing was drawn, and the font was not added.
     let pdf = pdf_text(&mut doc)?;
     assert!(!pdf.contains("/Font"), "{pdf}");
@@ -724,7 +797,23 @@ fn rejects_runs_that_cannot_be_drawn_and_leaves_the_page_unchanged() -> TestResu
         .with_stroke(Pt(32767.0));
     extremes.push_cluster("A", [glyph(A, 32767.0, -32767.0)]);
     let mut doc = Document::new();
-    doc.add_page(PageSize::A4)?.draw_glyphs(&extremes)?;
+    let page = doc.add_page(PageSize::A4)?;
+    page.draw_glyphs(&extremes)?;
+    // The run that leaves the range upwards stays in it along a level baseline.
+    page.draw_glyphs(&high)?;
+    // Quarter and full turns take a glyph to the end of the range, not past it.
+    for (x, y, degrees) in [
+        (32767.0, 0.0, 90.0),
+        (32767.0, 0.0, -270.0),
+        (0.0, 32767.0, 180.0),
+        (0.0, 32767.0, 360.0),
+        (0.0, 32767.0, -360.0),
+        (-32767.0, 0.0, -90.0),
+    ] {
+        let mut run = GlyphRun::new(&font, Pt(10.0), Pt(x), Pt(y)).with_rotation(degrees);
+        run.push_cluster("A", [glyph(A, 32767.0, 0.0)]);
+        page.draw_glyphs(&run)?;
+    }
     Ok(())
 }
 
@@ -735,6 +824,7 @@ fn a_run_reports_what_it_was_built_with() -> TestResult {
         .with_color(Color::WHITE)
         .with_horizontal_scale(0.5)
         .with_skew(0.1)
+        .with_rotation(-90.0)
         .with_stroke(Pt(0.3));
     assert_eq!(run.clusters().count(), 0);
     run.push_cluster("ÁA", [glyph(A_ACUTE, 0.0, 0.0), glyph(A, 3.0, 0.0)]);
@@ -744,6 +834,7 @@ fn a_run_reports_what_it_was_built_with() -> TestResult {
     assert_eq!(run.color(), Color::WHITE);
     assert_eq!(run.horizontal_scale(), 0.5);
     assert_eq!(run.skew(), 0.1);
+    assert_eq!(run.rotation(), -90.0);
     assert_eq!(run.stroke(), Some(Pt(0.3)));
     assert_eq!(run.glyphs().len(), 3);
     let clusters: Vec<(&str, usize)> = run
@@ -755,6 +846,7 @@ fn a_run_reports_what_it_was_built_with() -> TestResult {
     assert_eq!(defaults.color(), Color::BLACK);
     assert_eq!(defaults.horizontal_scale(), 1.0);
     assert_eq!(defaults.skew(), 0.0);
+    assert_eq!(defaults.rotation(), 0.0);
     assert_eq!(defaults.stroke(), None);
     Ok(())
 }
