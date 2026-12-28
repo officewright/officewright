@@ -18,10 +18,12 @@ use crate::ir::{
     TableAlignment, TableBorders, TableLayout, TablePosition, TableProps, Underline,
     VerticalAnchor, VerticalPlacement, VerticalReference,
 };
-use crate::ir::{ImageData, ImageFormat, Indent, InlineObject, ObjectContent, Picture, Size};
+use crate::ir::{
+    ImageData, ImageFormat, Indent, InlineObject, ObjectContent, Picture, Size, TabLeader, TabStop,
+};
 use crate::report::{LayoutReport, ReportKind};
 use crate::shape::Shaper;
-use crate::testing::{book, minimal, renamed, with_symbol_cmap};
+use crate::testing::{book, minimal, renamed, with_period, with_symbol_cmap};
 
 const IN_THE_TEXT: &str = "floating tables are laid out in the text where they are anchored";
 const NOT_AROUND: &str = "text does not wrap around the floating objects of headers, footers and \
@@ -2278,31 +2280,86 @@ fn a_line_under_spaces_past_the_edge_of_the_page_shows_and_the_spaces_do_not() {
     assert!(past(|style| style.with_strike(true)));
 }
 
+/// Whether the report of a header with a floating table 400 pt wide at the left edge of the
+/// page of 300, which holds the paragraph `make` gives in `font`, says that it reaches past
+/// the page.
+fn past_in_font(font: Vec<u8>, make: impl FnOnce(RunStyleId) -> Block) -> bool {
+    let family = "Officewright Font";
+    let mut document = Document::new(DocumentSettings::default());
+    let style = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new(family))
+            .with_size(Pt(10.0)),
+    );
+    let rows = vec![cell_row(40.0, vec![make(style)])];
+    let table = table_of(rows, 400.0, Some(on_page(0.0, 50.0))).into();
+    for section in headed(style, vec![table, line(style, "A")]) {
+        document.add_section(section);
+    }
+    let book = book(vec![minimal(), renamed(font, family)]);
+    let mut fonts = Fonts::new(&book);
+    paginate(&document, &mut fonts, &mut Shaper::new(), 100).expect("pages");
+    fonts
+        .into_report()
+        .entries()
+        .iter()
+        .any(|entry| entry.message() == PAST_THE_PAGE)
+}
+
 #[test]
-fn spaces_of_a_symbol_font_past_the_edge_of_the_page_are_not_text_past_it() {
-    // They stand for U+F020, which is no white space of Unicode's.
-    let past = |content: &str| {
-        let mut document = Document::new(DocumentSettings::default());
-        let style = document.add_run_style(
-            RunStyle::default()
-                .with_fonts(RunFonts::new("Officewright Symb"))
-                .with_size(Pt(10.0)),
-        );
-        let rows = vec![cell_row(40.0, vec![line(style, content)])];
-        let table = table_of(rows, 400.0, Some(on_page(0.0, 50.0))).into();
-        for section in headed(style, vec![table, line(style, "A")]) {
-            document.add_section(section);
-        }
-        let symbols = renamed(with_symbol_cmap(minimal()), "Officewright Symb");
-        let book = book(vec![minimal(), symbols]);
-        let mut fonts = Fonts::new(&book);
-        paginate(&document, &mut fonts, &mut Shaper::new(), 100).expect("pages");
-        let report = fonts.into_report();
+fn a_tab_leader_past_the_edge_of_the_page_is_reported() {
+    // A tab from the page's left edge to its stop, in a column wider than the page: its
+    // leader shows, the tab alone does not.
+    let past = |stop: f64, leader: TabLeader| {
+        past_in_font(with_period(minimal()), |style| {
+            let stop = TabStop::default()
+                .with_position(Pt(stop))
+                .with_leader(leader);
+            Paragraph::new(style)
+                .with_props(spaced(0.0, 0.0).with_tabs([stop]))
+                .with_inlines([Inline::tab(style)])
+                .into()
+        })
+    };
+    assert_eq!(
+        (past(280.0, TabLeader::Dot), past(340.0, TabLeader::Dot)),
+        (false, true)
+    );
+    assert!(!past(340.0, TabLeader::None));
+}
+
+#[test]
+fn borders_past_a_side_of_the_page_lose_nothing() {
+    // A table from edge to edge of the page and past both, its text on the page.
+    let document = document(CompatMode::Word2013, |style| {
+        let line_of = BorderSide::Line(Border::default().with_width(Pt(2.0)));
+        let borders = TableBorders::default()
+            .with_top(line_of)
+            .with_bottom(line_of);
+        let rows = vec![cell_row(40.0, vec![line(style, "A")])];
+        let table = table_of(rows, 400.0, Some(on_page(0.0, 50.0)));
+        let props = table.props().clone().with_borders(borders);
+        headed(
+            style,
+            vec![table.with_props(props).into(), line(style, "A")],
+        )
+    });
+    let (laid, report) = lay(&document);
+    let long = |item: &DisplayItem| matches!(item, DisplayItem::Line(l) if l.to.x.0 > 300.0);
+    assert!(laid.pages[0].items.iter().any(long));
+    assert!(
         report
             .entries()
             .iter()
-            .any(|entry| entry.message() == PAST_THE_PAGE)
-    };
+            .all(|entry| entry.message() != PAST_THE_PAGE)
+    );
+}
+
+#[test]
+fn spaces_of_a_symbol_font_past_the_edge_of_the_page_are_not_text_past_it() {
+    // They stand for U+F020, which is no white space of Unicode's.
+    let past =
+        |content: &str| past_in_font(with_symbol_cmap(minimal()), |style| line(style, content));
     assert!(!past(&format!("A{}", " ".repeat(125))));
     assert!(past(&format!("{}A", " ".repeat(125))));
 }

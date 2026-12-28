@@ -15,7 +15,7 @@
 //! reference shows such a table: Word cuts it too, but may have text beside its last rows.
 
 use super::{Body, Flowed, Page, PageSink, Pager, Repeats, page_box};
-use crate::display::{self, DisplayItem, PageBox};
+use crate::display::{self, DisplayItem, GlyphItem, PageBox};
 use crate::error::Result;
 use crate::fonts::Fonts;
 use crate::ir::{PageSetup, TablePosition, VerticalReference};
@@ -424,6 +424,33 @@ fn past_page_edge(
     if ends.0 < -super::EPSILON || ends.1 > page.height + super::EPSILON {
         return true;
     }
+    // Whether what a run of glyphs shows is past an edge.
+    let mut text_past = |run: &GlyphItem| {
+        // Spaces, those of a symbol font (U+F020) too, show nothing: those that end a
+        // line may be past the edge of a table that is all on the page. A letter shows
+        // as far as it is wide.
+        let space = |ch: char| ch.is_whitespace() || ch == '\u{F020}';
+        let face = fonts.face(run.face);
+        let width = |glyph| {
+            let face = face.as_ref()?.face();
+            let units = f64::from(face.units_per_em().max(1));
+            Some(f64::from(face.advance_width(glyph)?) * run.size.0 / units * run.h_scale)
+        };
+        let shown = run
+            .clusters
+            .iter()
+            .filter(|cluster| cluster.text.is_empty() || !cluster.text.chars().all(space))
+            .flat_map(|cluster| &cluster.glyphs)
+            .map(|glyph| {
+                let from = run.origin.x.0 + glyph.x.0;
+                (from, from + width(glyph.glyph).unwrap_or(0.0))
+            });
+        let sides = shown.fold(None, |sides, (from, to)| {
+            let (start, end): (f64, f64) = sides.unwrap_or((from, to));
+            Some((start.min(from), end.max(to)))
+        });
+        sides.is_some_and(|sides| past(sides, (run.origin.y.0, run.origin.y.0)))
+    };
     // For each clip open, whether it keeps what it holds on the page.
     let mut clips = Vec::new();
     items.iter().any(|item| match item {
@@ -437,31 +464,12 @@ fn past_page_edge(
             false
         }
         _ if clips.contains(&true) => false,
-        DisplayItem::Glyphs(run) => {
-            // Spaces, those of a symbol font (U+F020) too, show nothing: those that end a
-            // line may be past the edge of a table that is all on the page. A letter shows
-            // as far as it is wide.
-            let space = |ch: char| ch.is_whitespace() || ch == '\u{F020}';
-            let face = fonts.face(run.face);
-            let width = |glyph| {
-                let face = face.as_ref()?.face();
-                let units = f64::from(face.units_per_em().max(1));
-                Some(f64::from(face.advance_width(glyph)?) * run.size.0 / units * run.h_scale)
-            };
-            let shown = run
-                .clusters
-                .iter()
-                .filter(|cluster| cluster.text.is_empty() || !cluster.text.chars().all(space))
-                .flat_map(|cluster| &cluster.glyphs)
-                .map(|glyph| {
-                    let from = run.origin.x.0 + glyph.x.0;
-                    (from, from + width(glyph.glyph).unwrap_or(0.0))
-                });
-            let sides = shown.fold(None, |sides, (from, to)| {
-                let (start, end): (f64, f64) = sides.unwrap_or((from, to));
-                Some((start.min(from), end.max(to)))
-            });
-            sides.is_some_and(|sides| past(sides, (run.origin.y.0, run.origin.y.0)))
+        DisplayItem::Glyphs(run) => text_past(run),
+        // A leader draws whole glyphs only, so it may end before its tab does.
+        DisplayItem::Leader(leader) => {
+            let (from, y) = (leader.run.origin.x.0, leader.run.origin.y.0);
+            past((from, from + leader.width.0), (y, y))
+                && leader.glyphs().is_some_and(|run| text_past(&run))
         }
         // The line under spaces shows, as the blank of a form does.
         DisplayItem::Line(line) if line.of_text => {
