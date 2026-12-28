@@ -4625,12 +4625,13 @@ def anchored_drawing(
     )
 
 
-def shape_run(drawing: str, props: str = "") -> str:
+def shape_run(drawing: str, props: str = "", fallback: str = "") -> str:
     """A run holding a wps shape's drawing, in mc:Choice as Word writes it; props are the
-    children of the run's w:rPr."""
+    children of the run's w:rPr, fallback is the w:pict of its mc:Fallback, if it has one."""
     r_pr = f"<w:rPr>{props}</w:rPr>" if props else ""
+    other = f"<mc:Fallback>{fallback}</mc:Fallback>" if fallback else ""
     return (f'<w:r>{r_pr}<mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>'
-            f"{drawing}</w:drawing></mc:Choice></mc:AlternateContent></w:r>")
+            f"{drawing}</w:drawing></mc:Choice>{other}</mc:AlternateContent></w:r>")
 
 
 def picture_run(drawing: str, props: str = "") -> str:
@@ -16646,6 +16647,9 @@ IN_WORDS = "PAGE \\* CardText"
 # for "ninety-nine" but not for "one hundred".
 AT_THE_EDGE = " ends at the edge with the page's number in words: "
 EDGE_INDENT = 2458
+# In a note, whose text is 10 pt, they take 250.9 pt; its own indent leaves the field 47.6 pt,
+# where "ninety-nine" takes 45.5 pt and "one hundred" 49.7 pt.
+NOTE_EDGE_INDENT = 3056
 # The width of a cell with as much room for its text, and its margins of 5.4 pt.
 WORDS_CELL = 1264
 SEPARATOR_SERIF = 12.7
@@ -16757,7 +16761,8 @@ def page_field_continued(mode: int = 15) -> Doc:
         mode=mode,
         headers=(header_part("header1.xml", para(run("The header, page ") + field(page))),),
         footnotes=(note_text(9, 70, dict.fromkeys((1, 31, 32, 64, 65, 70), page)),
-                   note_text(10, 70, dict.fromkeys((10, 40, 68), words), **edge)),
+                   note_text(10, 70, dict.fromkeys((10, 40, 68), words),
+                             ind={"right": NOTE_EDGE_INDENT})),
         endnotes=(note_text(11, 16, dict.fromkeys((1, 8, 9, 16), page), kind="endnote"),),
         last_section=own,
     )
@@ -16779,7 +16784,8 @@ def table_header_repeat_after(mode: int = 15) -> Doc:
         ("row 2 of 10 lines that may split", 0, 22, 10, "", 0),
         ("row 2 of 10 lines that may not split, then 2 rows", 0, 22, 10, cant_split, 2),
         ("as case 01, an empty paragraph after the table", 0, 22, 10, cant_split, 0),
-        ("as case 01, at once a second table of 2 columns", 0, 22, 10, cant_split, 0),
+        ("as case 01, right after it a table of 2 columns, which Word joins to it",
+         0, 22, 10, cant_split, 0),
         ("header rows of 15 lines, so that all fits on one page", 0, 15, 10, cant_split, 0),
     ]
     body = ""
@@ -16799,7 +16805,8 @@ def table_header_repeat_after(mode: int = 15) -> Doc:
         if n == 5:
             body += para()
         elif n == 6:
-            body += rule_table([row_cells([f"Case 06 second table, row {r}", f"row {r} b"])
+            # Nothing between them makes the tables one (E-tables-joined-formats).
+            body += rule_table([row_cells([f"Case 06 joined table, row {r}", f"row {r} b"])
                                 for r in range(1, 4)], HALF_GRID, tbl_w=(TEXT_W, "dxa"),
                                fixed=True)
         body += para(run(f"Case {n:02d} the paragraph after the table"))
@@ -16809,8 +16816,8 @@ def table_header_repeat_after(mode: int = 15) -> Doc:
         "When the paragraph after a table goes to a page of its own because the header rows "
         "(w:tblHeader) are left off the table's last page: two header rows of 22 lines, a row "
         "of 1 line and one of 10 lines that may not split, one of 3 lines, one that may split, "
-        "two more rows, an empty paragraph or a second table after it, and header rows of 15 "
-        f"lines that leave room for all; in compatibility mode {mode}",
+        "two more rows, an empty paragraph after it, a table of 2 columns joined to it, and "
+        f"header rows of 15 lines that leave room for all; in compatibility mode {mode}",
         body + para(run("End of the document.")),
         mode=mode,
     )
@@ -17355,6 +17362,9 @@ def table_vmerge_pages(mode: int = 15) -> Doc:
 
 # The notes of E-footnote-rest-width: 9 pt in lines of exactly 12 pt, on pages 400 pt tall with a
 # body of 300 pt; 15 lines below the label leave a note about five lines under its separator.
+# Where the next page or column has another width, the word the note goes on from starts no line
+# of the note laid out again in that width, whether four, five or six lines stand on the first
+# page: the first word on the next one tells the two readings apart.
 REST_LINES = 15
 NOTE_9 = {"space": spacing(before=0, after=0, line=("exact", 12)), "widow_control": False}
 
@@ -17367,54 +17377,53 @@ def rest_page(body: int = 300, left: int = 50, cols: str | None = None) -> str:
 
 def footnote_rest_width(mode: int = 15) -> Doc:
     # (label, the letter of the note's words, the words of each of its paragraphs, what else its
-    # paragraphs have, the sections after the one with the reference).
-    wide, narrow = rest_page(500), rest_page(200)
+    # paragraphs have, the section with the reference and the one after it).
+    page, wide = rest_page(), rest_page(480)
+    two_columns = rest_page(440, cols=columns(2, widths=((3600, 400), (4800, None)),
+                                              equal_width=False))
     twelve = [170]
     cases = [
-        ("the next page's text 500 pt wide", "a", twelve, {}, [wide]),
-        ("the next page's text 200 pt wide", "c", twelve, {}, [narrow]),
-        ("as case 01, the note justified", "e", twelve, {"jc": "both"}, [wide]),
+        ("the next page's text 480 pt wide", "a", twelve, {}, page, wide),
+        ("the next page's text 225 pt wide", "c", twelve, {}, page, rest_page(225)),
+        ("as case 01, the note justified", "e", twelve, {"jc": "both"}, page, wide),
         ("as case 01, a first line indent of 36 pt", "z", twelve,
-         {"ind": {"firstLine": 720}}, [wide]),
-        ("as case 01, a note of three paragraphs", "t", [36, 90, 40], {}, [wide]),
-        ("the next pages' text 200 and 500 pt wide", "S", [390], {}, [narrow, wide]),
-        ("the next page's left margin 100 pt", "P", twelve, {}, [rest_page(300, 100)]),
-        ("columns of 180 and 260 pt", "F", [150], {}, []),
-        ("the next page the same (to compare)", "j", twelve, {}, [rest_page()]),
+         {"ind": {"firstLine": 720}}, page, wide),
+        ("as case 01, a note of three paragraphs", "t", [36, 90, 40], {}, page, wide),
+        ("the text 200 pt wide, then 480 pt", "S", twelve, {}, rest_page(200), wide),
+        ("the next page's left margin 100 pt", "P", twelve, {}, page, rest_page(300, 100)),
+        ("columns of 180 and 240 pt", "F", [150], {}, two_columns, None),
+        ("the next page the same (to compare)", "j", twelve, {}, page, page),
     ]
-    two_columns = columns(2, widths=((3600, 400), (5200, None)), equal_width=False)
-    body, notes, own = "", [], ""
-    for n, (label, letter, counts, props, after) in enumerate(cases, 1):
+    body, notes = "", []
+    for n, (label, letter, counts, props, own, after) in enumerate(cases, 1):
         first, texts = 1, []
         for count in counts:
             texts.append(numbered_words(letter, first, count))
             first += count
         notes.append(note(run(f" C{n:02d} {texts[0]}", size=9),
                           *(run(value, size=9) for value in texts[1:]), **NOTE_9, **props))
+        # The paragraph with the reference ends column 1 too, so that no line stands under it.
+        tail = "" if after else ('<w:r><w:br w:type="column"/></w:r>' + run(f"C{n:02d} column 2"))
         content = para(run(f"Case {n:02d}: {label}")) + "".join(
-            para(run(f"C{n:02d} line {k:02d}") + (note_reference(n) if k == REST_LINES else ""))
+            para(run(f"C{n:02d} line {k:02d}")
+                 + (note_reference(n) + tail if k == REST_LINES else ""))
             for k in range(1, REST_LINES + 1))
+        if not after:
+            content += para(run(f"C{n:02d} column 2, line 2"))
+        body += ending_section(content, own)
         if after:
-            body += ending_section(content, rest_page())
-        else:
-            content += para('<w:r><w:br w:type="column"/></w:r>' + run(f"C{n:02d} column 2")) + (
-                para(run(f"C{n:02d} column 2, line 2")))
-            body += ending_section(content, rest_page(460, cols=two_columns))
-        for k, own in enumerate(after, 1):
-            content = "".join(para(run(f"C{n:02d} section {k + 1}, line {line}"))
-                              for line in (1, 2, 3))
-            last = n == len(cases) and k == len(after)
-            body += content if last else ending_section(content, own)
+            content = "".join(para(run(f"C{n:02d} section 2, line {line}")) for line in (1, 2, 3))
+            body += content if n == len(cases) else ending_section(content, after)
     return exact_14_doc(
         "E-footnote-rest-width",
         "How Word lays out the rest of a footnote that goes on, cut inside a paragraph, on a "
         "page whose text has another width: from the word it stopped at in the new width, or "
-        "in the lines of the old one; from 300 pt to 500 and 200 pt and to both, justified, "
-        "with a first line indent, with three paragraphs, at another left margin, in a second "
-        "column of another width, and on a page the same; the note 9 pt in lines of exactly 12 "
-        f"pt; in compatibility mode {mode}",
+        "in the lines of the old one; from 300 pt to 480 and 225 pt and from 200 pt to 480, "
+        "justified, with a first line indent, with three paragraphs, at another left margin, in "
+        "a second column of another width, and on a page the same; the note 9 pt in lines of "
+        f"exactly 12 pt; in compatibility mode {mode}",
         body + para(run("End of the document.")),
-        mode=mode, footnotes=tuple(notes), last_section=own,
+        mode=mode, footnotes=tuple(notes), last_section=page,
     )
 
 
@@ -17582,7 +17591,9 @@ def anchor_cells() -> Doc:
         ("in cell 2, not wrapped, aligned center to column", placed(11, ("column", "center"))),
         ("in cell 2, not wrapped, aligned right to margin", placed(12, ("margin", "right"))),
         ("in cell 2, not wrapped, aligned center to margin", placed(13, ("margin", "center"))),
-        ('as case 01, layoutInCell="0"', case(14, table(14, picture(layout_in_cell=False)))),
+        # The page's column starts 200 pt left of this cell.
+        ('as case 01, in cell 2, layoutInCell="0"',
+         case(14, table(14, picture(layout_in_cell=False), column=1))),
         ("as case 01, a text box of 60 x 40 pt", case(15, table(15, box))),
         ("a row cut between pages, the anchor above the cut", cut(16, 0)),
         ("a row cut between pages, the anchor below the cut", cut(17, 2)),
@@ -17607,9 +17618,9 @@ def anchor_cells() -> Doc:
         "wrapped square beside the cell's text and reaching below it, one of 60 x 120 pt, wrapped "
         "top and bottom, and past the cell's edges; placed 20 pt across from and 30 pt down from "
         "the margin and the page, and aligned right and centred to the column and the margin; "
-        "with layoutInCell 0; a text box; a picture in a row cut between pages, in a footnote "
-        "and in a header; and a floating table: where each stands, how high the row is and which "
-        "text goes around it",
+        "with layoutInCell 0 in the second cell; a text box; a picture in a row cut between "
+        "pages, in a footnote and in a header; and a floating table: where each stands, how high "
+        "the row is and which text goes around it",
         body + para(run(f"Case {len(cases):02d}: {cases[-1][0]}")) + cases[-1][1]
         + para(run("End of the document.")),
         media=(CELL_PICTURE,),
@@ -17744,10 +17755,16 @@ def rule_cell_modes(mode: int) -> Doc:
         for label, share in (("no width", None), ("o:hrpct 500", 500)):
             cases.append((f"in a cell of two columns of 100 pt, w:{kind}, {label}",
                           merged(kind, share)))
-    for where, content in (("in a text box of 300 pt", rule()),
-                           (f"{in_cell} in a text box of 300 pt",
-                            cell_table(rule(), RULE_CELL, None) + para())):
-        cases.append((f"{where}, no width", para(inline_box(next(ids), 300, 60, content))))
+    # The text boxes with an mc:Fallback in VML, as Word writes them: a document of mode 12 is
+    # one Word 2007 reads, which knows VML alone.
+    for k, (where, content) in enumerate((
+            ("in a text box of 300 pt", rule),
+            (f"{in_cell} in a text box of 300 pt",
+             lambda: cell_table(rule(), RULE_CELL, None) + para()))):
+        drawing = inline_drawing(next(ids), 300, 60, wps_shape(300, 60, content()))
+        box = vml_box(f"box{k + 1}", "width:300pt;height:60pt", content(), first=k == 0)
+        cases.append((f"{where}, no width", para(shape_run(
+            drawing, fallback=box.removeprefix("<w:r>").removesuffix("</w:r>")))))
     in_header = [("in the header, no width", rule()),
                  (f"{in_cell} in the header, no width",
                   cell_table(rule(), RULE_CELL, RULE_INDENT))]

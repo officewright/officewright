@@ -7198,6 +7198,7 @@ WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
 DML = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 PIC = "{http://schemas.openxmlformats.org/drawingml/2006/picture}"
 WPS = "{http://schemas.microsoft.com/office/word/2010/wordprocessingShape}"
+MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 VML = "{urn:schemas-microsoft-com:vml}"
 W10 = "{urn:schemas-microsoft-com:office:word}"
 REL_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
@@ -17994,6 +17995,43 @@ class TablePropertyDocuments(ColumnsAndFloats, unittest.TestCase):
             (both, None, {"9DC3E6"}, 0), (both, None, none, 0), (both, None, none, 0)])
         self.assertEqual([len(case[4]) for case in seen], [0] * 8 + [2, 4])
         self.assertEqual([c["vMerge"] for c in seen[-1][4]], ["restart", None, "restart", None])
+        colors = {"red": "FF0000", "green": "008000"}
+        for label, _, (table, *_) in cases:
+            rows = [row.findall(f"{W}tc") for row in table.findall(f"{W}tr")]
+            own, merged = {}, {}
+            for r, row in enumerate(rows, 1):
+                for c, tc in enumerate(row, 1):
+                    pr = tc.find(f"{W}tcPr")
+                    for e in pr.findall(f"{W}tcBorders"):
+                        own[r, c] = [tuple(side.get(f"{W}{k}") for k in ("val", "sz", "color"))
+                                     for side in e]
+                        self.assertEqual([side.tag[len(W):] for side in e],
+                                         ["top", "left", "bottom", "right"], label)
+                    for kind in ("gridSpan", "vMerge"):
+                        if pr.find(f"{W}{kind}") is not None:
+                            merged[r, "left" if c == 1 else "right" if c == len(row) else c] = (
+                                kind, pr.find(f"{W}{kind}").get(f"{W}val"))
+            cells = {"every cell": [(r, c) for r in (1, 2, 3) for c in (1, 2, 3)],
+                     "the middle cell": [(2, 2)]}
+            said = re.search(r"(every cell|the middle cell) w:tcBorders (?:on four sides|"
+                             r"of ([\d.]+) pt), (\w+)", label)
+            self.assertEqual(own, dict.fromkeys(cells[said[1]], [
+                ("single", f"{float(said[2] or 0.5) * 8:g}", colors[said[3]])] * 4)
+                if said else {}, label)
+            across = re.search(r"gridSpan (\d) at the (\w+) of row (\d), at the (\w+) of row (\d)",
+                               label)
+            down = re.search(r"vMerge of rows (\d) and (\d) at the (\w+), (\d) and (\d) at the "
+                             r"(\w+)", label)
+            expected = {}
+            if across:
+                count, *places = across.groups()
+                expected = {(int(r), side): ("gridSpan", count)
+                            for side, r in zip(places[::2], places[1::2])}
+            if down:
+                for first, second, side in (down.groups()[:3], down.groups()[3:]):
+                    expected[int(first), side] = ("vMerge", "restart")
+                    expected[int(second), side] = ("vMerge", None)
+            self.assertEqual(merged, expected, label)
 
     def test_rows_and_values(self):
         space, own = {"tblCellSpacing": "100 dxa"}, {"tblCellSpacing": "100 dxa"}
@@ -18179,6 +18217,27 @@ class TextTallerThanItsBox(unittest.TestCase):
                 self.assertEqual("a:normAutofit" in said, fit.tag == f"{DML}normAutofit")
                 self.assertTrue(f"vertOverflow {value}" in said if value
                                 else "no vertOverflow" in said or fit.attrib, said)
+                self.assertEqual(list(inline.iter(f"{PIC}pic")), [])
+                continue
+            # The lines above what crosses the box's bottom or stands below it.
+            count = {"one": 1, "four": 4}[re.match(r"(one|four) lines?, then a ", said)[1]]
+            *text_, last = inline.find(f".//{W}txbxContent").findall(f"{W}p")
+            self.assertEqual([b14_text(p) for p in text_],
+                             [f"Box line {k}" for k in range(1, count + 1)], said)
+            pictures = [int(e.get("cy")) / EMU_PT for e in last.iter(f"{WP}extent")]
+            tall = re.search(r"picture (\d+) pt tall", said)
+            self.assertEqual(pictures, [float(tall[1])] if tall else [], said)
+            pr = last.find(f"{W}pPr")
+            marks = [] if pr is None else [e.tag[len(W):] for e in pr
+                                           if e.tag in (f"{W}pBdr", f"{W}shd")]
+            self.assertEqual(marks, [] if tall else ["pBdr", "shd"], said)
+            if not tall:
+                self.assertEqual([line for line, _ in b14_lines(last)],
+                                 [f"Filled line {k}" for k in range(1, 5)])
+            # Where it stands against the bottom, 44.4 pt below the text's top.
+            line = carlito_line_height(11)
+            self.assertEqual(count * line > 48 - 3.6, "below the box's bottom" in said, said)
+            self.assertGreater(count * line + (float(tall[1]) if tall else 4 * line), 44.4 + 5)
         values = [None, "overflow", "clip", "ellipsis"]
         self.assertEqual(found, [(v, fit, {}) for fit in ("noAutofit", "normAutofit")
                                  for v in values]
@@ -18212,6 +18271,15 @@ class TextTallerThanItsBox(unittest.TestCase):
             self.assertEqual(box.get("inset"), "0,0,0,0" if "inset of 0" in said else None)
             found.append(said.split(",")[0])
         self.assertEqual(found, ["inline"] * 5 + ["floating"] * 2)
+        for said, pict in self.drawings("E-textbox-overflow-vml", f"{W}pict"):
+            (shape,) = [e for e in pict if e.find(f"{VML}textbox") is not None]
+            self.assertEqual(shape.tag, f"{VML}rect" if "v:rect" in said else f"{VML}shape")
+            css = b14_css(shape)
+            anchor = re.search(r"v-text-anchor (\w+)", said)
+            self.assertEqual(css.pop("v-text-anchor", None), anchor and anchor[1], said)
+            self.assertEqual((css.pop("width"), css.pop("height")), ("216pt", "48pt"))
+            self.assertEqual("position" in css, said.startswith("floating"), said)
+            self.assertEqual(bool(css), said.startswith("floating"), css)
         doc = doc_named("E-vml-picture-text")
         kinds = []
         for said, pict in self.drawings(doc.name, f"{W}pict"):
@@ -18306,24 +18374,33 @@ class PageFieldContinued(ColumnsAndFloats, unittest.TestCase):
         self.assertEqual(set(fonts.attrib.values()), {"Liberation Serif"})
 
     def test_only_ninety_nine_fits_at_the_edge(self):
-        def fits(value, room, before=""):
-            return carlito_width(before + value, 11, LIBERATION_SERIF) < room
+        def fits(value, room, before="", size=11):
+            return carlito_width(before + value, size, LIBERATION_SERIF) < room
 
+        styles = {s.get(f"{W}styleId"): s.find(f"{W}rPr/{W}sz") for s in self.xml(
+            self.NAME, "word/styles.xml").iter(f"{W}style")}
         notes = self.xml(self.NAME, "word/footnotes.xml")
         paragraphs = [p for tree in (self.body(self.NAME), notes) for p in tree.iter(f"{W}p")
                       if p.find(f"{W}pPr/{W}ind") is not None]
         self.assertEqual(len(paragraphs), 2)
-        seen = []
+        seen, sizes = [], []
         for p in paragraphs:
             room = TEXT_PT - int(p.find(f"{W}pPr/{W}ind").get(f"{W}right")) / 20
+            # The size of its text: no run names one, a note's comes from its style.
+            self.assertEqual([r for r in p.iter(f"{W}r") if r.find(f"{W}rPr/{W}sz") is not None],
+                             [])
+            style = p.find(f"{W}pPr/{W}pStyle")
+            size = 11 if style is None else int(styles[style.get(f"{W}val")].get(f"{W}val")) / 2
+            sizes.append(size)
             for line in field_values(p):
                 before, _, instr = line.partition("{")
-                self.assertTrue(fits("", room, before))
+                self.assertTrue(fits("", room, before, size))
                 if instr:
                     self.assertEqual(instr, "PAGE \\* CardText}")
                     seen.append(before.split(" ends")[0].strip())
-                    self.assertTrue(fits("ninety-nine", room - 2, before))
-                    self.assertFalse(fits("one hundred", room + 2, before))
+                    self.assertTrue(fits("ninety-nine", room - 2, before, size))
+                    self.assertFalse(fits("one hundred", room + 2, before, size))
+        self.assertEqual(sizes, [11, 10])
         self.assertEqual(seen, ["C02 line 05", "C02 line 13", "C10 line 10", "C10 line 40",
                                 "C10 line 68"])
         (table,) = self.sections()[6][1][2:3]
@@ -18404,6 +18481,11 @@ class TableHeaderRepeatAfter(ColumnsAndFloats, unittest.TestCase):
             found.append((above, h1[0], second[0], second[2], len(more), len(tables)))
             if "may" in label:
                 self.assertEqual("may split" in label, not second[2])
+            # A table with nothing between it and the first, which Word makes one with it.
+            self.assertEqual(len(tables) == 2, "a table of 2 columns, which Word joins" in label)
+            self.assertEqual(blocks.index(tables[-1]) - blocks.index(tables[0]), len(tables) - 1)
+            self.assertEqual({len(r.findall(f"{W}tc")) for t in tables[1:]
+                              for r in t.findall(f"{W}tr")}, {2} if tables[1:] else set())
         self.assertEqual(found, [(0, 22, 10, True, 0, 1), (2, 22, 3, True, 0, 1),
                                  (0, 22, 10, False, 0, 1), (0, 22, 10, True, 2, 1),
                                  (0, 22, 10, True, 0, 1), (0, 22, 10, True, 0, 2),
@@ -18626,6 +18708,24 @@ class StrokesAndPatterns(ColumnsAndFloats, unittest.TestCase):
             colors = ([black, red] if "two runs" in label else [red] if "red" in label
                       else [black] * 2)
             self.assertEqual(shades, [(name, *color) for color in colors], label)
+        for label, _, blocks in cases:
+            # The exact heights of the paragraphs and rows, and of what parts them.
+            exact = [int(e.get(f"{W}line")) / 20 for b in blocks for e in b.iter(f"{W}spacing")
+                     if e.get(f"{W}lineRule") == "exact"]
+            rows = [int(e.get(f"{W}val")) / 20 for b in blocks for e in b.iter(f"{W}trHeight")]
+            apart = re.search(r"two paragraphs of (\d+) pt, ([\d.]+) pt apart", label)
+            tall = re.search(r"of (\d+) pt", label)
+            runs = re.search(r"two runs of (\d+) pt", label)
+            if runs:
+                self.assertEqual((exact, rows), ([], []))
+                (p,) = [b for b in blocks if b14_text(b)]
+                self.assertEqual({r.find(f"{W}rPr/{W}sz").get(f"{W}val")
+                                  for r in p.findall(f"{W}r")}, {str(2 * int(runs[1]))}, label)
+                continue
+            self.assertEqual(exact, [72, float(apart[2]), 72] if apart
+                             else [72, 8] if "cell" in label else [72], label)
+            self.assertEqual({float(tall[1]), *rows}, {72.0}, label)
+            self.assertEqual(len(rows), int("table cell" in label), label)
         self.assertEqual([re.match(r"\w+", label)[0] for label, _ in found[:14]],
                          list(rules.PATTERNS))
         self.assertEqual(len(found), 19)
@@ -18645,6 +18745,16 @@ class StrokesAndPatterns(ColumnsAndFloats, unittest.TestCase):
                 self.assertEqual({(int(b.get(f"{W}sz")) / 8, b.get(f"{W}space"),
                                    b.get(f"{W}color")) for b in bars},
                                  {(float(width), space, "FF0000")}, label)
+                # The other borders of the bar's paragraph, 4 pt from its text.
+                beside = {tuple(e.tag[len(W):] for e in b.iter() if e.tag != f"{W}bar"
+                                and e.get(f"{W}space") == "4") for block in blocks
+                          for b in block.iter(f"{W}pBdr")}
+                sides = [e for block in blocks for b in block.iter(f"{W}pBdr") for e in b]
+                named = (("top", "left", "bottom", "right") if "all four sides" in label
+                         else ("left",) if "a left border" in label else ())
+                self.assertEqual(beside, {named}, label)
+                self.assertEqual(len(sides), len(bars) + len(named), label)
+                self.assertEqual(any(b.tag == f"{W}tbl" for b in blocks), "table cell" in label)
         body, _ = b19_paragraphs(doc_named("E-para-border-bar-mirror"))
         margins = body.find(f"{W}sectPr/{W}pgMar")
         self.assertEqual([margins.get(f"{W}{side}") for side in ("left", "right")],
@@ -18762,6 +18872,41 @@ class TextCutBetweenPages(unittest.TestCase):
             else:
                 self.assertTrue(2 * 14 < room < 14 * (heights[whole] - 1), room)
 
+    def starts(self, paragraphs, width, lead):
+        """The words each line of a note starts with in a width, set greedily: its paragraphs
+        are (first line indent, words), lead what stands before the first word."""
+        found = []
+        for k, (indent, words) in enumerate(paragraphs):
+            line, room = [], width - indent - (0 if k else carlito_width(
+                lead, 9, LIBERATION_SERIF))
+            for word in words:
+                if line and carlito_width(" ".join([*line, word]), 9, LIBERATION_SERIF) > room:
+                    line, room = [], width
+                if not line:
+                    found.append(word)
+                line.append(word)
+        return found
+
+    def check_the_two_starts(self, labels, notes, widths):
+        """The word a note goes on from on its second page, which it stopped before, and the one
+        that starts its line where Word lays the paragraph out again in the new width: another
+        one, whether the first page takes four, five or six lines."""
+        for n, (label, note_, (old, new)) in enumerate(zip(labels, notes, widths), 1):
+            paragraphs = [(0 if p.find(f"{W}pPr/{W}ind") is None else int(
+                p.find(f"{W}pPr/{W}ind").get(f"{W}firstLine")) / 20, self.words(p))
+                for p in note_.findall(f"{W}p")]
+            # The number, raised, is narrower than one of the note's size.
+            lead = f"{n} C{n:02d} "
+            stops = self.starts(paragraphs, old, lead)
+            again = self.starts(paragraphs, new, lead)
+            for lines_ in (4, 5, 6):
+                word = stops[lines_]
+                start = max(w for w in again if w <= word)
+                with self.subTest(label=label, lines=lines_, stops=word, line=start):
+                    self.assertEqual(old == new, word == start)
+                    if old != new:
+                        self.assertGreaterEqual(int(word[1:]) - int(start[1:]), 2)
+
     def test_note_and_the_width_of_the_next_page(self):
         doc = doc_named("E-footnote-rest-width")
         notes = [n for n in doc_part(doc, "word/footnotes.xml") if n.get(f"{W}type") is None]
@@ -18773,13 +18918,44 @@ class TextCutBetweenPages(unittest.TestCase):
             self.assertEqual(int(size.get(f"{W}h")), 8000)
             geometry.append((left, int(size.get(f"{W}w")) / 20 - left - right,
                              [int(c.get(f"{W}w")) / 20 for c in sect.iter(f"{W}col")]))
-        first = (50, 300, [])
+        first, wide = (50, 300, []), (50, 480, [])
         self.assertEqual(geometry, [
-            first, (50, 500, []), first, (50, 200, []), first, (50, 500, []), first,
-            (50, 500, []), first, (50, 500, []), first, (50, 200, []), (50, 500, []), first,
-            (100, 300, []), (50, 460, [180, 260]), first, first])
-        widths = [(300, 500), (300, 200), (300, 500), (300, 500), (300, 500), (300, 200, 500),
-                  (300,), (180, 260), (300,)]
+            first, wide, first, (50, 225, []), first, wide, first, wide, first, wide,
+            (50, 200, []), wide, first, (100, 300, []), (50, 440, [180, 240]), first, first])
+        # What each label says of the widths, those of case 01 where it says nothing.
+        labels = [label for label, _ in self.cases("E-footnote-rest-width")]
+        widths = []
+        for label in labels:
+            said = [int(v) for v in re.findall(
+                r"(?:text|then|columns of|and) (\d+)(?= pt| and)", label)]
+            widths.append(tuple(said if len(said) == 2 else (300, *said) if said
+                                else (300, 480) if "as case 01" in label else (300, 300)))
+        self.assertEqual(widths, [(300, 480), (300, 225), (300, 480), (300, 480), (300, 480),
+                                  (200, 480), (300, 300), (180, 240), (300, 300)])
+        at = iter(geometry)
+        for label, reach in zip(labels, widths, strict=True):
+            self.assertEqual(reach, tuple(next(at)[2] if "columns" in label
+                                          else (next(at)[1], next(at)[1])), label)
+        self.check_the_two_starts(labels, notes, widths)
+        for label, blocks in self.cases("E-footnote-rest-width"):
+            # The label takes one line of the page it stands on.
+            narrow = 200 if "text 200" in label else 180 if "columns" in label else 300
+            n = labels.index(label) + 1
+            self.assertLess(carlito_width(f"Case {n:02d}: {label}", 11, LIBERATION_SERIF), narrow)
+            # The paragraph with the reference is line 15; in columns it ends the first one.
+            lines_ = [b14_text(b) for b in blocks]
+            self.assertEqual(lines_[:14], [f"C{n:02d} line {k:02d}" for k in range(1, 15)])
+            last = blocks[14]
+            order = [e.tag[len(W):] for r in last.findall(f"{W}r") for e in r
+                     if e.tag != f"{W}rPr"]
+            if "columns" in label:
+                self.assertEqual(order, ["t", "footnoteReference", "br", "t"])
+                (br,) = last.iter(f"{W}br")
+                self.assertEqual(br.get(f"{W}type"), "column")
+                self.assertEqual(lines_[15:], ["C08 column 2, line 2"])
+            else:
+                self.assertEqual(order, ["t", "footnoteReference"])
+                self.assertEqual(lines_[15:], [f"C{n:02d} section 2, line {k}" for k in (1, 2, 3)])
         for note_, reach in zip(notes, widths, strict=True):
             paragraphs = note_.findall(f"{W}p")
             for p in paragraphs:
@@ -18794,7 +18970,6 @@ class TextCutBetweenPages(unittest.TestCase):
             self.a_line(self.words(paragraphs[0])[0], reach[0] - lead - indent, 9)
         (_, of_three), = [(n, x.findall(f"{W}p")) for n, x in enumerate(notes)
                           if len(x.findall(f"{W}p")) > 1]
-        labels = [label for label, _ in self.cases("E-footnote-rest-width")]
         for label, note_ in zip(labels, notes, strict=True):
             of = [{e.tag[len(W):]: dict(e.attrib) for e in p.find(f"{W}pPr")}
                   for p in note_.findall(f"{W}p")]
@@ -18863,13 +19038,40 @@ class TextCutBetweenPages(unittest.TestCase):
                 at = anchor.find(f"{WP}{axis}")
                 value = at[0].text if at[0].tag == f"{WP}align" else int(at[0].text) / EMU_PT
                 places[way] = (at.get("relativeFrom"), value)
-            for value, way, origin in re.findall(r"(\d+) pt (across|down) from (\w+)", label):
-                self.assertEqual(places[way], (origin, int(value)), label)
+            # An offset without an origin is from the column or the paragraph; what a label
+            # does not name stays there, or in cell 2 a line down and 20 pt across.
+            expected = {"across": ("column", 0), "down": ("paragraph", 0)}
+            if "in cell 2, not wrapped" in label:
+                expected["down"] = ("paragraph", 14)
+                if " down from " in label:
+                    expected["across"] = ("column", 20)
+            for value, way, origin in re.findall(
+                    r"(\d+) pt (across|down)(?: from (\w+))?", label):
+                expected[way] = (origin or expected[way][0], int(value))
             for value, origin in re.findall(r"aligned (\w+) to (\w+)", label):
-                self.assertEqual(places["across"], (origin, value), label)
+                expected["across"] = (origin, value)
+            self.assertEqual(places, expected, label)
             extent = anchor.find(f"{WP}extent")
             size = tuple(int(extent.get(k)) / EMU_PT for k in ("cx", "cy"))
             self.assertEqual(size, (60, 120) if "60 x 120" in label else (60, 40))
+        # The rows cut between pages: three paragraphs of 40 words, the anchor in the one the
+        # label names; the first starts above the cut and the last below it, whatever text
+        # stands beside the picture.
+        for label, blocks in self.cases("E-anchor-cells"):
+            where = re.search(r"a row cut between pages, the anchor (above|below) the cut", label)
+            if not where:
+                continue
+            above = self.above(blocks)
+            (content, width, _), _ = self.rows(blocks[above - 1])[0][1]
+            paragraphs = content.findall(f"{W}p")
+            words = [self.words(p) for p in paragraphs]
+            self.assertEqual([len(w) for w in words], [40] * 3)
+            self.assertEqual([p.find(f".//{WP}anchor") is not None for p in paragraphs],
+                             [where[1] == "above", False, where[1] == "below"], label)
+            lines_ = 40 / self.a_line(words[0][0], width - 10.8)
+            room = (280 - 14 * above) / 14
+            self.assertGreater(room, 3)
+            self.assertGreater(2 * math.ceil(lines_), room + 1)
         # Beside a picture, a text box or the floating table and across the whole cell.
         for letter in "frtjCELMSmZ":
             self.a_line(f"{letter}001", 200 - 10.8)
@@ -18991,7 +19193,9 @@ class RuleCellModes(ColumnsAndFloats, unittest.TestCase):
             self.assertEqual(modes, [] if mode == 12 else ["14"])
             seen = []
             for label, story, blocks in self.stories(name):
-                (rect,) = [r for b in blocks for r in b.iter(f"{VML}rect")]
+                rects = [r for b in blocks for r in b.iter(f"{VML}rect")]
+                rect = rects[0]
+                self.check_fallback(label, blocks, rects)
                 share = re.search(r"o:hrpct (\d+)", label)
                 expected = {"hr": "t", "hralign": next(
                     (value for said, value in self.ALIGNS.items() if said in label), "center")}
@@ -19028,6 +19232,30 @@ class RuleCellModes(ColumnsAndFloats, unittest.TestCase):
             # Each of the first nine in the body and then in the cell.
             self.assertEqual(seen[:18:2], seen[1:18:2])
             self.assertEqual(len(set(seen[:18])), 9)
+
+    def check_fallback(self, label, blocks, rects):
+        """A text box is written twice, for readers of wps and as VML, which hold the same but
+        for the id of their rule; nothing else has an mc:Fallback."""
+        ids = [r.get("id") for r in rects]
+        self.assertEqual(len(ids), len(set(ids)))
+        choices = [c for b in blocks for c in b.iter(f"{MC}AlternateContent")]
+        self.assertEqual((len(rects), len(choices)), (2, 1) if "text box" in label else (1, 0),
+                         label)
+        for both in choices:
+            self.assertEqual([e.tag for e in both], [f"{MC}Choice", f"{MC}Fallback"])
+            size = both.find(f".//{WP}extent")
+            (shape,) = both[1].find(f"{W}pict").findall(f"{VML}shape")
+            self.assertEqual(shape.get("type"), "#_x0000_t202")
+            self.assertEqual(b14_css(shape), {
+                "width": f"{int(size.get('cx')) / EMU_PT:g}pt",
+                "height": f"{int(size.get('cy')) / EMU_PT:g}pt"})
+            self.assertEqual(b14_css(shape)["width"], "300pt")
+            texts = []
+            for side in both:
+                (content,) = side.iter(f"{W}txbxContent")
+                texts.append(re.sub(r' id="[^"]*"', "", ElementTree.tostring(
+                    content, encoding="unicode")))
+            self.assertEqual(*texts)
 
     def test_the_modes_ask_the_same(self):
         first, second = (self.parts(f"E-rule-cell-modes-{mode}") for mode in (12, 14))
