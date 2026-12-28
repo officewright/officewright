@@ -547,6 +547,29 @@ fn refuses_a_picture_s_shares_and_angles_with_whitespace_around_them_as_word_doe
 }
 
 #[test]
+fn reads_a_crop_that_cuts_nothing_off_as_none() {
+    // #787: Word writes an empty a:srcRect into a picture that is not cropped, as in
+    // business/form-gsa-reseller-form.docx.
+    let crop = |fill: &str| {
+        let picture = inline_picture("rIdPng").replace(r#"<a:srcRect l="10000" b="-5000"/>"#, fill);
+        let document = with_images(&format!("<w:p>{picture}</w:p>"));
+        drawings(&document)[0].picture().unwrap().crop()
+    };
+    for nothing in [
+        "",
+        "<a:srcRect/>",
+        r#"<a:srcRect l="0" t="0" r="0" b="0"/>"#,
+        r#"<a:srcRect r="0%"/>"#,
+    ] {
+        assert_eq!(crop(nothing), None, "{nothing}");
+    }
+    for side in ["l", "t", "r", "b"] {
+        let one = format!(r#"<a:srcRect {side}="1"/>"#);
+        assert!(crop(&one).is_some(), "{one}");
+    }
+}
+
+#[test]
 fn refuses_a_position_offset_or_alignment_with_whitespace_around_it_as_word_does() {
     // #243: Word does not open a document with a line feed beside the value of a
     // wp:posOffset, or beside those of both its wp:align ([MS-OI29500] 2.1.1 a). Such a
@@ -652,7 +675,7 @@ fn reports_each_value_of_a_picture_that_its_readers_do_not_take() {
     assert_eq!(anchor.horizontal_offset(), Some(Pt(1.0)));
     assert_eq!(anchor.vertical_offset(), None);
     let picture = drawing.picture().unwrap();
-    assert_eq!(picture.crop(), Some(Crop::default()));
+    assert_eq!(picture.crop(), None);
     assert_eq!(picture.rotation(), 0.0);
     assert!(!picture.flip_horizontal() && !picture.flip_vertical());
     assert!(!picture.has_color_effects() && !picture.has_effects());
@@ -828,12 +851,11 @@ fn reads_lengths_and_shares_only_of_the_schema_s_pattern_and_range() {
             .picture()
             .unwrap()
             .crop()
-            .unwrap()
-            .left()
+            .map(|crop| crop.left())
     };
-    assert!((crop("12.5%") - 0.125).abs() < 1e-12);
+    assert!(crop("12.5%").is_some_and(|left| (left - 0.125).abs() < 1e-12));
     for value in ["1e3%", "inf%", "+5%", ".5%"] {
-        assert_eq!(crop(value), 0.0, "{value}");
+        assert_eq!(crop(value), None, "{value}");
     }
     // A simple position without y is not one: the other position counts.
     let document = with_images(&format!(
